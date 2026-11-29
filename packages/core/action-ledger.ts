@@ -122,7 +122,7 @@ function firstStr(input: Input, keys: string[]): string | null {
 /** The shell text a shell tool ran, whichever key and shape its harness uses. */
 function shellText(input: Input): string | null {
   const nested = input.action && typeof input.action === 'object' ? (input.action as Input) : null;
-  const c = input.command ?? input.cmd ?? input.script ?? nested?.command ?? input.raw;
+  const c = input.command ?? input.CommandLine ?? input.cmd ?? input.script ?? nested?.command ?? input.raw;
   if (typeof c === 'string') return c;
   if (Array.isArray(c) && c.every((x) => typeof x === 'string')) {
     const argv = c as string[];
@@ -673,7 +673,7 @@ function writtenText(input: Input): string {
 
 function filePaths(input: Input): string[] {
   const out: string[] = [];
-  for (const k of ['file_path', 'filePath', 'absolute_path', 'notebook_path', 'path', 'target_file', 'filename', 'file', 'dir_path', 'directory']) {
+  for (const k of ['file_path', 'filePath', 'absolute_path', 'notebook_path', 'path', 'Path', 'target_file', 'filename', 'file', 'dir_path', 'directory']) {
     const s = str(input[k]);
     if (s) out.push(s);
   }

@@ -30,6 +30,7 @@ Native format documentation and field mapping for each harness:
 | [Arborist](./harnesses/arborist.md) | Local (Hermes / multi-provider) | Native unfirehose/1.0 | Adapter: none needed |
 | [Fetch](./harnesses/fetch.md) | Anthropic | Supported | Adapter: identity |
 | [Gemini CLI](./harnesses/gemini-cli.md) | Google | Supported | Adapter: live (`gemini-adapter.ts`) |
+| [Antigravity CLI (agy)](./harnesses/agy.md) | Google | Supported | Adapter: live (`agy-adapter.ts`) |
 | [uncloseai-cli](./harnesses/uncloseai-cli.md) | Local (Hermes) | Supported | Adapter: live |
 | [OpenAI Codex CLI](./harnesses/openai-codex.md) | OpenAI | Supported | Adapter: live (`codex-adapter.ts`) |
 | [Aider](./harnesses/aider.md) | Multi-provider | Supported | Adapter: live (`aider-adapter.ts`) |

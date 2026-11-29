@@ -353,7 +353,7 @@ unfirehose/
 
 No external services. No API keys required. Docker optional: `npm install && make dev` is our whole install.
 
-## Codex CLI, Gemini CLI, Continue and Aider
+## Codex CLI, Gemini CLI, Antigravity CLI, Continue and Aider
 
 Nothing to set up: our worker reads each tool's own session files where the
 tool keeps them, incrementally, and never writes to them.
@@ -362,6 +362,7 @@ tool keeps them, incrementally, and never writes to them.
 |---|---|---|
 | OpenAI Codex | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl` | [format](packages/schema/docs/harnesses/openai-codex.md); `scripts/codex-bridge.mts` is retired |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-*.jsonl` (and legacy `.json`) | [format](packages/schema/docs/harnesses/gemini-cli.md); follows `GEMINI_CLI_HOME` |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` | [format](packages/schema/docs/harnesses/agy.md); follows `AGY_HOME`, skips `agy-proxy` raw sessions |
 | Continue | `~/.continue/sessions/<id>.json` | [format](packages/schema/docs/harnesses/continue-dev.md); follows `CONTINUE_GLOBAL_DIR` |
 | Aider | `.aider.chat.history.md` in the root of each project we already ingest, nowhere else | [format](packages/schema/docs/harnesses/aider.md); token counts are Aider's rounded ones, marked approximate |
 

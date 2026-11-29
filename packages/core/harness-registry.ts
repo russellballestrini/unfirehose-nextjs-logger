@@ -34,7 +34,9 @@ export type HarnessFormat =
   /** Continue sessions: ~/.continue/sessions/<id>.json, rewritten whole (continue-adapter.ts). */
   | 'continue-session'
   /** Aider's markdown chat log, <repo root>/.aider.chat.history.md, appended (aider-adapter.ts). */
-  | 'aider-history';
+  | 'aider-history'
+  /** Antigravity CLI transcripts: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl, appended (agy-adapter.ts). */
+  | 'agy-transcript';
 
 /**
  * Formats that are not `{root}/{slug}/{session}.jsonl` of message lines.
@@ -42,7 +44,7 @@ export type HarnessFormat =
  * viewer reads its sessions back from our database rather than the disk.
  */
 export const FOREIGN_FORMATS: ReadonlySet<HarnessFormat> = new Set<HarnessFormat>([
-  'codex-rollout', 'gemini-chat', 'continue-session', 'aider-history',
+  'codex-rollout', 'gemini-chat', 'continue-session', 'aider-history', 'agy-transcript',
 ]);
 
 export interface HarnessDef {
@@ -110,6 +112,11 @@ export const HARNESS_REGISTRY: readonly HarnessDef[] = [
     id: 'gemini-cli', label: 'Gemini CLI', doc: 'harnesses/gemini-cli.md',
     format: 'gemini-chat', start: 'cd ~/your/repo && gemini',
     launch: { key: 'gemini', cmd: 'gemini', rank: 2, modelFlag: '--model' }, procNames: ['gemini'],
+  },
+  {
+    id: 'agy', label: 'Antigravity CLI', doc: 'harnesses/agy.md',
+    format: 'agy-transcript', start: 'cd ~/your/repo && agy',
+    launch: { key: 'agy', cmd: 'agy', rank: 11, modelFlag: '--model' }, procNames: ['agy'],
   },
   {
     id: 'opencode', label: 'OpenCode', doc: 'harnesses/opencode.md',

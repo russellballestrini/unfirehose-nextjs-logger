@@ -36,7 +36,7 @@ export const DEMO_HARNESSES = ['claude-code', 'uncloseai', 'agnt'] as const;
  * each, so their badges, token rows and session viewer have something to
  * show. A test holds this to the registry's foreign formats.
  */
-export const DEMO_ONE_SESSION_HARNESSES = ['codex', 'gemini-cli', 'continue', 'aider'] as const;
+export const DEMO_ONE_SESSION_HARNESSES = ['codex', 'gemini-cli', 'agy', 'continue', 'aider'] as const;
 type DemoHarness = (typeof DEMO_HARNESSES)[number] | (typeof DEMO_ONE_SESSION_HARNESSES)[number];
 /** The node our mesh samples describe. */
 export const DEMO_NODE = 'demo-node';
@@ -87,6 +87,7 @@ const HARNESS_MODEL: Record<DemoHarness, string> = {
   agnt: DEMO_MODELS[0],
   codex: DEMO_MODELS[1],
   'gemini-cli': DEMO_MODELS[1],
+  agy: DEMO_MODELS[0],
   continue: DEMO_MODELS[0],
   aider: DEMO_MODELS[1],
 };

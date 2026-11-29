@@ -45,7 +45,9 @@ const HARNESS_COLORS: Record<string, string> = {
   'fetch': '#fbbf24',
   'codex': '#22d3ee',
   'gemini-cli': '#f97316',
+  'agy': '#38bdf8',
   'continue': '#e879f9',
+  'aider': '#a3e635',
 };
 
 function harnessColor(h: string | null): string {

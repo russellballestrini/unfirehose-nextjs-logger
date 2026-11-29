@@ -24,6 +24,7 @@
 import { readFileSync, openSync, readSync, closeSync, existsSync } from 'fs';
 import { createHash } from 'crypto';
 import path from 'path';
+import Database from 'better-sqlite3';
 import type { getDb } from './schema';
 import { decodeProjectName } from '../claude-paths';
 import { getOrCreateProject } from './ingest-projects';
@@ -44,6 +45,10 @@ import {
   AIDER_INPUT_HISTORY_FILE, aiderItemToMessages, aiderLocalTime, aiderUserText, parseAiderInputHistory, splitAiderLines,
   type AiderItem, type AiderSessionState,
 } from '../aider-adapter';
+import {
+  isAgyProxySession, normalizeAgyEntry, parseAgyWorkspaceUri,
+  type AgyState, type AgySummaryMeta,
+} from '../agy-adapter';
 import { knownProjectRoots } from './project-roots';
 import { foreignSessionFiles } from '../harness-files';
 import { FOREIGN_FORMATS, ingestedHarnesses, type HarnessFormat } from '../harness-registry';
@@ -405,6 +410,93 @@ function ingestAiderFile(db: Db, file: string, counts: Counts, now: number): voi
   storeOffset(db, file, resumeAt, st.mtimeMs, state ?? undefined);
 }
 
+interface AgyReaderState extends AgyState { createdAt?: string }
+
+/**
+ * Load conversation metadata from `<AGY_HOME>/conversation_summaries.db`
+ * (workspace path, title, agent name, parent conversation id) read-only.
+ * Absent or unreadable DB degrades cleanly to an empty map.
+ */
+function agySummaries(root: string): Map<string, AgySummaryMeta> {
+  const out = new Map<string, AgySummaryMeta>();
+  const dbPath = path.join(path.dirname(root), 'conversation_summaries.db');
+  if (!existsSync(dbPath)) return out;
+  let sdb: Database.Database | null = null;
+  try {
+    sdb = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const rows = sdb.prepare(
+      `SELECT conversation_id, title, workspace_uris, parent_conversation_id, agent_name, nesting_depth
+         FROM conversation_summaries`,
+    ).all() as Array<{
+      conversation_id: string; title: string; workspace_uris: string;
+      parent_conversation_id: string; agent_name: string; nesting_depth: number;
+    }>;
+    for (const r of rows) {
+      out.set(r.conversation_id, {
+        cwd: parseAgyWorkspaceUri(r.workspace_uris),
+        title: r.title || null,
+        agentName: r.agent_name || null,
+        parentConversationId: r.parent_conversation_id || null,
+        nestingDepth: Number(r.nesting_depth) || 0,
+      });
+    }
+  } catch { /* missing table, locked, or corrupt: transcripts still ingest without metadata */ }
+  finally {
+    try { sdb?.close(); } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/**
+ * One Antigravity CLI conversation transcript (`transcript_full.jsonl` or
+ * `transcript.jsonl`), appended one completed step per line. Skips agy-proxy
+ * raw turns (`/tmp/agy-proxy-ws-*` / `agent_name = 'raw'`) so proxied traffic
+ * already logged by another harness (e.g. uncloseai-cli) is not counted twice.
+ */
+function ingestAgyFile(db: Db, file: string, root: string, summaries: Map<string, AgySummaryMeta>, counts: Counts): void {
+  const sessionId = path.relative(root, file).split(path.sep)[0];
+  if (!sessionId || !/^[a-zA-Z0-9-]+$/.test(sessionId)) return;
+  const meta = summaries.get(sessionId);
+  if (isAgyProxySession(meta)) return;
+  const st = statSyncSafe(file);
+  if (!st) return;
+  const row = offsetRow(db, file);
+  let start = row?.byte_offset ?? 0;
+  let state: AgyReaderState = start > 0 && row?.reader_state ? JSON.parse(row.reader_state) : {};
+  if (st.size < start) { start = 0; state = {}; }
+  if (st.size <= start) return;
+  counts.filesScanned++;
+  const { lines, end } = readCompleteLines(file, start, st.size);
+  const cwd = meta?.cwd ?? null;
+  const sidechain = Boolean(meta?.parentConversationId) || (meta?.nestingDepth ?? 0) > 0;
+  const messages: UfMessage[] = [];
+  for (const { text, offset } of lines) {
+    if (!text.trim()) continue;
+    let raw: any;
+    try { raw = JSON.parse(text); } catch { continue; }
+    const message = normalizeAgyEntry(raw, state, { sessionId, cwd, sidechain, offset });
+    if (message) {
+      if (!state.createdAt && message.timestamp) state.createdAt = message.timestamp;
+      messages.push(message);
+    }
+  }
+  if (messages.length) {
+    const firstUser = messages.find((m) => m.role === 'user' && m.content[0]?.type === 'text')?.content[0]?.text ?? null;
+    const sid = landSession(db, 'agy', {
+      sessionUuid: sessionId,
+      cwd,
+      slugHint: 'agy',
+      createdAt: state.createdAt ?? null,
+      firstPrompt: firstUser ?? meta?.title ?? null,
+      sidechain,
+      delegatedFrom: meta?.parentConversationId || null,
+      cliVersion: 'agy',
+    }, messages, counts);
+    if (firstUser) db.prepare('UPDATE sessions SET first_prompt = ? WHERE id = ? AND first_prompt IS NULL').run(firstUser, sid);
+  }
+  storeOffset(db, file, end, st.mtimeMs, state);
+}
+
 export interface ForeignSource {
   harness: string;
   format: HarnessFormat;
@@ -461,6 +553,13 @@ export function ingestForeignSource(db: Db, source: ForeignSource, opts: { now?:
       const lazy = () => (created ??= continueCreatedAt(source.root));
       for (const f of files) {
         try { ingestContinueFile(db, f, lazy, counts, now); } catch (err) { console.error(`[ingest] continue ${f}:`, err); }
+      }
+      break;
+    }
+    case 'agy-transcript': {
+      const summaries = agySummaries(source.root);
+      for (const f of files) {
+        try { ingestAgyFile(db, f, source.root, summaries, counts); } catch (err) { console.error(`[ingest] agy ${f}:`, err); }
       }
       break;
     }

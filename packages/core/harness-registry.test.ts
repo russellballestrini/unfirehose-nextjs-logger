@@ -52,7 +52,7 @@ describe('HARNESS_REGISTRY', () => {
 
   it('gives every foreign format a file lister, and reads its sessions back from our database', () => {
     const foreign = ingestedHarnesses().filter((h) => FOREIGN_FORMATS.has(h.format!));
-    expect(foreign.map((h) => h.id).sort()).toEqual(['aider', 'codex', 'continue', 'gemini-cli']);
+    expect(foreign.map((h) => h.id).sort()).toEqual(['agy', 'aider', 'codex', 'continue', 'gemini-cli']);
     for (const h of foreign) {
       expect(foreignSessionFiles(h.format!, '/nonexistent'), h.id).toEqual([]);
       expect(harnessFor(`${h.id}:slug`).adapter.stored, h.id).toBe(true);
@@ -77,15 +77,15 @@ describe('lists derived from the registry keep their values', () => {
       ['gemini', 'Gemini CLI', 'gemini'], ['codex', 'Codex CLI', 'codex'],
       ['open-code', 'Open Code', 'opencode'], ['aider', 'Aider', 'aider'],
       ['agnt', 'agnt', 'agnt'], ['cursor', 'Cursor', 'cursor'], ['continue', 'Continue', 'continue'],
-      ['ollama', 'Ollama', 'ollama'], ['fetch', 'Fetch', 'fetch'], ['custom', 'Custom...', ''],
+      ['ollama', 'Ollama', 'ollama'], ['fetch', 'Fetch', 'fetch'], ['agy', 'Antigravity CLI', 'agy'], ['custom', 'Custom...', ''],
     ]);
-    expect(HARNESS_MODEL_FLAGS).toEqual({ claude: '--model', uncloseai: '--model', gemini: '--model', codex: '--model', aider: '--model', ollama: '' });
+    expect(HARNESS_MODEL_FLAGS).toEqual({ claude: '--model', uncloseai: '--model', gemini: '--model', codex: '--model', aider: '--model', ollama: '', agy: '--model' });
   });
 
   it('process names map to the same harness keys as before', () => {
     expect(HARNESS_PROC_NAMES).toEqual({
       claude: 'claude', unclose: 'uncloseai', 'uncloseai-cli': 'uncloseai', 'uncloseai_cli.py': 'uncloseai',
-      crossbench: 'uncloseai', gemini: 'gemini', codex: 'codex', opencode: 'open-code', aider: 'aider',
+      crossbench: 'uncloseai', gemini: 'gemini', agy: 'agy', codex: 'codex', opencode: 'open-code', aider: 'aider',
       agnt: 'agnt', cursor: 'cursor',
     });
   });

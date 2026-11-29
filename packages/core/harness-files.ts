@@ -82,11 +82,27 @@ function aiderFiles(root: string): string[] {
   try { return statSync(file).isFile() ? [file] : []; } catch { return []; }
 }
 
+/**
+ * Antigravity CLI: ~/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/
+ * Prefer transcript_full.jsonl (untruncated thinking and tool args); fall back to transcript.jsonl.
+ */
+function agyFiles(root: string): string[] {
+  const out: string[] = [];
+  for (const conv of list(root).dirs) {
+    const logs = path.join(root, conv, '.system_generated', 'logs');
+    const l = list(logs);
+    if (l.files.includes('transcript_full.jsonl')) out.push(path.join(logs, 'transcript_full.jsonl'));
+    else if (l.files.includes('transcript.jsonl')) out.push(path.join(logs, 'transcript.jsonl'));
+  }
+  return out;
+}
+
 const LISTERS: Partial<Record<HarnessFormat, (root: string) => string[]>> = {
   'codex-rollout': codexFiles,
   'gemini-chat': geminiFiles,
   'continue-session': continueFiles,
   'aider-history': aiderFiles,
+  'agy-transcript': agyFiles,
 };
 
 /** Every session file of a foreign format under `root`, or null for a format laid out as `{root}/{slug}/{id}.jsonl`. */

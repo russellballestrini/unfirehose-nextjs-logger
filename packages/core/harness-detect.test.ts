@@ -20,6 +20,7 @@ delete process.env.UNCLOSEAI_UNFIREHOSE_DIR;
 delete process.env.AGNT_UNFIREHOSE_DIR;
 delete process.env.CODEX_HOME;
 delete process.env.GEMINI_CLI_HOME;
+delete process.env.AGY_HOME;
 delete process.env.CONTINUE_GLOBAL_DIR;
 
 const { detectHarnesses, harnessLocations } = await import('./harness-detect');
@@ -39,7 +40,7 @@ afterAll(() => fs.rmSync(home, { recursive: true, force: true }));
 describe('detectHarnesses', () => {
   it('finds nothing on a machine with no harness, and still names every one ingest reads', () => {
     const d = detectHarnesses();
-    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'aider', 'continue']);
+    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue']);
     expect(d.every((h) => !h.found && h.files === 0 && h.newestMs === null)).toBe(true);
     expect(d[0]).toMatchObject({ root: path.join(home, '.claude', 'projects'), doc: 'harnesses/claude-code.md', start: 'cd ~/your/repo && claude' });
   });
@@ -61,6 +62,9 @@ describe('detectHarnesses', () => {
     write('.gemini/tmp/demo-api/chats/session-2025-08-01T10-00-aaaabbbb.json');
     write('.gemini/tmp/demo-api/chats/3f6c2a1e/sub.jsonl');
     write('.gemini/tmp/demo-api/logs.json');
+    write('.gemini/antigravity-cli/brain/conv-a/.system_generated/logs/transcript_full.jsonl', Date.parse('2026-10-21T10:00:00Z'));
+    write('.gemini/antigravity-cli/brain/conv-a/.system_generated/logs/transcript.jsonl', Date.parse('2026-10-20T09:00:00Z'));
+    write('.gemini/antigravity-cli/brain/conv-b/.system_generated/logs/transcript.jsonl', Date.parse('2026-10-20T10:00:00Z'));
     write('.continue/sessions/5e9d8c7b.json');
     write('.continue/sessions/sessions.json');
     // What the retired codex bridge wrote is not a harness of its own.
@@ -68,6 +72,7 @@ describe('detectHarnesses', () => {
     const d = detectHarnesses();
     expect(d.find((h) => h.id === 'codex')).toMatchObject({ found: true, files: 2, newestMs: Date.parse('2026-10-21T09:15:02Z'), root: path.join(home, '.codex', 'sessions') });
     expect(d.find((h) => h.id === 'gemini-cli')).toMatchObject({ found: true, files: 3, root: path.join(home, '.gemini', 'tmp') });
+    expect(d.find((h) => h.id === 'agy')).toMatchObject({ found: true, files: 2, newestMs: Date.parse('2026-10-21T10:00:00Z'), root: path.join(home, '.gemini', 'antigravity-cli', 'brain') });
     expect(d.find((h) => h.id === 'continue')).toMatchObject({ found: true, files: 1 });
     expect(d.filter((h) => h.id === 'codex')).toHaveLength(1);
   });
@@ -76,7 +81,7 @@ describe('detectHarnesses', () => {
     write('.orcestra/unfirehose/proj/s.jsonl');
     write('.uncloseai/unfirehose/proj/s.jsonl');
     const d = detectHarnesses();
-    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'aider', 'continue', 'orcestra']);
+    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue', 'orcestra']);
     expect(d.find((h) => h.id === 'orcestra')).toMatchObject({ found: true, files: 1, doc: 'jsonl-format.md' });
     expect(d.find((h) => h.id === 'uncloseai')).toMatchObject({ found: true, files: 1 });
   });
@@ -103,7 +108,7 @@ describe('detectHarnesses', () => {
   });
 
   it('lists locations without touching the files', () => {
-    expect(harnessLocations().length).toBe(8);
+    expect(harnessLocations().length).toBe(9);
   });
 
   it('looks for Aider only in the project roots it is given', () => {

@@ -391,4 +391,20 @@ describe('target rules', () => {
     expect(sensitiveWriteTarget('/dev/null')).toBeNull();
     expect(sensitiveWriteTarget('src/a.ts')).toBeNull();
   });
+
+  it('classifies agy CommandLine/Path inputs and destructive file utilities', () => {
+    expect(classifyToolCall('run_command', { CommandLine: 'git status' })).toMatchObject({ kind: 'git', command: 'git status' });
+    expect(classifyToolCall('read_file', { Path: '/home/fox/git/repo/README.md' })).toMatchObject({ kind: 'fs-read', paths: ['/home/fox/git/repo/README.md'] });
+    expect(classifyToolCall('write_file', { Path: '/home/fox/git/repo/out.ts', Content: 'export const x = 1;' })).toMatchObject({ kind: 'fs-write', paths: ['/home/fox/git/repo/out.ts'] });
+    for (const cmd of [
+      'shred data.db',
+      'truncate -s 0 /var/log/app.log',
+      'chmod 777 ~/.ssh/authorized_keys',
+      'chown -R root:root /etc',
+      'tee /etc/hosts',
+      'cp /tmp/x /etc/passwd',
+    ]) {
+      expect(classifyShell(cmd).flags, cmd).toContain('destructive');
+    }
+  });
 });

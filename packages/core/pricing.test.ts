@@ -24,6 +24,9 @@ const OPENROUTER: CatalogEntry[] = [
   // dropped from the catalog — deliberately absent here, so the pin is doing
   // real work rather than papering over a $0 listing that still exists.
   { id: 'z-ai/glm-5.3-flash',       source: 'openrouter', input: 0.075, output: 0.25, cacheRead: 0.015, cacheWrite: 0, fetchedAt: 0 },
+  { id: 'google/gemini-4-neon',     source: 'openrouter', input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0.0833, fetchedAt: 0 },
+  { id: 'google/gemini-3.5-flash',  source: 'openrouter', input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0, fetchedAt: 0 },
+  { id: 'google/gemini-3.5-flash-thinking', source: 'openrouter', input: 2.0, output: 12, cacheRead: 0.2, cacheWrite: 0, fetchedAt: 0 },
 ];
 
 const NOUS: CatalogEntry[] = [
@@ -81,6 +84,27 @@ describe('alias resolution', () => {
     expect(p?.matchedId).toBe('qwen/qwen3.8-27b');
     expect(p?.input).toBe(0.42);
     expect(p?.output).toBe(3.0);
+  });
+
+  it('maps Gemini names and strips reasoning-effort suffixes as fallback', () => {
+    const c = aliasCandidates('gemini-4-neon-high');
+    expect(c).toContain('google/gemini-4-neon');
+    expect(c).toContain('gemini/gemini-4-neon');
+    expect(c.indexOf('google/gemini-4-neon-high')).toBeLessThan(c.indexOf('google/gemini-4-neon'));
+
+    for (const variant of ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low']) {
+      const p = resolvePrice(variant);
+      expect(p?.source).toBe('openrouter');
+      expect(p?.matchedId).toBe('google/gemini-4-neon');
+      expect(p?.input).toBe(3);
+      expect(p?.output).toBe(15);
+      expect(p?.cacheRead).toBe(0.15);
+    }
+
+    // A separately listed -thinking SKU still matches itself ahead of the base model.
+    const thinking = resolvePrice('gemini-3.5-flash-thinking');
+    expect(thinking?.matchedId).toBe('google/gemini-3.5-flash-thinking');
+    expect(thinking?.input).toBe(2.0);
   });
 });
 

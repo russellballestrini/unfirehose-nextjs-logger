@@ -285,6 +285,31 @@ const QUANT_SUFFIX = /-(int[48]|fp8|fp16|bf16|gptq|awq|gguf|exl[23]|q[2-8]_[a-z0
 const WEIGHTS_FILE_SUFFIX = /\.(gguf|safetensors|bin|pt)\b/gi;
 const REPO_TAG_SUFFIX = /:[a-z0-9_.-]+$/i;
 const HF_HOST_PREFIX = /^hf\.co\//i;
+// Reasoning-effort tier suffixes that harnesses such as agy append to a model
+// id (`gemini-4-neon-high`, `gemini-4-neon-low`). Tried only after the exact
+// name so a separately priced `-thinking` SKU still matches itself first.
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max|thinking)$/i;
+
+function pushStemCandidates(stem: string, push: (s: string) => void): void {
+  if (!stem) return;
+  push(stem);
+
+  // Anthropic names log as `claude-opus-4-8`; OpenRouter uses
+  // `claude-opus-4.8`, while models.dev and LiteLLM keep our dashed form.
+  const dotted = stem.replace(/^(claude-[a-z]+)-(\d+)-(\d+)/i, '$1-$2.$3');
+  push(dotted);
+  push(`anthropic/${dotted}`);
+  if (/^claude-/i.test(stem)) push(`anthropic/${stem}`);
+
+  // Google Gemini, Qwen, Hermes, and xAI carry known vendor namespaces upstream.
+  if (/^gemini-/i.test(stem)) {
+    push(`google/${stem}`);
+    push(`gemini/${stem}`);
+  }
+  if (/^qwen/i.test(stem)) push(`qwen/${stem}`);
+  if (/^hermes/i.test(stem)) push(`nousresearch/${stem}`);
+  if (/^grok/i.test(stem)) push(`x-ai/${stem}`);
+}
 
 /**
  * Normalize one of our logged model names toward an upstream catalog id.
@@ -360,21 +385,10 @@ function computeAliasCandidates(model: string): string[] {
     dequant = next;
   }
 
+  for (const stem of [bare, dequant]) pushStemCandidates(stem, push);
   for (const stem of [bare, dequant]) {
-    if (!stem) continue;
-    push(stem);
-
-    // Anthropic names log as `claude-opus-4-8`; OpenRouter uses
-    // `claude-opus-4.8`, while models.dev and LiteLLM keep our dashed form.
-    const dotted = stem.replace(/^(claude-[a-z]+)-(\d+)-(\d+)/i, '$1-$2.$3');
-    push(dotted);
-    push(`anthropic/${dotted}`);
-    if (/^claude-/i.test(stem)) push(`anthropic/${stem}`);
-
-    // Qwen / Hermes families carry a known vendor namespace upstream.
-    if (/^qwen/i.test(stem)) push(`qwen/${stem}`);
-    if (/^hermes/i.test(stem)) push(`nousresearch/${stem}`);
-    if (/^grok/i.test(stem)) push(`x-ai/${stem}`);
+    const stripped = stem.replace(EFFORT_SUFFIX, '');
+    if (stripped !== stem) pushStemCandidates(stripped, push);
   }
 
   return out;

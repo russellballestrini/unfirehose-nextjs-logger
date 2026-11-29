@@ -69,6 +69,7 @@ The `docs/` directory contains the full spec:
 | [Fetch](docs/harnesses/fetch.md) | Anthropic | Supported |
 | [uncloseai-cli](docs/harnesses/uncloseai-cli.md) | Local (Hermes) | Supported |
 | [Gemini CLI](docs/harnesses/gemini-cli.md) | Google | Supported |
+| [Antigravity CLI (agy)](docs/harnesses/agy.md) | Google | Supported |
 | [OpenAI Codex](docs/harnesses/openai-codex.md) | OpenAI | Supported |
 | [Aider](docs/harnesses/aider.md) | Multi-provider | Supported |
 | [Cursor](docs/harnesses/cursor.md) | Multi-provider | Researched |
