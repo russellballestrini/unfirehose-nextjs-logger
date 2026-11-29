@@ -36,6 +36,21 @@ export async function POST(request: NextRequest) {
 
     mkdirSync(ATTACHMENTS_DIR, { recursive: true });
 
+    // Read buffers before opening the synchronous SQLite transaction.
+    const prepared = await Promise.all(
+      files.map(async (file) => {
+        const buffer = Buffer.from(await file.arrayBuffer());
+        const hash = createHash('sha256').update(buffer).digest('hex');
+        return {
+          buffer,
+          hash,
+          filename: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          sizeBytes: file.size,
+        };
+      }),
+    );
+
     const db = getDb();
     const now = new Date().toISOString();
     const attachments: any[] = [];
@@ -45,29 +60,29 @@ export async function POST(request: NextRequest) {
       VALUES (?, ?, ?, ?, ?, ?)
     `);
 
-    for (const file of files) {
-      const buffer = Buffer.from(await file.arrayBuffer());
-      const hash = createHash('sha256').update(buffer).digest('hex');
-      const destPath = path.join(ATTACHMENTS_DIR, hash);
+    const storeFiles = db.transaction(() => {
+      for (const item of prepared) {
+        const destPath = path.join(ATTACHMENTS_DIR, item.hash);
+        if (!existsSync(destPath)) {
+          writeFileSync(destPath, item.buffer);
+        }
 
-      if (!existsSync(destPath)) {
-        writeFileSync(destPath, buffer);
+        const result = insert.run(
+          Number(todoId), item.filename, item.mimeType,
+          item.sizeBytes, item.hash, now
+        );
+
+        attachments.push({
+          id: Number(result.lastInsertRowid),
+          todoId: Number(todoId),
+          filename: item.filename,
+          mimeType: item.mimeType,
+          sizeBytes: item.sizeBytes,
+          hash: item.hash,
+        });
       }
-
-      const result = insert.run(
-        Number(todoId), file.name, file.type || 'application/octet-stream',
-        file.size, hash, now
-      );
-
-      attachments.push({
-        id: Number(result.lastInsertRowid),
-        todoId: Number(todoId),
-        filename: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: file.size,
-        hash,
-      });
-    }
+    });
+    storeFiles();
 
     return NextResponse.json({ ok: true, attachments });
   } catch (err: any) {
@@ -113,33 +128,39 @@ export async function DELETE(request: NextRequest) {
       return jsonError('id required', 400);
     }
 
-    // Get the attachment to find its hash before deleting
-    const attachment = db.prepare(
-      'SELECT hash FROM todo_attachments WHERE id = ?'
-    ).get(id) as any;
+    // Wrap lookup, DB delete, reference count check, and file unlink in a
+    // single SQLite transaction so concurrent uploads of the same hash cannot
+    // race between the count check and unlinkSync.
+    const deleteAndCleanup = db.transaction((attachmentId: unknown) => {
+      const attachment = db.prepare(
+        'SELECT hash FROM todo_attachments WHERE id = ?'
+      ).get(attachmentId) as { hash: string } | undefined;
 
-    if (!attachment) {
-      return jsonError('attachment not found', 404);
-    }
+      if (!attachment) return null;
 
-    const { hash } = attachment;
+      db.prepare('DELETE FROM todo_attachments WHERE id = ?').run(attachmentId);
 
-    // Delete the row
-    db.prepare('DELETE FROM todo_attachments WHERE id = ?').run(id);
+      // Check if any other rows reference this hash. tool_results shares this
+      // blob store, and its payloads are unrecoverable once Claude Code's
+      // cleanup sweep removes the on-disk original — so it counts as a holder.
+      const remaining = db.prepare(
+        `SELECT (SELECT COUNT(*) FROM todo_attachments WHERE hash = ?)
+              + (SELECT COUNT(*) FROM tool_results WHERE hash = ?) AS c`
+      ).get(attachment.hash, attachment.hash) as { c: number };
 
-    // Check if any other rows reference this hash. tool_results shares this
-    // blob store, and its payloads are unrecoverable once Claude Code's
-    // cleanup sweep removes the on-disk original — so it counts as a holder.
-    const remaining = db.prepare(
-      `SELECT (SELECT COUNT(*) FROM todo_attachments WHERE hash = ?)
-            + (SELECT COUNT(*) FROM tool_results WHERE hash = ?) AS c`
-    ).get(hash, hash) as any;
-
-    if (remaining.c === 0) {
-      const filePath = path.join(ATTACHMENTS_DIR, hash);
-      if (existsSync(filePath)) {
-        unlinkSync(filePath);
+      if (remaining.c === 0) {
+        const filePath = path.join(ATTACHMENTS_DIR, attachment.hash);
+        if (existsSync(filePath)) {
+          unlinkSync(filePath);
+        }
       }
+
+      return attachment.hash;
+    });
+
+    const deletedHash = deleteAndCleanup(id);
+    if (!deletedHash) {
+      return jsonError('attachment not found', 404);
     }
 
     return NextResponse.json({ ok: true });

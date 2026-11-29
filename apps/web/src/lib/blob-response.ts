@@ -21,6 +21,17 @@ import { UNFIREHOSE_DIR, getDb } from '@unturf/unfirehose/db/schema';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 
+/** Media types safe to render inline; everything else is forced to download. */
+const INLINE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'text/plain',
+  'application/pdf',
+]);
+
 /** Where a blob lives, once we trust its name. */
 export const blobPath = (hash: string) => path.join(UNFIREHOSE_DIR, 'attachments', hash);
 
@@ -32,6 +43,13 @@ export const blobPath = (hash: string) => path.join(UNFIREHOSE_DIR, 'attachments
 export function downloadName(name: string | null | undefined, fallback: string): string {
   const base = path.basename(name ?? '').replace(/["\\]/g, '').replace(/[\x00-\x1f\x7f]/g, '');
   return base || fallback;
+}
+
+/** Choose inline only for safe raster images, plain text, and PDFs; force attachment for active content. */
+export function contentDispositionFor(mimeType: string | null | undefined, filename: string): string {
+  const normalized = (mimeType ?? '').split(';', 1)[0].trim().toLowerCase();
+  const mode = INLINE_MIME_TYPES.has(normalized) ? 'inline' : 'attachment';
+  return `${mode}; filename="${filename}"`;
 }
 
 /**
@@ -53,10 +71,13 @@ export function serveBlob(
     return new Response('File not found on disk', { status: 404 });
   }
 
+  const contentType = mimeType || 'application/octet-stream';
   return new Response(readFileSync(file), {
     headers: {
-      'Content-Type': mimeType || 'application/octet-stream',
-      'Content-Disposition': `inline; filename="${downloadName(filename, hash)}"`,
+      'Content-Type': contentType,
+      'Content-Disposition': contentDispositionFor(contentType, downloadName(filename, hash)),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
       'Cache-Control': 'public, max-age=31536000, immutable',
     },
   });

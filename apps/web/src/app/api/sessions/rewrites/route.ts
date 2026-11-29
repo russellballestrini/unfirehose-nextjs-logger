@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clampInt } from '@/lib/sql-filters';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { getRewrites, getRewriteSummary } from '@unturf/unfirehose/db/rewrite-watch';
 
@@ -17,8 +18,8 @@ export const revalidate = 0;
  */
 export async function GET(request: NextRequest) {
   const q = request.nextUrl.searchParams;
-  const limit = Math.max(1, Math.min(parseInt(q.get('limit') ?? '50', 10) || 50, 1000));
-  const hours = Math.max(0, parseFloat(q.get('hours') ?? '24') || 24);
+  const limit = clampInt(q.get('limit'), 50, 1, 1000);
+  const hours = clampInt(q.get('hours'), 24, 1, 24 * 365);
   const session = q.get('session') || undefined;
   const harness = q.get('harness') || undefined;
   const db = getDb();

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { execFile } from 'child_process';
-import { readFile, unlink, appendFile } from 'fs/promises';
-import { join } from 'path';
+import { readFile, unlink, appendFile, realpath, lstat } from 'fs/promises';
+import { basename, dirname, join, sep } from 'path';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
 import { repoPathForProject } from '@unturf/unfirehose/db/repo-path';
 import { gitExec } from '@unturf/unfirehose/git-exec';
@@ -9,6 +9,28 @@ import { gitExec } from '@unturf/unfirehose/git-exec';
 import { gitStatusCache, invalidateProject } from '@/lib/project-caches';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+
+function isWithinDir(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root + sep);
+}
+
+async function safeUnlinkInRepo(repoPath: string, file: string): Promise<'ok' | 'outside'> {
+  const fullPath = join(repoPath, file);
+  const [realRepo, realParent] = await Promise.all([
+    realpath(repoPath),
+    realpath(dirname(fullPath)),
+  ]);
+  if (!isWithinDir(realRepo, realParent)) {
+    return 'outside';
+  }
+  const safeTarget = join(realParent, basename(fullPath));
+  const st = await lstat(safeTarget);
+  if (st.isDirectory()) {
+    throw new Error('Cannot unlink a directory');
+  }
+  await unlink(safeTarget);
+  return 'ok';
+}
 
 // GET: return git status + diff for a project
 export async function GET(
@@ -209,8 +231,8 @@ export async function DELETE(
       return NextResponse.json({ error: 'File path required' }, { status: 400 });
     }
 
-    // Prevent path traversal
-    if (file.includes('..') || file.startsWith('/')) {
+    // Prevent path traversal and newline/NUL injection (including into .gitignore)
+    if (file.includes('..') || file.startsWith('/') || /[\r\n\0]/.test(file)) {
       return NextResponse.json({ error: 'Invalid file path' }, { status: 400 });
     }
 
@@ -233,19 +255,21 @@ export async function DELETE(
       }
       // Remove from git tracking if tracked
       try {
-        await gitExec(repoPath, ['rm', '--cached', file]);
+        await gitExec(repoPath, ['rm', '--cached', '--', file]);
       } catch { /* not tracked — that's fine */ }
       return NextResponse.json({ success: true, action: 'gitignore', file });
     }
 
     if (action === 'delete') {
-      const fullPath = join(repoPath, file);
       // Remove from git index first (handles both tracked and staged)
       try {
-        await gitExec(repoPath, ['rm', '-f', file]);
+        await gitExec(repoPath, ['rm', '-f', '--', file]);
       } catch {
-        // Not tracked — delete from filesystem directly
-        await unlink(fullPath);
+        // Not tracked — verify canonical parent dir + lstat before deleting from disk
+        const outcome = await safeUnlinkInRepo(repoPath, file);
+        if (outcome === 'outside') {
+          return NextResponse.json({ error: 'Invalid file path' }, { status: 400 });
+        }
       }
       return NextResponse.json({ success: true, action: 'delete', file });
     }
@@ -253,11 +277,11 @@ export async function DELETE(
     if (action === 'restore') {
       // Unstage staged changes (handles staged deletion, staged addition, etc.)
       try {
-        await gitExec(repoPath, ['restore', '--staged', file]);
+        await gitExec(repoPath, ['restore', '--staged', '--', file]);
       } catch { /* not staged — that's fine */ }
       // Also restore working tree if file is missing (e.g. after git rm)
       try {
-        await gitExec(repoPath, ['restore', file]);
+        await gitExec(repoPath, ['restore', '--', file]);
       } catch { /* not in HEAD — that's fine */ }
       return NextResponse.json({ success: true, action: 'restore', file });
     }

@@ -19,9 +19,21 @@ Rules:
 - No attribution lines
 - Just the raw commit message text, nothing else`;
 
+const FETCH_TIMEOUT_MS = 30_000;
+
+function isAllowedHttpUrl(endpoint: string): boolean {
+  try {
+    const { protocol } = new URL(endpoint);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 async function callAnthropic(provider: LlmProvider, userContent: string): Promise<string> {
   const res = await fetch(provider.endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
       'Content-Type': 'application/json',
       'x-api-key': provider.apiKey,
@@ -52,6 +64,7 @@ async function callOpenAI(provider: LlmProvider, userContent: string): Promise<s
 
   const res = await fetch(provider.endpoint, {
     method: 'POST',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers,
     body: JSON.stringify({
       model: provider.model,
@@ -95,6 +108,13 @@ export async function POST(
       error: 'No LLM provider available. Configure one in Settings, or sign in to Claude Code Max.',
       providers: [],
     }, { status: 400 });
+  }
+
+  if (!isAllowedHttpUrl(provider.endpoint)) {
+    return NextResponse.json(
+      { error: 'Invalid LLM endpoint URL: only http and https schemes are allowed' },
+      { status: 400 },
+    );
   }
 
   try {

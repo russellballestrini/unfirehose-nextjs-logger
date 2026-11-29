@@ -27,7 +27,15 @@ let toolResultHashes: string[];
 let nextId: number;
 let dbThrows: string | null;
 
+let transactionCalls = 0;
+
 const db = {
+  transaction<T extends (...args: never[]) => unknown>(fn: T): T {
+    return ((...args: Parameters<T>) => {
+      transactionCalls++;
+      return fn(...args);
+    }) as T;
+  },
   prepare(sql: string) {
     if (dbThrows) throw new Error(dbThrows);
     return {
@@ -84,7 +92,7 @@ const remove = (body: unknown) => DELETE({ json: async () => body } as never);
 const sha = (s: string) => createHash('sha256').update(Buffer.from(s)).digest('hex');
 const onDisk = (h: string) => fs.existsSync(path.join(dir, 'attachments', h));
 
-beforeEach(() => { attachments = []; toolResultHashes = []; nextId = 1; dbThrows = null; });
+beforeEach(() => { attachments = []; toolResultHashes = []; nextId = 1; dbThrows = null; transactionCalls = 0; });
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('uploading', () => {
@@ -210,5 +218,13 @@ describe('deleting', () => {
     const res = await remove({ id: 404 });
     expect(res.status).toBe(404);
     expect((await res.json()).error).toBe('attachment not found');
+  });
+
+  it('executes delete and ref-count check inside a database transaction', async () => {
+    await upload(1, [file('tx.txt', 'tx bytes')]);
+    transactionCalls = 0;
+    const res = await remove({ id: 1 });
+    expect(res.status).toBe(200);
+    expect(transactionCalls).toBe(1);
   });
 });

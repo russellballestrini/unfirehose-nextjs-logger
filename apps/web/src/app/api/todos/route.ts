@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { jsonError } from '@/lib/json-error';
+import { clampInt } from '@/lib/sql-filters';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { uuidv7 } from '@unturf/unfirehose/uuidv7';
 import { recordTriage } from '@unturf/unfirehose/db/triage';
@@ -8,6 +9,10 @@ import { resolveProjectPath } from '@unturf/unfirehose/project-name';
 import { execAsync } from '@unturf/unfirehose/git-exec';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+
+const VALID_TODO_STATUSES = new Set([
+  'pending', 'in_progress', 'completed', 'cancelled', 'blocked', 'obsolete', 'deleted',
+]);
 
 export async function POST(request: NextRequest) {
   try {
@@ -69,6 +74,9 @@ export async function PATCH(request: NextRequest) {
     const body = await request.json();
     const { id, estimatedMinutes, status, content } = body;
     if (!id) return jsonError('id required', 400);
+    if (status !== undefined && status !== null && (typeof status !== 'string' || !VALID_TODO_STATUSES.has(status))) {
+      return jsonError('invalid status', 400);
+    }
 
     if (content !== undefined) {
       db.prepare('UPDATE todos SET content = ?, updated_at = datetime(\'now\') WHERE id = ?')
@@ -188,7 +196,7 @@ export async function GET(request: NextRequest) {
     // The board shows completed work for a few days and discards the rest —
     // it was doing that in the browser, after downloading all 1,988 of them.
     // 2.27 MB per poll to render a few dozen cards.
-    const completedDays = Math.max(0, Math.min(365, Number(url.searchParams.get('completedDays') ?? 7)));
+    const completedDays = clampInt(url.searchParams.get('completedDays'), 7, 0, 365);
     query += ` AND (t.status != 'completed'
                     OR COALESCE(t.completed_at, t.updated_at) >= datetime('now', '-' || ? || ' days'))`;
     params.push(completedDays);
@@ -201,7 +209,7 @@ export async function GET(request: NextRequest) {
     // was 2.27 MB of JSON rendered as ~2,000 cards. The counts below still
     // report the true totals; this bounds what is drawn. A project-scoped
     // board asks for everything, because a project has tens, not thousands.
-    const limit = Math.max(1, Math.min(2000, Number(url.searchParams.get('limit') ?? (project ? 2000 : 400))));
+    const limit = clampInt(url.searchParams.get('limit'), project ? 2000 : 400, 1, 2000);
     params.push(limit);
 
     const todos = db.prepare(query).all(...params) as any[];

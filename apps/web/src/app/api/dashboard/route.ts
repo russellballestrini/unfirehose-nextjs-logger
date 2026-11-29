@@ -14,7 +14,7 @@ export async function GET(request: NextRequest) {
   // An unknown range was built as 7d and stored under its own name, where
   // the worker never refreshed it: a stale copy served forever, and a
   // settings row per typo. /api/tokens refuses one the same way.
-  if (!(range in DASHBOARD_RANGES)) {
+  if (!Object.hasOwn(DASHBOARD_RANGES, range)) {
     return NextResponse.json(
       { error: `Unknown range "${range}"`, ranges: Object.keys(DASHBOARD_RANGES) },
       { status: 400 },

@@ -181,4 +181,11 @@ describe('GET /api/dashboard — ranges', () => {
     const rows = db.prepare("SELECT COUNT(*) AS n FROM settings WHERE key LIKE 'dashboard_7days%'").get() as { n: number };
     expect(rows.n).toBe(0);
   });
+
+  it('rejects Object.prototype keys like toString and constructor with 400', async () => {
+    for (const key of ['toString', 'constructor', 'valueOf']) {
+      const res = await GET(req(key));
+      expect(res.status).toBe(400);
+    }
+  });
 });

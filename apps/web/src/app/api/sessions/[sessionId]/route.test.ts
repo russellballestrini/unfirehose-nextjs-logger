@@ -12,8 +12,9 @@ vi.mock('@unturf/unfirehose/session-paths', () => ({
   }),
 }));
 
+const statMock = vi.fn().mockResolvedValue({ size: 1024 });
 vi.mock('fs/promises', () => ({
-  stat: vi.fn().mockResolvedValue({ size: 1024 }),
+  stat: (...args: unknown[]) => statMock(...args),
 }));
 
 vi.mock('@unturf/unfirehose/jsonl-reader', () => ({
@@ -65,5 +66,50 @@ describe('GET /api/sessions/:sessionId', () => {
       { params: Promise.resolve({ sessionId: 'abc' }) },
     );
     expect(res.headers.get('Content-Type')).toBe('application/x-ndjson');
+  });
+
+  it('rejects path-traversal project or sessionId with 400', async () => {
+    for (const badProject of ['../etc', 'a/b', 'a\\b', 'proj\0x']) {
+      const res = await GET(
+        req(`/api/sessions/abc?project=${encodeURIComponent(badProject)}`),
+        { params: Promise.resolve({ sessionId: 'abc' }) },
+      );
+      expect(res.status).toBe(400);
+    }
+    for (const badSession of ['../secret', 'a/b', 'a\\b', 's\0x']) {
+      const res = await GET(
+        req('/api/sessions/x?project=proj'),
+        { params: Promise.resolve({ sessionId: badSession }) },
+      );
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it('omits raw filesystem paths from 404 responses', async () => {
+    statMock.mockRejectedValueOnce(new Error('ENOENT'));
+    const res = await GET(
+      req('/api/sessions/missing?project=proj'),
+      { params: Promise.resolve({ sessionId: 'missing' }) },
+    );
+    expect(res.status).toBe(404);
+    const data = await res.json();
+    expect(data.error).toBe('Session file not found');
+    expect(data).not.toHaveProperty('path');
+  });
+
+  it('clamps negative or NaN limit so it cannot bypass the cap', async () => {
+    const neg = await (await GET(
+      req('/api/sessions/abc?project=proj&limit=-1'),
+      { params: Promise.resolve({ sessionId: 'abc' }) },
+    )).json();
+    expect(neg.limit).toBe(1);
+    expect(neg.entries).toHaveLength(1);
+
+    const nan = await (await GET(
+      req('/api/sessions/abc?project=proj&limit=notanumber'),
+      { params: Promise.resolve({ sessionId: 'abc' }) },
+    )).json();
+    expect(nan.limit).toBe(500);
+    expect(nan.entries).toHaveLength(2);
   });
 });

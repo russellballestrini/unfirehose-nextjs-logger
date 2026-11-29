@@ -55,6 +55,8 @@ describe('GET', () => {
   it('caps the window at ninety days and floors it at one hour', async () => {
     expect((await (await get('?hours=99999')).json()).hours).toBe(24 * 90);
     expect((await (await get('?hours=0')).json()).hours).toBe(1);
+    expect((await (await get('?hours=abc')).json()).hours).toBe(24);
+    expect((await (await get('?hours=-10')).json()).hours).toBe(1);
   });
 
   it('says prefix caching is unknown, not off, when the engine did not report it', async () => {

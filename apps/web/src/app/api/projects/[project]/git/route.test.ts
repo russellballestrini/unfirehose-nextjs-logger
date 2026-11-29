@@ -28,11 +28,15 @@ vi.mock('@unturf/unfirehose/git-exec', () => ({
 }));
 
 const appended: Array<[string, string]> = [];
+const unlinked: string[] = [];
 let gitignore: string | Error = new Error('ENOENT');
+let realpathMap: Record<string, string> = {};
 vi.mock('fs/promises', () => ({
   readFile: async () => { if (gitignore instanceof Error) throw gitignore; return gitignore; },
   appendFile: async (p: string, data: string) => { appended.push([p, data]); },
-  unlink: async () => {},
+  unlink: async (p: string) => { unlinked.push(p); },
+  realpath: async (p: string) => realpathMap[p] ?? p,
+  lstat: async () => ({ isDirectory: () => false }),
 }));
 
 const { GET, POST, DELETE } = await import('./route');
@@ -44,7 +48,7 @@ const call = (fn: typeof POST, body: unknown) =>
   fn({ json: async () => body } as never, ctx() as never);
 
 beforeEach(() => {
-  ran = []; appended.length = 0;
+  ran = []; appended.length = 0; unlinked.length = 0; realpathMap = {};
   repoPath = '/home/fox/git/demo';
   gitignore = new Error('ENOENT');
   for (const k of Object.keys(settings)) delete settings[k];
@@ -177,7 +181,15 @@ describe('DELETE — removing and ignoring files', () => {
     const body = await (await call(DELETE, { file: 'notes.txt', action: 'gitignore' })).json();
     expect(body).toMatchObject({ success: true, action: 'gitignore', file: 'notes.txt' });
     expect(appended[0][1]).toBe('notes.txt\n');
-    expect(ran).toContain('rm --cached notes.txt');
+    expect(ran).toContain('rm --cached -- notes.txt');
+  });
+
+  it('rejects CR/LF injection in .gitignore entries', async () => {
+    for (const bad of ['foo\n!*.key', 'foo\r\nbar']) {
+      const res = await call(DELETE, { file: bad, action: 'gitignore' });
+      expect(res.status).toBe(400);
+    }
+    expect(appended).toEqual([]);
   });
 
   it('does not add a second copy of an entry already there', async () => {
@@ -199,13 +211,22 @@ describe('DELETE — removing and ignoring files', () => {
     impl = async (args) => { if (args[0] === 'rm') throw new Error('did not match any files'); return ''; };
     const body = await (await call(DELETE, { file: 'scratch.txt', action: 'delete' })).json();
     expect(body).toMatchObject({ success: true, action: 'delete' });
+    expect(unlinked).toEqual(['/home/fox/git/demo/scratch.txt']);
+  });
+
+  it('refuses to unlink a file whose parent directory symlinks outside the repo', async () => {
+    impl = async (args) => { if (args[0] === 'rm') throw new Error('not tracked'); return ''; };
+    realpathMap['/home/fox/git/demo/linkdir'] = '/etc';
+    const res = await call(DELETE, { file: 'linkdir/target.txt', action: 'delete' });
+    expect(res.status).toBe(400);
+    expect(unlinked).toEqual([]);
   });
 
   it('restores a file from both the index and the working tree', async () => {
     // A file removed with git rm is gone from both, and unstaging alone
     // leaves an empty space where the file was.
     await call(DELETE, { file: 'a.ts', action: 'restore' });
-    expect(ran).toEqual(['restore --staged a.ts', 'restore a.ts']);
+    expect(ran).toEqual(['restore --staged -- a.ts', 'restore -- a.ts']);
   });
 });
 

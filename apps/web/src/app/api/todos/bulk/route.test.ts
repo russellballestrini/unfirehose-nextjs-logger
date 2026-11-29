@@ -131,4 +131,14 @@ describe('PATCH /api/todos/bulk', () => {
     const data = await res.json();
     expect(data.updated).toBe(1);
   });
+
+  it('rejects invalid status values with 400', async () => {
+    const pid = seedProject('bad-bulk-status');
+    const tid = seedTodo(pid, 'Real task');
+
+    const res = await PATCH(req({ ids: [tid], status: 'totally_bogus' }));
+    expect(res.status).toBe(400);
+    const todo = db.prepare('SELECT status FROM todos WHERE id = ?').get(tid) as any;
+    expect(todo.status).toBe('pending');
+  });
 });

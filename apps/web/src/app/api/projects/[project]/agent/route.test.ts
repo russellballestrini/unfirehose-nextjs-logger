@@ -295,7 +295,31 @@ describe('when the nudged agent exits', () => {
     await post({ action: 'nudge' });
     await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 1000);
     child.handlers.close?.(143);
+    expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
     expect(JSON.parse(lastAction().result!).severity).toBe('warning');
+  });
+
+  it('clears the kill timer on spawn error so no timer leaks', async () => {
+    vi.useFakeTimers();
+    await post({ action: 'nudge' });
+    expect(vi.getTimerCount()).toBe(1);
+    child.handlers.error?.(new Error('EACCES'));
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+  });
+
+  it('caps accumulated stdout and stderr buffers rather than growing unbounded', async () => {
+    await post({ action: 'nudge' });
+    const huge = Buffer.from('a'.repeat(300 * 1024));
+    child.handlers['stdout:data']?.(huge);
+    child.handlers['stdout:data']?.(huge);
+    child.handlers['stdout:data']?.(huge);
+    child.handlers['stderr:data']?.(huge);
+    child.handlers['stderr:data']?.(huge);
+    child.handlers.close?.(1);
+    const parsed = JSON.parse(lastAction().result!);
+    expect(parsed.response.length).toBeLessThanOrEqual(5000);
+    expect(parsed.stderr.length).toBeLessThanOrEqual(1500);
   });
 });

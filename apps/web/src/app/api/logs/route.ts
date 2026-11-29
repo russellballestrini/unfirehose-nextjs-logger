@@ -1,4 +1,4 @@
-import { buildWhere, inClause } from '@/lib/sql-filters';
+import { buildWhere, clampInt, inClause, ownLookup } from '@/lib/sql-filters';
 import { summarise } from '@/lib/log-preview';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
@@ -37,8 +37,8 @@ const HAS_REASONING =
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   const projectFilter = url.searchParams.get('project');
-  const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '100'), 500);
-  const offset = parseInt(url.searchParams.get('offset') ?? '0');
+  const limit = clampInt(url.searchParams.get('limit'), 100, 1, 500);
+  const offset = clampInt(url.searchParams.get('offset'), 0, 0, 1_000_000);
   const typesParam = url.searchParams.get('types');
   const types = typesParam?.split(',') ?? [...MESSAGE_TYPES];
   const search = url.searchParams.get('search')?.trim();
@@ -65,7 +65,7 @@ export async function GET(request: NextRequest) {
       ['m.timestamp >= ?', dateFrom],
       // A date with no time means the whole of that day.
       ['m.timestamp <= ?', dateTo && `${dateTo}T23:59:59`],
-      SIDECHAIN_CLAUSES[sidechainParam],
+      ownLookup(SIDECHAIN_CLAUSES, sidechainParam),
       // Through the cold path too: a search reaches text past a retention
       // window, decompressing it as it goes (db/block-cold.ts).
       search ? [`(${blockTextSql('cb_search')} LIKE ? OR ${blockToolInputSql('cb_search')} LIKE ?)`, `%${search}%`, `%${search}%`] : null,

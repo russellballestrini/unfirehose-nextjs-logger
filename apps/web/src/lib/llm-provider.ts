@@ -75,11 +75,23 @@ async function firstModelOn(host: string): Promise<string | null> {
   }
 }
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/** True only when the parsed URL hostname itself is a loopback address. */
+export function isLocalEndpoint(endpoint: string): boolean {
+  try {
+    const { hostname } = new URL(endpoint);
+    return LOCAL_HOSTS.has(hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveProvider(settings: Record<string, string>, vaultKey?: string): Promise<LlmProvider | null> {
   // 1. User-configured provider + vault key takes priority
   if (settings.llm_commit_endpoint) {
     const apiKey = vaultKey || settings.llm_commit_api_key || '';
-    const isLocal = settings.llm_commit_endpoint.includes('localhost') || settings.llm_commit_endpoint.includes('127.0.0.1');
+    const isLocal = isLocalEndpoint(settings.llm_commit_endpoint);
     if (!apiKey && !isLocal) return null;
     return {
       type: 'openai-compatible',

@@ -91,6 +91,15 @@ describe('before anything is sent', () => {
     await post();
     expect(resolveProvider).toHaveBeenCalledWith(expect.anything(), undefined);
   });
+
+  it('rejects non-http(s) endpoint schemes before calling fetch', async () => {
+    for (const bad of ['file:///etc/passwd', 'ftp://example.com/v1', 'javascript:alert(1)', 'not-a-url']) {
+      resolveProvider.mockResolvedValueOnce({ ...openai, endpoint: bad });
+      const res = await post();
+      expect(res.status).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('what gets sent', () => {
@@ -169,6 +178,7 @@ describe('talking to a provider', () => {
     expect(init.headers).toHaveProperty('x-api-key');
     expect(init.headers['anthropic-version']).toBe('2023-06-01');
     expect(init.headers).not.toHaveProperty('Authorization');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it('puts an OpenAI-shaped key in an Authorization header instead', async () => {
@@ -176,6 +186,7 @@ describe('talking to a provider', () => {
     await post();
     expect(fetchMock.mock.calls[0][1].headers).toHaveProperty('Authorization');
     expect(fetchMock.mock.calls[0][1].headers).not.toHaveProperty('x-api-key');
+    expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
   });
 
   it('sends no Authorization header to a local endpoint that needs none', async () => {

@@ -46,12 +46,54 @@ export function buildWhere(base: string, filters: Filter[]): { where: string; pa
   let where = base;
   for (const f of filters) {
     if (absent(f)) continue;
+    if (typeof f !== 'string' && !Array.isArray(f)) continue;
     const [sql, ...values] = typeof f === 'string' ? [f] : f as readonly [string, ...unknown[]];
     if (values.some(absent)) continue;
     where += ` AND ${sql}`;
     params.push(...values);
   }
   return { where, params };
+}
+
+/**
+ * Prototype-safe lookup on a plain object table.
+ * Rejects inherited Object.prototype keys like `toString` or `constructor`.
+ */
+export function ownLookup<T>(
+  table: Readonly<Record<string, T>>,
+  key: string | null | undefined,
+): T | undefined {
+  return key != null && Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/**
+ * Parse an integer query parameter and clamp it to [min, max].
+ * Missing, empty, or non-numeric input falls back to `fallback` (also clamped).
+ */
+export function clampInt(
+  raw: string | null | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === null || raw === undefined || raw.trim() === '') {
+    return Math.min(max, Math.max(min, fallback));
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) {
+    return Math.min(max, Math.max(min, fallback));
+  }
+  return Math.min(max, Math.max(min, parsed));
+}
+
+/**
+ * Validate an identifier that will be joined into a filesystem path
+ * (project slug, session ID). Rejects empty values, `.`, `..`, NUL bytes,
+ * and path separators.
+ */
+export function isSafePathSegment(value: string | null | undefined): value is string {
+  if (!value || value === '.' || value === '..') return false;
+  return !value.includes('..') && !value.includes('\0') && !value.includes('/') && !value.includes('\\');
 }
 
 /** `col IN (?, ?, ?)` with its values. Absent when the list is empty. */

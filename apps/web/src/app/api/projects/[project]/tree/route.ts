@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { execFile } from 'child_process';
-import { readdir, readFile, stat } from 'fs/promises';
+import { readdir, readFile, realpath, stat } from 'fs/promises';
 import path from 'path';
 import { Timing } from '@/lib/timing';
 import { repoPathForProject } from '@unturf/unfirehose/db/repo-path';
@@ -9,6 +9,16 @@ import { gitExec } from '@unturf/unfirehose/git-exec';
 import { treeCache, treeKey } from '@/lib/project-caches';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/^~@{}-]+$/;
+
+function isValidGitRef(ref: string): boolean {
+  return ref.length > 0 && !ref.startsWith('-') && SAFE_GIT_REF_RE.test(ref);
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
 
 /**
  * Spawning git is the expensive part of this route, not git itself.
@@ -145,18 +155,28 @@ async function readFromDisk(repoPath: string, subpath: string) {
   const target = path.join(repoPath, subpath);
   // Never escape the project directory, whatever the query says.
   const resolved = path.resolve(target);
-  if (resolved !== path.resolve(repoPath) && !resolved.startsWith(path.resolve(repoPath) + path.sep)) {
+  const resolvedRepo = path.resolve(repoPath);
+  if (!isWithinDir(resolvedRepo, resolved)) {
     return { error: 'path outside project' as const };
   }
 
-  const st = await stat(resolved);
+  // Canonicalize both paths via realpath() to block symlink escapes.
+  const [realRepo, realTarget] = await Promise.all([
+    realpath(repoPath),
+    realpath(resolved),
+  ]);
+  if (!isWithinDir(realRepo, realTarget)) {
+    return { error: 'path outside project' as const };
+  }
+
+  const st = await stat(realTarget);
   if (st.isFile()) {
     const ext = subpath.split('.').pop() || '';
     return {
       type: 'file' as const,
       path: subpath,
       name: subpath.split('/').pop(),
-      ...(await fileContentFields(resolved, ext, st.size)),
+      ...(await fileContentFields(realTarget, ext, st.size)),
       size: st.size,
       language: EXT_TO_LANG[ext] || ext,
       lastCommit: null,
@@ -164,14 +184,14 @@ async function readFromDisk(repoPath: string, subpath: string) {
     };
   }
 
-  const names = await readdir(resolved, { withFileTypes: true });
+  const names = await readdir(realTarget, { withFileTypes: true });
   const entries = await Promise.all(
     names
       .filter((d) => !SKIP_DIRS.has(d.name))
       .map(async (d) => ({
         name: d.name,
         type: d.isDirectory() ? ('tree' as const) : ('blob' as const),
-        size: d.isDirectory() ? 0 : await stat(path.join(resolved, d.name)).then((x) => x.size).catch(() => 0),
+        size: d.isDirectory() ? 0 : await stat(path.join(realTarget, d.name)).then((x) => x.size).catch(() => 0),
       })),
   );
   entries.sort((a, b) => (a.type !== b.type ? (a.type === 'tree' ? -1 : 1) : a.name.localeCompare(b.name)));
@@ -179,7 +199,12 @@ async function readFromDisk(repoPath: string, subpath: string) {
   let readme = '';
   if (!subpath) {
     const readmeName = ['README.md', 'README', 'readme.md', 'README.txt'].find((n) => names.some((d) => d.name === n));
-    if (readmeName) readme = await readFile(path.join(resolved, readmeName), 'utf-8').catch(() => '');
+    if (readmeName) {
+      const readmeReal = await realpath(path.join(realTarget, readmeName)).catch(() => null);
+      if (readmeReal && isWithinDir(realRepo, readmeReal)) {
+        readme = await readFile(readmeReal, 'utf-8').catch(() => '');
+      }
+    }
   }
 
   return {
@@ -208,6 +233,13 @@ export async function GET(
   const url = new URL(request.url);
   const subpath = url.searchParams.get('path') || '';
   const ref = url.searchParams.get('ref') || 'HEAD';
+
+  if (!isValidGitRef(ref)) {
+    return NextResponse.json({ error: 'Invalid git ref' }, { status: 400 });
+  }
+  if (/[\r\n\0]/.test(subpath)) {
+    return NextResponse.json({ error: 'Invalid path' }, { status: 400 });
+  }
 
   const cacheKey = treeKey(project, subpath, ref);
   const cached = treeCache.get(cacheKey);

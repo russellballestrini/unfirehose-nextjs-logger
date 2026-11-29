@@ -7,12 +7,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import type { SessionsIndex } from '@unturf/unfirehose/types';
 import { storedProjectSessions } from '@unturf/unfirehose/db/session-messages';
+import { isSafePathSegment } from '@/lib/sql-filters';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ project: string }> }
 ) {
   const { project } = await params;
+  if (!isSafePathSegment(project)) {
+    return NextResponse.json({ error: 'Invalid project' }, { status: 400 });
+  }
   const { adapter, slug } = harnessFor(project);
   const isClaude = adapter.name === 'claude-code';
 

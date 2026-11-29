@@ -49,6 +49,24 @@ describe('GET /api/settings', () => {
     const data = await res.json();
     expect(data.theme_accent_color).toBe('#ff0000');
   });
+
+  it('masks secret setting keys while leaving public/non-secret keys intact', async () => {
+    db.prepare("INSERT INTO settings (key, value) VALUES ('unsandbox_secret_key', 'unsb-sk-1234567890abcd')").run();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('llm_commit_api_key', 'sk-short')").run();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('auth_token', '')").run();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('db_password', 'supersecretpass')").run();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('ssh_private_key', '-----BEGIN KEY-----xyz9')").run();
+    db.prepare("INSERT INTO settings (key, value) VALUES ('unsandbox_public_key', 'unsb-pk-public')").run();
+
+    const res = await GET();
+    const data = await res.json();
+    expect(data.unsandbox_secret_key).toBe('****abcd');
+    expect(data.llm_commit_api_key).toBe('****');
+    expect(data.auth_token).toBe('');
+    expect(data.db_password).toBe('****pass');
+    expect(data.ssh_private_key).toBe('****xyz9');
+    expect(data.unsandbox_public_key).toBe('unsb-pk-public');
+  });
 });
 
 describe('POST /api/settings', () => {
@@ -72,6 +90,52 @@ describe('POST /api/settings', () => {
     }));
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('existing') as any;
     expect(row.value).toBe('new');
+  });
+
+  it('ignores masked placeholder writes to secret keys so stored secrets are not clobbered', async () => {
+    db.prepare("INSERT INTO settings (key, value) VALUES ('unsandbox_secret_key', 'real-secret-value-9999')").run();
+    const res = await POST(req('/api/settings', {
+      method: 'POST',
+      body: { action: 'set', key: 'unsandbox_secret_key', value: '****9999' },
+    }));
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(data.skipped).toBe(true);
+
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('unsandbox_secret_key') as any;
+    expect(row.value).toBe('real-secret-value-9999');
+  });
+
+  it('allows updating a secret key with a real value and masks the echoed response', async () => {
+    const res = await POST(req('/api/settings', {
+      method: 'POST',
+      body: { action: 'set', key: 'llm_commit_api_key', value: 'sk-brand-new-secret-key' },
+    }));
+    const data = await res.json();
+    expect(data.ok).toBe(true);
+    expect(data.value).toBe('****-key');
+
+    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('llm_commit_api_key') as any;
+    expect(row.value).toBe('sk-brand-new-secret-key');
+  });
+
+  it('skips masked secret values during bulk_set while saving other settings', async () => {
+    db.prepare("INSERT INTO settings (key, value) VALUES ('unsandbox_secret_key', 'original-secret-value')").run();
+    const res = await POST(req('/api/settings', {
+      method: 'POST',
+      body: {
+        action: 'bulk_set',
+        settings: {
+          unsandbox_secret_key: '****alue',
+          theme_accent_color: '#00ff00',
+        },
+      },
+    }));
+    expect((await res.json()).ok).toBe(true);
+    const secret = db.prepare('SELECT value FROM settings WHERE key = ?').get('unsandbox_secret_key') as any;
+    const color = db.prepare('SELECT value FROM settings WHERE key = ?').get('theme_accent_color') as any;
+    expect(secret.value).toBe('original-secret-value');
+    expect(color.value).toBe('#00ff00');
   });
 
   it('deletes a setting via action', async () => {

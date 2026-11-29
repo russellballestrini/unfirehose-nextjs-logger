@@ -220,6 +220,23 @@ function extractAndCreateTodos(db: any, projectName: string, responseText: strin
   return todos.length;
 }
 
+const MAX_AGENT_OUTPUT_BYTES = 512 * 1024;
+
+function createCappedCollector(maxBytes: number) {
+  let text = '';
+  let used = 0;
+  return {
+    append(chunk: Buffer) {
+      if (used >= maxBytes) return;
+      const piece = chunk.toString();
+      const remaining = maxBytes - used;
+      text += piece.length > remaining ? piece.slice(0, remaining) : piece;
+      used += Math.min(piece.length, remaining);
+    },
+    value: () => text,
+  };
+}
+
 function spawnNudgeAgent(
   db: any,
   actionId: number,
@@ -257,27 +274,42 @@ function spawnNudgeAgent(
   child.stdin.write(prompt);
   child.stdin.end();
 
-  let stdout = '';
-  let stderr = '';
+  const stdoutBuf = createCappedCollector(MAX_AGENT_OUTPUT_BYTES);
+  const stderrBuf = createCappedCollector(MAX_AGENT_OUTPUT_BYTES);
   let killed = false;
 
-  child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
-  child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  child.stdout.on('data', (chunk: Buffer) => stdoutBuf.append(chunk));
+  child.stderr.on('data', (chunk: Buffer) => stderrBuf.append(chunk));
 
   // Hard timeout: kill agent after 5 minutes
   const NUDGE_TIMEOUT_MS = 5 * 60 * 1000;
+  let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimers = () => {
+    clearTimeout(killTimer);
+    if (sigkillTimer) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = null;
+    }
+  };
+
   const killTimer = setTimeout(() => {
     killed = true;
-    try { process.kill(-child.pid!, 'SIGTERM'); } catch { /* already dead */ }
+    try { if (child.pid) process.kill(-child.pid, 'SIGTERM'); } catch { /* already dead */ }
     // If SIGTERM doesn't work, SIGKILL after 10s
-    setTimeout(() => {
-      try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* already dead */ }
+    sigkillTimer = setTimeout(() => {
+      try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { /* already dead */ }
     }, 10000);
+    sigkillTimer.unref?.();
   }, NUDGE_TIMEOUT_MS);
+  killTimer.unref?.();
+
+  child.on('exit', clearTimers);
 
   child.on('close', (code) => {
-    clearTimeout(killTimer);
+    clearTimers();
     try {
+      const stdout = stdoutBuf.value();
+      const stderr = stderrBuf.value();
       let parsed: any = null;
       try { parsed = JSON.parse(stdout); } catch { /* not JSON */ }
 
@@ -320,6 +352,7 @@ function spawnNudgeAgent(
   });
 
   child.on('error', (err) => {
+    clearTimers();
     db.prepare(
       "UPDATE agent_actions SET status = 'failed', result = ?, completed_at = datetime('now') WHERE id = ?"
     ).run(JSON.stringify({ error: `Spawn failed: ${err.message}`, harness }), actionId);

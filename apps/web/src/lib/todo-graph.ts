@@ -120,8 +120,8 @@ export function buildDot(rows: TodoRow[], edges: Edge[], layout: 'TB' | 'LR'): s
 
     const ids: number[] = [];
     for (const todo of group.todos) {
-      const color = STATUS_COLORS[todo.status] || '#71717a';
-      const label = `${escapeLabel(truncate(todo.content.replace(/\n/g, ' '), 40))}\\n[${todo.status}]`;
+      const color = Object.hasOwn(STATUS_COLORS, todo.status) ? STATUS_COLORS[todo.status] : '#71717a';
+      const label = `${escapeLabel(truncate(todo.content.replace(/\n/g, ' '), 40))}\\n[${escapeLabel(todo.status)}]`;
       lines.push(`    "t_${todo.id}" [label="${label}" fillcolor="${color}" fontcolor="#000"];`);
       ids.push(todo.id);
     }

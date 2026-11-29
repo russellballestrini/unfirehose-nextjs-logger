@@ -47,7 +47,7 @@ export async function GET(request: NextRequest) {
     const to = url.searchParams.get('to');
     const project = url.searchParams.get('project');
 
-    if (rangeParam !== null && !(rangeParam in TOKENS_RANGES)) {
+    if (rangeParam !== null && !Object.hasOwn(TOKENS_RANGES, rangeParam)) {
       return NextResponse.json(
         { error: `Unknown range "${rangeParam}"`, ranges: Object.keys(TOKENS_RANGES) },
         { status: 400, headers: { 'Server-Timing': t.header() } },

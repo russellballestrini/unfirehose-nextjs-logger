@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { hasAny } from '@/lib/ever';
+import { clampInt } from '@/lib/sql-filters';
 import { blockTextSql } from '@unturf/unfirehose/db/block-cold';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -8,7 +9,7 @@ import { blockTextSql } from '@unturf/unfirehose/db/block-cold';
 export async function GET(request: NextRequest) {
   try {
     const db = getDb();
-    const minutes = Math.max(1, parseInt(request.nextUrl.searchParams.get('minutes') ?? '10'));
+    const minutes = clampInt(request.nextUrl.searchParams.get('minutes'), 10, 1, 60 * 24 * 365);
     // sidechain: 'all' (default — top-level + subagents), 'true' (subagents only),
     // 'false' (top-level only). Subagents = Task-tool spawned sessions where the
     // sessions row carries is_sidechain=1.

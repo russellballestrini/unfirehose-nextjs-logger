@@ -18,7 +18,7 @@ vi.mock('fs/promises', () => ({
   readFile: async () => { if (credentials instanceof Error) throw credentials; return credentials; },
 }));
 
-const { resolveProvider, getClaudeMaxToken } = await import('./llm-provider');
+const { resolveProvider, getClaudeMaxToken, isLocalEndpoint } = await import('./llm-provider');
 
 const FUTURE = Date.now() + 3_600_000;
 const oauth = (over: Record<string, unknown> = {}) =>
@@ -72,8 +72,26 @@ describe('resolveProvider', () => {
   });
 
   it('allows a local endpoint with no key, because local models take none', async () => {
-    const p = await resolveProvider({ llm_commit_endpoint: 'http://localhost:11434/v1/chat' });
-    expect(p).toMatchObject({ source: 'vault', apiKey: '' });
+    for (const url of [
+      'http://localhost:11434/v1/chat',
+      'http://127.0.0.1:8080/v1/chat',
+      'http://[::1]:11434/v1/chat',
+    ]) {
+      const p = await resolveProvider({ llm_commit_endpoint: url });
+      expect(p).toMatchObject({ source: 'vault', apiKey: '' });
+    }
+  });
+
+  it('rejects spoofing localhost in subdomain or path without an API key', async () => {
+    for (const url of [
+      'https://localhost.evil.com/v1/chat',
+      'https://evil.com/localhost/v1/chat',
+      'https://127.0.0.1.evil.com/v1/chat',
+      'not-a-valid-url',
+    ]) {
+      expect(isLocalEndpoint(url)).toBe(false);
+      expect(await resolveProvider({ llm_commit_endpoint: url })).toBeNull();
+    }
   });
 
   it('takes the vault key over one stored in settings', async () => {

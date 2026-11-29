@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clampInt } from '@/lib/sql-filters';
 import { getDb } from '@unturf/unfirehose/db/schema';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -19,7 +20,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const session = searchParams.get('session');
     const toolUseId = searchParams.get('tool_use_id');
-    const limit = Math.min(Number(searchParams.get('limit')) || 100, 1000);
+    const limit = clampInt(searchParams.get('limit'), 100, 1, 1000);
 
     const where: string[] = [];
     const args: any[] = [];

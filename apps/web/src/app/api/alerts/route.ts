@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clampInt } from '@/lib/sql-filters';
 import { getRecentAlerts, getAlertsCount, getUnacknowledgedAlerts, acknowledgeAlert, getAlertThresholds, updateAlertThreshold, acknowledgeAlertsForThreshold, calibrateAlertThresholds, getAlertDailyCounts, acknowledgeAllAlerts, clearAlerts } from '@unturf/unfirehose/db/ingest';
 
 export async function GET(request: NextRequest) {
@@ -13,11 +14,11 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(getAlertThresholds());
     }
     if (filter === 'daily') {
-      const days = Math.min(Math.max(parseInt(url.searchParams.get('days') ?? '14'), 1), 365);
+      const days = clampInt(url.searchParams.get('days'), 14, 1, 365);
       return NextResponse.json(getAlertDailyCounts(days));
     }
-    const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '20'), 200);
-    const offset = parseInt(url.searchParams.get('offset') ?? '0');
+    const limit = clampInt(url.searchParams.get('limit'), 20, 1, 200);
+    const offset = clampInt(url.searchParams.get('offset'), 0, 0, 1_000_000);
     const paginate = url.searchParams.get('paginate') === '1';
 
     const alerts = getRecentAlerts(limit, offset);

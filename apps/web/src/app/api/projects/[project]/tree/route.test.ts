@@ -16,6 +16,7 @@ import path from 'path';
  */
 
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'unfirehose-tree-'));
+const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'unfirehose-tree-outside-'));
 let repoPath: string | null = repo;
 
 vi.mock('@unturf/unfirehose/db/repo-path', () => ({ repoPathForProject: () => repoPath }));
@@ -32,8 +33,13 @@ beforeAll(() => {
   fs.writeFileSync(path.join(repo, 'README.md'), '# demo\n\nwhat this is.\n');
   fs.writeFileSync(path.join(repo, 'src', 'index.ts'), 'export const answer = 42;\n');
   fs.writeFileSync(path.join(repo, 'src', 'notes.txt'), 'plain\n');
+  fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'outside secret\n');
+  fs.symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(repo, 'escape-link.txt'));
 });
-afterAll(() => fs.rmSync(repo, { recursive: true, force: true }));
+afterAll(() => {
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.rmSync(outsideDir, { recursive: true, force: true });
+});
 
 /** A fresh path each call, since the route caches by (project, path, ref). */
 let n = 0;
@@ -55,7 +61,7 @@ describe('GET /api/projects/[project]/tree', () => {
     const body = await (await get()).json();
     expect(body.type).toBe('tree');
     expect(gitExec).not.toHaveBeenCalled();
-    expect(body.entries.map((e: { name: string }) => e.name)).toEqual(['src', 'README.md']);
+    expect(body.entries.map((e: { name: string }) => e.name)).toEqual(['src', 'escape-link.txt', 'README.md']);
   });
 
   it('puts directories before files, each alphabetically', async () => {
@@ -100,6 +106,21 @@ describe('GET /api/projects/[project]/tree', () => {
     const res = await get('?path=../../../etc/passwd');
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('path outside project');
+  });
+
+  it('refuses a symlink inside the project that points outside via realpath', async () => {
+    const res = await get('?path=escape-link.txt');
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('path outside project');
+  });
+
+  it('rejects malformed or option-like git refs before invoking git', async () => {
+    gitExec.mockClear();
+    for (const badRef of ['--upload-pack=evil', '-n', 'main%20foo', 'main%0A--flag']) {
+      const res = await get(`?ref=${badRef}`);
+      expect(res.status).toBe(400);
+    }
+    expect(gitExec).not.toHaveBeenCalled();
   });
 
   it('reads an absolute-looking path as relative to the project', async () => {

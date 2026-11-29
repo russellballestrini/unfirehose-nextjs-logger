@@ -98,4 +98,30 @@ describe('POST', () => {
     expect(res.status).toBe(500);
     expect((await res.json()).detail).toContain('ENOENT');
   });
+
+  it('returns 500 when spawn yields no pid instead of storing -1', async () => {
+    spawn.mockImplementationOnce((() =>
+      Object.assign(new EventEmitter(), { pid: undefined, unref: vi.fn(), args: [] })
+    ) as unknown as typeof spawn);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const { POST } = await import('./route');
+    const res = await POST();
+    expect(res.status).toBe(500);
+    // Subsequent call must still be able to start a real child without calling process.kill(-1, 0)
+    const next = await POST();
+    expect(next.status).toBe(202);
+    expect(kill).not.toHaveBeenCalledWith(-1, 0);
+    kill.mockRestore();
+  });
+
+  it('clears running state when the child emits an async error event', async () => {
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const { POST } = await import('./route');
+    await POST();
+    children[0].emit('error', new Error('ENOENT'));
+    const next = await POST();
+    expect(next.status).toBe(202);
+    expect(await next.json()).toMatchObject({ started: true, pid: 4243 });
+    kill.mockRestore();
+  });
 });

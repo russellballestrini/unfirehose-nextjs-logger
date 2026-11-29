@@ -142,6 +142,13 @@ describe('GET /api/tokens', () => {
     expect(body.ranges).toContain('all');
   });
 
+  it('rejects Object.prototype keys like toString and constructor as unknown ranges', async () => {
+    for (const key of ['toString', 'constructor', 'valueOf']) {
+      const res = await GET(await req(`?range=${key}`));
+      expect(res.status).toBe(400);
+    }
+  });
+
   // The page sends range and project together. The project filter is never
   // stored, so it builds live, but for the window the range names.
   it('a range with a project filter builds live over that range window', async () => {

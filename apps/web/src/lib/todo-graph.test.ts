@@ -90,6 +90,21 @@ describe('buildDot', () => {
     const dot = buildDot([todo({ id: 1, content: 'first\nsecond' })], [], 'TB');
     expect(dot).toContain('first second');
   });
+
+  it('escapes quotes and backslashes in todo.status to prevent DOT injection', () => {
+    const dot = buildDot(
+      [todo({ id: 1, status: 'pending"] [URL="javascript:alert(1)' })],
+      [],
+      'TB',
+    );
+    expect(dot).toContain('[pending\\"] [URL=\\"javascript:alert(1)]');
+    expect(dot).not.toContain('] [URL="');
+  });
+
+  it('handles prototype-key status names without crashing', () => {
+    const dot = buildDot([todo({ id: 1, status: 'toString' })], [], 'TB');
+    expect(dot).toContain('fillcolor="#71717a"');
+  });
 });
 
 describe('escaping', () => {

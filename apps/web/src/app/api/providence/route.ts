@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { buildCacheKey } from '@/lib/providence-key';
-import { buildWhere } from '@/lib/sql-filters';
+import { buildWhere, clampInt } from '@/lib/sql-filters';
 
 // GET /api/providence?uri=...&root=...&git=...&model_id=...&backend=...&node_id=...&limit=50
 /** Which query parameter narrows which column. */
@@ -16,7 +16,7 @@ const LOOKUP_COLUMNS = {
 
 export async function GET(request: NextRequest) {
   const q = request.nextUrl.searchParams;
-  const limit = Math.min(parseInt(q.get('limit') ?? '50'), 200);
+  const limit = clampInt(q.get('limit'), 50, 1, 200);
 
   try {
     const db = getDb();

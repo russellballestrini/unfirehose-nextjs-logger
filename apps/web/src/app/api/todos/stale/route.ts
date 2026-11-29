@@ -1,4 +1,4 @@
-import { buildWhere } from '@/lib/sql-filters';
+import { buildWhere, clampInt } from '@/lib/sql-filters';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { OPEN_TODO_SQL } from '@unturf/unfirehose/db/session-facts';
@@ -19,8 +19,8 @@ export async function GET(request: NextRequest) {
   try {
     const db = getDb();
     const url = request.nextUrl;
-    const days = parseInt(url.searchParams.get('days') ?? '3');
-    const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '50'), 500);
+    const days = clampInt(url.searchParams.get('days'), 3, 1, 3650);
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 500);
     const project = url.searchParams.get('project');
 
     const { where, params } = buildWhere(

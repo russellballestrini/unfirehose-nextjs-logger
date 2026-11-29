@@ -24,7 +24,10 @@ const WORKER_DIR = path.resolve(process.cwd(), '..', 'worker');
 
 let running: { pid: number; startedAt: string } | null = null;
 
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const alive = (pid: number) => {
+  if (pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
 
 export async function POST() {
   if (running && alive(running.pid)) {
@@ -37,9 +40,20 @@ export async function POST() {
       stdio: 'ignore',
       env: { ...process.env, PYTHONUNBUFFERED: '1' },
     });
+    child.on('error', () => {
+      if (!child.pid || running?.pid === child.pid) running = null;
+    });
+    if (!child.pid || child.pid <= 0) {
+      running = null;
+      return NextResponse.json(
+        { error: 'Could not start ingest', detail: 'Spawned process did not receive a valid pid' },
+        { status: 500 },
+      );
+    }
+    const pid = child.pid;
+    child.on('exit', () => { if (running?.pid === pid) running = null; });
     child.unref();
-    child.on('exit', () => { if (running?.pid === child.pid) running = null; });
-    running = { pid: child.pid ?? -1, startedAt: new Date().toISOString() };
+    running = { pid, startedAt: new Date().toISOString() };
     return NextResponse.json({ started: true, ...running }, { status: 202 });
   } catch (err) {
     return NextResponse.json(

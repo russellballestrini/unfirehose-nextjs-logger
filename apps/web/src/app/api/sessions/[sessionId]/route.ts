@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { stat } from 'fs/promises';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { storedSessionMessages } from '@unturf/unfirehose/db/session-messages';
+import { clampInt, isSafePathSegment } from '@/lib/sql-filters';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -23,8 +24,8 @@ export async function GET(
   const url = new URL(request.url);
   const project = url.searchParams.get('project');
   const typesParam = url.searchParams.get('types');
-  const offset = parseInt(url.searchParams.get('offset') ?? '0');
-  const limit = parseInt(url.searchParams.get('limit') ?? '500');
+  const offset = clampInt(url.searchParams.get('offset'), 0, 0, 1_000_000);
+  const limit = clampInt(url.searchParams.get('limit'), 500, 1, 5000);
   const isStream = url.searchParams.get('stream') === 'true';
 
   if (!project) {
@@ -32,6 +33,12 @@ export async function GET(
       { error: 'project query param required' },
       { status: 400 }
     );
+  }
+  if (!isSafePathSegment(project)) {
+    return NextResponse.json({ error: 'Invalid project' }, { status: 400 });
+  }
+  if (!isSafePathSegment(sessionId)) {
+    return NextResponse.json({ error: 'Invalid sessionId' }, { status: 400 });
   }
 
   const { adapter, slug } = harnessFor(project);
@@ -44,7 +51,7 @@ export async function GET(
       await stat(filePath);
     } catch {
       return NextResponse.json(
-        { error: 'Session file not found', path: filePath, harness: adapter.name },
+        { error: 'Session file not found', harness: adapter.name },
         { status: 404 }
       );
     }

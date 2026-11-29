@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clampInt } from '@/lib/sql-filters';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { closeSessions, staleSessionUuids, obsoleteTodo } from '@unturf/unfirehose/db/session-close';
 import { OPEN_TODO_SQL, INACTIVE_DAYS_SQL, MESSAGE_COUNT_SQL, OPEN_TODO_COUNT_SQL } from '@unturf/unfirehose/db/session-facts';
@@ -24,8 +25,8 @@ export async function GET(request: NextRequest) {
     const db = getDb();
     const url = request.nextUrl;
     const project = url.searchParams.get('project');
-    const days = parseInt(url.searchParams.get('days') ?? '7');
-    const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '25'), 50);
+    const days = clampInt(url.searchParams.get('days'), 7, 1, 3650);
+    const limit = clampInt(url.searchParams.get('limit'), 25, 1, 50);
 
     // Overall counts
     const totals = db.prepare(`

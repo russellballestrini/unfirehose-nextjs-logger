@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildWhere, inClause, likeClause } from './sql-filters';
+import { buildWhere, clampInt, inClause, isSafePathSegment, likeClause, ownLookup } from './sql-filters';
 
 /**
  * Building a WHERE clause from query parameters.
@@ -130,5 +130,57 @@ describe('likeClause', () => {
 
   it('escapes a backslash, so the escape character cannot be smuggled in', () => {
     expect(likeClause('c', 'a\\b')?.[1]).toBe('%a\\\\b%');
+  });
+});
+
+describe('ownLookup', () => {
+  const table: Record<string, string> = { true: 'a = 1', false: 'a = 0' };
+
+  it('returns own properties', () => {
+    expect(ownLookup(table, 'true')).toBe('a = 1');
+    expect(ownLookup(table, 'false')).toBe('a = 0');
+  });
+
+  it('ignores Object.prototype keys like toString and constructor', () => {
+    expect(ownLookup(table, 'toString')).toBeUndefined();
+    expect(ownLookup(table, 'constructor')).toBeUndefined();
+    expect(ownLookup(table, '__proto__')).toBeUndefined();
+    expect(ownLookup(table, null)).toBeUndefined();
+  });
+
+  it('buildWhere also ignores non-string, non-array values such as prototype functions', () => {
+    const raw = (table as Record<string, unknown>)['toString'];
+    expect(buildWhere('1=1', [raw as never])).toEqual({ where: '1=1', params: [] });
+  });
+});
+
+describe('clampInt', () => {
+  it('returns the clamped fallback for missing, empty, or non-numeric input', () => {
+    expect(clampInt(null, 100, 1, 500)).toBe(100);
+    expect(clampInt('', 100, 1, 500)).toBe(100);
+    expect(clampInt('abc', 100, 1, 500)).toBe(100);
+    expect(clampInt('NaN', 100, 1, 500)).toBe(100);
+  });
+
+  it('clamps negative, zero, and excessive values within [min, max]', () => {
+    expect(clampInt('-1', 100, 1, 500)).toBe(1);
+    expect(clampInt('0', 100, 1, 500)).toBe(1);
+    expect(clampInt('0', 10, 0, 500)).toBe(0);
+    expect(clampInt('999999', 100, 1, 500)).toBe(500);
+    expect(clampInt('42', 100, 1, 500)).toBe(42);
+  });
+});
+
+describe('isSafePathSegment', () => {
+  it('accepts ordinary project slugs and session IDs', () => {
+    expect(isSafePathSegment('-home-fox-git-demo')).toBe(true);
+    expect(isSafePathSegment('gemini-cli:proj-1')).toBe(true);
+    expect(isSafePathSegment('550e8400-e29b-41d4-a716-446655440000')).toBe(true);
+  });
+
+  it('rejects traversal, separators, NUL bytes, and empty values', () => {
+    for (const bad of ['', '.', '..', '../etc', 'a/b', 'a\\b', 'abc\0def', null, undefined]) {
+      expect(isSafePathSegment(bad)).toBe(false);
+    }
   });
 });

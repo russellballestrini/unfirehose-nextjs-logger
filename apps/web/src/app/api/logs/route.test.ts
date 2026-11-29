@@ -223,6 +223,18 @@ describe('paging', () => {
     expect(body.limit).toBe(500);
   });
 
+  it('clamps negative or NaN limit/offset and ignores prototype sidechain keys', async () => {
+    const neg = await get('?limit=-1&offset=-5');
+    expect(neg.status).toBe(200);
+    expect(neg.body.limit).toBe(1);
+    expect(neg.body.offset).toBe(0);
+    expect(neg.body.entries).toHaveLength(1);
+
+    const proto = await get('?sidechain=toString&limit=abc');
+    expect(proto.status).toBe(200);
+    expect(proto.body.limit).toBe(100);
+  });
+
   it('takes an offset', async () => {
     const first = await previews('?limit=2');
     const second = await previews('?limit=2&offset=2');

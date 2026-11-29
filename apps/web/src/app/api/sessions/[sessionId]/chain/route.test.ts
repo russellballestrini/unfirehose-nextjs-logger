@@ -75,12 +75,20 @@ describe('GET /api/sessions/:sessionId/chain', () => {
     expect(data.live.entries).toBe(v.lines.length);
   });
 
-  it('live=1 on a missing file is 404 and still carries the recorded verdict', async () => {
+  it('live=1 on a missing file is 404 and still carries the recorded verdict without leaking path', async () => {
     const res = await call('gone', '?project=p&live=1');
     expect(res.status).toBe(404);
     const data = await res.json();
     expect(data.state).toBe('unchained');
     expect(data.live).toBeNull();
+    expect(data).not.toHaveProperty('path');
+  });
+
+  it('rejects traversal sessionId or project with 400', async () => {
+    const badSess = await GET(req('/api/sessions/x/chain'), { params: Promise.resolve({ sessionId: '../etc' }) });
+    expect(badSess.status).toBe(400);
+    const badProj = await call('ok', '?project=../etc&live=1');
+    expect(badProj.status).toBe(400);
   });
 
   it('live=1 names a break the recorded row does not know about yet', async () => {

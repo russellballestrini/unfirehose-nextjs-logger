@@ -1,3 +1,4 @@
+import type { NextRequest } from 'next/server';
 import { readdir, readFile, stat } from 'fs/promises';
 import { readdirSync, statSync, watch, createReadStream } from 'fs';
 import { createInterface } from 'readline';
@@ -229,8 +230,9 @@ async function readNewLines(
   });
 }
 
-export async function GET() {
+export async function GET(request?: NextRequest) {
   const encoder = new TextEncoder();
+  let cleanup: () => void = () => {};
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -239,6 +241,33 @@ export async function GET() {
       const watchers: ReturnType<typeof watch>[] = [];
       const watchedDirs = new Set<string>();
       let closed = false;
+      let cleanedUp = false;
+      let fsDebounce: ReturnType<typeof setTimeout> | undefined;
+      let pollInterval: ReturnType<typeof setInterval> | undefined;
+      let sessionScan: ReturnType<typeof setInterval> | undefined;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+      cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        closed = true;
+        clearInterval(pollInterval);
+        clearInterval(sessionScan);
+        clearInterval(heartbeat);
+        clearTimeout(fsDebounce);
+        for (const w of watchers) {
+          try { w.close(); } catch { /* ignore */ }
+        }
+        watchers.length = 0;
+        request?.signal?.removeEventListener('abort', cleanup);
+      };
+
+      if (request?.signal?.aborted) {
+        cleanup();
+        try { controller.close(); } catch { /* ignore */ }
+        return;
+      }
+      request?.signal?.addEventListener('abort', cleanup, { once: true });
 
       function send(data: object) {
         if (closed) return;
@@ -247,7 +276,7 @@ export async function GET() {
             encoder.encode(`data: ${JSON.stringify(data)}\n\n`)
           );
         } catch {
-          closed = true;
+          cleanup();
         }
       }
 
@@ -269,6 +298,7 @@ export async function GET() {
         scanning = true;
         try {
           const hotFiles = await findHotSessions();
+          if (closed) return;
           await runScan(hotFiles);
         } finally {
           scanning = false;
@@ -276,6 +306,7 @@ export async function GET() {
       }
 
       async function runScan(hotFiles: TrackedFile[]) {
+        if (closed) return;
 
         send({
           type: 'sessions',
@@ -290,11 +321,13 @@ export async function GET() {
 
         // Initialize sizes for new files, read new lines for known files
         for (const file of hotFiles) {
+          if (closed) return;
           const prevSize = fileSizes.get(file.path) ?? file.size;
 
           if (!fileSizes.has(file.path)) {
             // New file — read last 20 lines for initial context
             const { lines } = await readNewLines(file.path, Math.max(0, file.size - 50000));
+            if (closed) return;
             const recent = lines.slice(-20);
             for (const line of recent) {
               try {
@@ -315,6 +348,7 @@ export async function GET() {
           } else if (file.size > prevSize) {
             // File grew — read new bytes
             const { lines, newSize } = await readNewLines(file.path, prevSize);
+            if (closed) return;
             fileSizes.set(file.path, newSize);
 
             for (const line of lines) {
@@ -335,6 +369,7 @@ export async function GET() {
           }
 
           // Watch the directory for changes
+          if (closed) return;
           const dir = path.dirname(file.path);
           if (!watchedDirs.has(dir)) {
             watchedDirs.add(dir);
@@ -346,13 +381,15 @@ export async function GET() {
                   fsDebounce = setTimeout(scanAndEmit, 500);
                 }
               });
-              watchers.push(w);
+              if (closed) {
+                try { w.close(); } catch { /* ignore */ }
+              } else {
+                watchers.push(w);
+              }
             } catch { /* skip unwatchable dirs */ }
           }
         }
       }
-
-      let fsDebounce: ReturnType<typeof setTimeout>;
 
       // Flush headers + an initial heartbeat right away so the browser opens
       // the EventSource immediately. Without this the first paint waits for
@@ -361,7 +398,8 @@ export async function GET() {
       try {
         controller.enqueue(encoder.encode(': hello\n\n'));
       } catch {
-        closed = true;
+        cleanup();
+        return;
       }
 
       // Kick the scan off without awaiting — start() returns immediately,
@@ -369,21 +407,22 @@ export async function GET() {
       void scanAndEmit();
 
       // Poll every 2 seconds as fallback (fs.watch isn't always reliable)
-      const pollInterval = setInterval(() => {
+      pollInterval = setInterval(() => {
         if (closed) {
-          clearInterval(pollInterval);
+          cleanup();
           return;
         }
-        scanAndEmit();
+        void scanAndEmit();
       }, 2000);
 
       // Also scan for new hot sessions every 15 seconds
-      const sessionScan = setInterval(async () => {
+      sessionScan = setInterval(async () => {
         if (closed) {
-          clearInterval(sessionScan);
+          cleanup();
           return;
         }
         const hotFiles = await findHotSessions();
+        if (closed) return;
         for (const file of hotFiles) {
           if (!fileSizes.has(file.path)) {
             await scanAndEmit();
@@ -392,21 +431,9 @@ export async function GET() {
         }
       }, 15000);
 
-      // Cleanup on close
-      const cleanup = () => {
-        closed = true;
-        clearInterval(pollInterval);
-        clearInterval(sessionScan);
-        clearTimeout(fsDebounce);
-        for (const w of watchers) {
-          try { w.close(); } catch { /* ignore */ }
-        }
-      };
-
       // Keep connection alive with heartbeat
-      const heartbeat = setInterval(() => {
+      heartbeat = setInterval(() => {
         if (closed) {
-          clearInterval(heartbeat);
           cleanup();
           return;
         }
@@ -416,6 +443,9 @@ export async function GET() {
           cleanup();
         }
       }, 10000);
+    },
+    cancel() {
+      cleanup();
     },
   });
 

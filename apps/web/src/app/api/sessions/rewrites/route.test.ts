@@ -47,4 +47,11 @@ describe('GET /api/sessions/rewrites', () => {
     const h = await (await GET(req('?hours=72&harness=claude-code&limit=1'))).json();
     expect(h.rows.map((r: { harness: string }) => r.harness)).toEqual(['claude-code']);
   });
+
+  it('clamps extreme hours and negative limit without throwing RangeError', async () => {
+    const res = await GET(req('?hours=999999999999999&limit=-1'));
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.rows.length).toBeLessThanOrEqual(1);
+  });
 });

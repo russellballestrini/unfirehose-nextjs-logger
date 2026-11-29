@@ -4,6 +4,10 @@ import { recordTriageBatch } from '@unturf/unfirehose/db/triage';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+const VALID_TODO_STATUSES = new Set([
+  'pending', 'in_progress', 'completed', 'cancelled', 'blocked', 'obsolete', 'deleted',
+]);
+
 /**
  * PATCH /api/todos/bulk
  *
@@ -28,6 +32,9 @@ export async function PATCH(request: NextRequest) {
     }
     if (ids.length > 500) {
       return NextResponse.json({ error: 'max 500 ids per batch' }, { status: 400 });
+    }
+    if (status !== undefined && status !== null && (typeof status !== 'string' || !VALID_TODO_STATUSES.has(status))) {
+      return NextResponse.json({ error: 'invalid status' }, { status: 400 });
     }
 
     const now = new Date().toISOString();

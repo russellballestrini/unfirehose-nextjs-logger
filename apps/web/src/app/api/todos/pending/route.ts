@@ -1,4 +1,4 @@
-import { buildWhere, likeClause } from '@/lib/sql-filters';
+import { buildWhere, clampInt, likeClause } from '@/lib/sql-filters';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { OPEN_TODO_SQL } from '@unturf/unfirehose/db/session-facts';
@@ -31,7 +31,7 @@ export async function GET(request: NextRequest) {
     const project = url.searchParams.get('project');
     const source = url.searchParams.get('source');
     const search = url.searchParams.get('search');
-    const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '100'), 1000);
+    const limit = clampInt(url.searchParams.get('limit'), 100, 1, 1000);
     const needsTicket = url.searchParams.get('needs_ticket') === 'true';
     const quick = url.searchParams.get('quick') === 'true';
 

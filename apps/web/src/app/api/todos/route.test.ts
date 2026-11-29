@@ -121,6 +121,18 @@ describe('PATCH /api/todos', () => {
     }));
     expect(res.status).toBe(400);
   });
+
+  it('rejects an invalid status with 400 without modifying the row', async () => {
+    const pid = seedProject('invalid-status');
+    const tid = seedTodo(pid, 'Stay pending');
+    const res = await PATCH(req('/api/todos', {
+      method: 'PATCH',
+      body: { id: tid, status: 'pending"] [URL="javascript:alert(1)' },
+    }));
+    expect(res.status).toBe(400);
+    const todo = db.prepare('SELECT status FROM todos WHERE id = ?').get(tid) as any;
+    expect(todo.status).toBe('pending');
+  });
 });
 
 // === DELETE /api/todos ===
@@ -241,6 +253,20 @@ describe('GET /api/todos', () => {
     expect(data.byProject.length).toBe(2);
     const groupA = data.byProject.find((g: any) => g.project === 'group-a');
     expect(groupA.todos.length).toBe(2);
+  });
+
+  it('clamps negative and non-numeric limit/completedDays safely', async () => {
+    const pid = seedProject('clamp-todos');
+    seedTodo(pid, 'One');
+    seedTodo(pid, 'Two');
+
+    const neg = await (await GET(req('/api/todos?limit=-1'))).json();
+    expect(neg.limit).toBe(1);
+    expect(neg.todos).toHaveLength(1);
+
+    const nan = await (await GET(req('/api/todos?limit=abc&completedDays=abc'))).json();
+    expect(nan.limit).toBe(400);
+    expect(nan.todos).toHaveLength(2);
   });
 });
 

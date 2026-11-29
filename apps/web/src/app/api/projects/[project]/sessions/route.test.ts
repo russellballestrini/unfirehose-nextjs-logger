@@ -49,4 +49,11 @@ describe('GET /api/projects/:project/sessions', () => {
     const data = await res.json();
     expect(data.sessions[0].sessionId).toBe('s2');
   });
+
+  it('rejects traversal project names with 400', async () => {
+    for (const bad of ['../etc', 'a/b', 'a\\b', 'proj\0x']) {
+      const res = await GET(req('/api/projects/bad/sessions'), { params: Promise.resolve({ project: bad }) });
+      expect(res.status).toBe(400);
+    }
+  });
 });
