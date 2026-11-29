@@ -421,6 +421,15 @@ describe('the small parsers', () => {
     expect(bare).toBeGreaterThan(0);
     expect(loaded).toBeGreaterThan(bare);
   });
+  it('guards against zero cores in calcSystemWatts without producing NaN or Infinity', async () => {
+    const { calcSystemWatts } = await import('./mesh-probe');
+    const w = calcSystemWatts({
+      tdpWatts: 65, cores: 0, load1m: 1.5, memTotalGB: 16,
+      spinningDisks: 0, ssdCount: 1, isServer: false, isLaptop: false,
+    });
+    expect(Number.isFinite(w)).toBe(true);
+    expect(w).toBeGreaterThan(0);
+  });
 });
 
 describe('deduplicateNodes', () => {

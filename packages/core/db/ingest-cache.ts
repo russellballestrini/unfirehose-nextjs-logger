@@ -25,12 +25,21 @@ export function fleetHarnesses() {
 // directory that lists the same journals as last pass costs one stat, not a
 // readdir plus a path.join per entry: ~24k readdirs a pass, 0.9 s, measured
 // 2026-09-17.
+const MAX_LISTING_CACHE = 4096;
 const _listingCache = new Map<string, { mtimeMs: number; files: string[] }>();
 export function jsonlListing(dir: string, dirMtimeMs: number): string[] {
   const hit = _listingCache.get(dir);
-  if (hit && hit.mtimeMs === dirMtimeMs) return hit.files;
+  if (hit && hit.mtimeMs === dirMtimeMs) {
+    _listingCache.delete(dir);
+    _listingCache.set(dir, hit);
+    return hit.files;
+  }
   const files = readdirSyncSafe(dir).filter((f) => f.endsWith('.jsonl'));
+  _listingCache.delete(dir);
   _listingCache.set(dir, { mtimeMs: dirMtimeMs, files });
+  while (_listingCache.size > MAX_LISTING_CACHE) {
+    _listingCache.delete(_listingCache.keys().next().value!);
+  }
   return files;
 }
 

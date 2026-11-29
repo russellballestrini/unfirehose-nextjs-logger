@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { discoverFleetHarnesses, fleetRootsFromEnv, harnessRootsInHome, rememberedRoots, workerHomesUnder } from './fleet-roots';
@@ -98,5 +98,19 @@ describe('fleet worker homes', () => {
     expect(new Set(found.map((f) => f.root)).size).toBe(9);
     expect(found.map((f) => f.name).filter((n) => n === 'uncloseai')).toHaveLength(5);
     expect(found.some((f) => f.root.startsWith(process.env.HOME! + '/.uncloseai'))).toBe(false);
+  });
+
+  it('skips symlinked dot-dirs and symlinked unfirehose directories', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fleet-sym-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const external = path.join(root, 'external');
+    mkdirSync(path.join(external, 'unfirehose'), { recursive: true });
+    mkdirSync(path.join(home, '.real', 'unfirehose'), { recursive: true });
+    mkdirSync(path.join(home, '.symchild'), { recursive: true });
+    symlinkSync(external, path.join(home, '.symdot'));
+    symlinkSync(path.join(external, 'unfirehose'), path.join(home, '.symchild', 'unfirehose'));
+    const found = harnessRootsInHome(home).map((h) => h.name);
+    expect(found).toEqual(['real']);
   });
 });

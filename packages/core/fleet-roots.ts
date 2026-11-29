@@ -22,7 +22,7 @@
  * These roots are ingested each pass but never fs-watched: thousands of
  * recursive watchers would exhaust inotify, and the poll finds them.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { homedir } from 'os';
 import path from 'path';
 import { NOT_NATIVE_DIRS } from './harness-registry';
@@ -71,6 +71,15 @@ export function workerHomesUnder(root: string): string[] {
   return homes;
 }
 
+function isRealDir(p: string): boolean {
+  try {
+    const st = lstatSync(p);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** The harness journal roots under one home: `<home>/.<name>/unfirehose`. */
 export function harnessRootsInHome(home: string): FleetHarness[] {
   const out: FleetHarness[] = [];
@@ -80,8 +89,10 @@ export function harnessRootsInHome(home: string): FleetHarness[] {
     if (!entry.startsWith('.')) continue;
     const name = entry.slice(1);
     if (!name || EXCLUDED.has(name)) continue;
-    const root = path.join(home, entry, 'unfirehose');
-    if (isDir(root)) out.push({ name, root, home });
+    const dotDir = path.join(home, entry);
+    if (!isRealDir(dotDir)) continue;
+    const root = path.join(dotDir, 'unfirehose');
+    if (isRealDir(root)) out.push({ name, root, home });
   }
   return out;
 }

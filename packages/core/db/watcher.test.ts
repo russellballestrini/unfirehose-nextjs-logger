@@ -14,13 +14,36 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
  */
 
 /** Every watch() call, and a way to fire the callback it registered. */
-let watches: Array<{ path: string; opts: unknown; cb: (ev: string, file: string) => void; closed: boolean }>;
+let watches: Array<{
+  path: string;
+  opts: unknown;
+  cb: (ev: string, file: string) => void;
+  closed: boolean;
+  handlers: Record<string, Array<(arg: unknown) => void>>;
+  on: (event: string, fn: (arg: unknown) => void) => unknown;
+  emit: (event: string, arg: unknown) => void;
+}>;
 let watchThrowsFor: string | null;
 
 vi.mock('fs', () => ({
   watch: (p: string, opts: unknown, cb: (ev: string, file: string) => void) => {
     if (watchThrowsFor && String(p).includes(watchThrowsFor)) throw new Error('ENOSPC');
-    const w = { path: String(p), opts, cb, closed: false, close() { w.closed = true; } };
+    const handlers: Record<string, Array<(arg: unknown) => void>> = {};
+    const w = {
+      path: String(p),
+      opts,
+      cb,
+      closed: false,
+      handlers,
+      close() { w.closed = true; },
+      on(event: string, fn: (arg: unknown) => void) {
+        (handlers[event] ??= []).push(fn);
+        return w;
+      },
+      emit(event: string, arg: unknown) {
+        for (const fn of handlers[event] ?? []) fn(arg);
+      },
+    };
     watches.push(w);
     return w;
   },
@@ -93,6 +116,14 @@ describe('startWatcher', () => {
     const n = watches.length;
     await startWatcher();
     expect(watches).toHaveLength(n);
+  });
+
+  it('attaches error handlers to every FSWatcher so watch errors do not crash the process', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await startWatcher();
+    expect(watches.every((w) => (w.handlers.error?.length ?? 0) > 0)).toBe(true);
+    watches[0].emit('error', new Error('EMFILE'));
+    expect(errSpy).toHaveBeenCalled();
   });
 });
 

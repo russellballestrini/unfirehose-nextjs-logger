@@ -16,13 +16,18 @@ import type { HarnessFormat } from './harness-registry';
 import { AIDER_HISTORY_FILE } from './aider-adapter';
 
 interface Listing { mtimeMs: number; files: string[]; dirs: string[] }
+const MAX_CACHE_ENTRIES = 4096;
 const _cache = new Map<string, Listing>();
 
 function list(dir: string): Listing {
   let mtimeMs: number;
   try { mtimeMs = statSync(dir).mtimeMs; } catch { return { mtimeMs: 0, files: [], dirs: [] }; }
   const hit = _cache.get(dir);
-  if (hit && hit.mtimeMs === mtimeMs) return hit;
+  if (hit && hit.mtimeMs === mtimeMs) {
+    _cache.delete(dir);
+    _cache.set(dir, hit);
+    return hit;
+  }
   const files: string[] = [];
   const dirs: string[] = [];
   try {
@@ -34,7 +39,11 @@ function list(dir: string): Listing {
   files.sort();
   dirs.sort();
   const listing = { mtimeMs, files, dirs };
+  _cache.delete(dir);
   _cache.set(dir, listing);
+  while (_cache.size > MAX_CACHE_ENTRIES) {
+    _cache.delete(_cache.keys().next().value!);
+  }
   return listing;
 }
 

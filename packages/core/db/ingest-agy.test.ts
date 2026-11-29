@@ -173,4 +173,56 @@ describe('Antigravity CLI (agy) transcripts read in place', () => {
       expect(proj).toEqual({ name: 'agy:agy' });
     } finally { rmSync(a.dir, { recursive: true, force: true }); }
   });
+
+  it('fails closed when conversation_summaries.db exists but cannot be queried', () => {
+    const a = agyHome(false);
+    try {
+      writeFileSync(path.join(a.dir, 'conversation_summaries.db'), 'not a sqlite db');
+      const counts = ingestForeignSource(db, source(a.root));
+      expect(counts.sessionsAdded).toBe(0);
+      expect(counts.filesScanned).toBe(0);
+    } finally { rmSync(a.dir, { recursive: true, force: true }); }
+  });
+
+  it('waits a pass for a newly-touched transcript missing from an existing summaries DB', () => {
+    const a = agyHome(false);
+    try {
+      createSummariesDb(a.dir, []);
+      const now = Date.now();
+      // Freshly written transcript with no summary row yet: wait out SETTLE_MS.
+      expect(ingestForeignSource(db, source(a.root), { now }).sessionsAdded).toBe(0);
+      // Once settled past SETTLE_MS, it ingests cleanly.
+      expect(ingestForeignSource(db, source(a.root), { now: now + 60_000 }).sessionsAdded).toBe(1);
+    } finally { rmSync(a.dir, { recursive: true, force: true }); }
+  });
+
+  it('sanitizes PII in backfilled first_prompt, skips sidechain usage rollups, and recovers from corrupt reader_state', () => {
+    const a = agyHome(false);
+    try {
+      const subId = '44444444-4444-4444-8444-444444444444';
+      const logDir = path.join(a.root, subId, '.system_generated', 'logs');
+      mkdirSync(logDir, { recursive: true });
+      const transcript = path.join(logDir, 'transcript.jsonl');
+      writeFileSync(transcript, [
+        JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', created_at: '2026-10-20T09:20:00Z', model: 'gemini-4-neon-low', input_tokens: 500, output_tokens: 40, content: 'starting' }),
+      ].join('\n') + '\n');
+      createSummariesDb(a.dir, [
+        { id: SESSION, title: 'Orders pagination', ws: '["file:///home/demo/git/demo-api"]' },
+        { id: subId, agent: 'research', parent: SESSION, depth: 1, ws: '["file:///home/demo/git/demo-api"]' },
+      ]);
+      ingestForeignSource(db, source(a.root));
+      // Sidechain session must not write usage_minutes rows for its own tokens.
+      const subUsage = db.prepare('SELECT SUM(output_tokens) AS out FROM usage_minutes').get() as { out: number };
+      expect(subUsage.out).toBe(140); // only main SESSION's 140 output tokens, not subId's 40
+      // Corrupt reader_state on disk offset row, then append a user prompt containing an email.
+      db.prepare("UPDATE ingest_offsets SET reader_state = '{bad json' WHERE file_path = ?").run(transcript);
+      appendFileSync(transcript, JSON.stringify({
+        step_index: 1, type: 'USER_INPUT', created_at: '2026-10-20T09:21:00Z', content: 'Contact alice@example.com about billing',
+      }) + '\n');
+      ingestForeignSource(db, source(a.root));
+      const row = db.prepare('SELECT first_prompt FROM sessions WHERE session_uuid = ?').get(subId) as { first_prompt: string };
+      expect(row.first_prompt).not.toContain('alice@example.com');
+      expect(row.first_prompt).toContain('billing');
+    } finally { rmSync(a.dir, { recursive: true, force: true }); }
+  });
 });

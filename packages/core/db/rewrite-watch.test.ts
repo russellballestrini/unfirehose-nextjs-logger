@@ -277,6 +277,18 @@ describe('watchRewrites: the live shadow', () => {
     expect(shadowOf('l2')).toHaveLength(1);
     expect(shadowOf('l3')).toHaveLength(1);
   });
+
+  it('sanitizes PII before storing shadow and rewrite snippets', () => {
+    seed('pii1', [user('reach me at carol@example.com')]);
+    watchRewrites(db, { limit: 10 });
+    const shadowRow = db.prepare('SELECT text FROM session_shadow_leaves WHERE session_uuid = ?').get('pii1') as { text: string };
+    expect(shadowRow.text).not.toContain('carol@example.com');
+    writeLines('pii1', [user('actually email dave@example.com')]);
+    watchRewrites(db, { limit: 10 });
+    const [rw] = getRewrites(db, { session: 'pii1' });
+    expect(rw.before_text).not.toContain('carol@example.com');
+    expect(rw.after_text).not.toContain('dave@example.com');
+  });
 });
 
 describe('getRewrites filters', () => {

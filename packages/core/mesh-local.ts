@@ -63,7 +63,7 @@ async function readRapl(): Promise<{ watts: number | null; counters?: MeshNode['
   // The second read is the counter we keep (4013): differenced against the
   // next sample's it is exact energy, where the watts are a 100 ms estimate.
   const counters = raplCounters(read2.map((v) => (v === null ? NaN : parseInt(v))), maxes.map((v) => (v === null ? NaN : parseInt(v))));
-  return { watts: raplWatts(read1, read2, 0.1), counters };
+  return { watts: raplWatts(read1, read2, 0.1, maxes), counters };
 }
 
 /** NVML's cumulative GPU energy, millijoules summed over GPUs; null where the bindings are not installed. */
@@ -77,21 +77,37 @@ async function readNvmlEnergyMj(): Promise<number | null> {
   return vals.reduce((a, v) => a + v, 0);
 }
 
+function raplWrapRange(raw: string | number | null | undefined): number {
+  const parsed = typeof raw === 'number' ? raw : raw != null ? parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 2 ** 32;
+}
+
 /**
  * Watts from two reads of every package's energy_uj, `intervalS` apart.
- * Null when any package could not be read either time: a partial sum would
- * understate the machine. Each counter is 32 bits and wraps.
+ * Null when any package could not be read either time or the result is out
+ * of plausible range: a partial sum or bad wrap would misstate the machine.
+ * Uses each package's `max_energy_range_uj` when supplied, falling back to 2^32.
  */
-export function raplWatts(read1: (string | null)[], read2: (string | null)[], intervalS: number): number | null {
+export function raplWatts(
+  read1: (string | null)[],
+  read2: (string | null)[],
+  intervalS: number,
+  maxes?: (string | number | null)[],
+): number | null {
+  if (!(intervalS > 0) || read1.length === 0) return null;
   let totalUj = 0;
   for (let i = 0; i < read1.length; i++) {
     if (read1[i] === null || read2[i] === null) return null;
-    let delta = parseInt(read2[i]!) - parseInt(read1[i]!);
-    if (delta < 0) delta += 2 ** 32; // counter wrapped
+    const v1 = parseInt(read1[i]!, 10);
+    const v2 = parseInt(read2[i]!, 10);
+    if (!Number.isFinite(v1) || !Number.isFinite(v2)) return null;
+    let delta = v2 - v1;
+    if (delta < 0) delta += raplWrapRange(maxes?.[i]);
     totalUj += delta;
   }
   // Microjoules over the interval to watts: uj / (interval_s * 1e6).
-  return round(totalUj / (intervalS * 1e6));
+  const watts = round(totalUj / (intervalS * 1e6));
+  return watts > 0 && watts < 10000 ? watts : null;
 }
 
 export interface NvidiaReading { watts: number | null; model?: string; memTotalMB?: number; memUsedMB?: number; util?: number }

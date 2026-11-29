@@ -41,8 +41,14 @@ try {
   process.exit(0);
 }
 
+function redactApiKey(key: string): string {
+  if (key.length <= 10) return '****';
+  return `${key.slice(0, 7)}...${key.slice(-4)}`;
+}
+
 if (args.includes('--status')) {
-  console.log('Config:', JSON.stringify(config, null, 2));
+  const safeConfig = { ...config, api_key: redactApiKey(config.api_key) };
+  console.log('Config:', JSON.stringify(safeConfig, null, 2));
   const { loadCursors } = await import('./config');
   const cursors = loadCursors();
   const count = Object.keys(cursors).length;

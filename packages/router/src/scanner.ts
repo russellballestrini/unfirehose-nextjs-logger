@@ -1,13 +1,18 @@
-import { readdirSync, statSync, openSync, readSync, closeSync } from 'fs';
+import { readdirSync, lstatSync, openSync, readSync, closeSync } from 'fs';
 import { join } from 'path';
+
+const MAX_WALK_DEPTH = 16;
+export const MAX_READ_CHUNK_BYTES = 4 * 1024 * 1024;
 
 /**
  * Recursively find all .jsonl files under the given paths.
+ * Skips symbolic links and caps directory traversal depth.
  */
-export function findJsonlFiles(watchPaths: string[]): string[] {
+export function findJsonlFiles(watchPaths: string[], maxDepth = MAX_WALK_DEPTH): string[] {
   const files: string[] = [];
 
-  function walk(dir: string) {
+  function walk(dir: string, depth: number) {
+    if (depth > maxDepth) return;
     let entries: string[];
     try {
       entries = readdirSync(dir);
@@ -17,10 +22,11 @@ export function findJsonlFiles(watchPaths: string[]): string[] {
     for (const entry of entries) {
       const full = join(dir, entry);
       try {
-        const s = statSync(full);
+        const s = lstatSync(full);
+        if (s.isSymbolicLink()) continue;
         if (s.isDirectory()) {
-          walk(full);
-        } else if (entry.endsWith('.jsonl') && s.size > 0) {
+          walk(full, depth + 1);
+        } else if (s.isFile() && entry.endsWith('.jsonl') && s.size > 0) {
           files.push(full);
         }
       } catch {
@@ -30,42 +36,82 @@ export function findJsonlFiles(watchPaths: string[]): string[] {
   }
 
   for (const p of watchPaths) {
-    walk(p);
+    walk(p, 0);
   }
 
   return files;
 }
 
+export interface ReadLinesResult {
+  lines: string[];
+  lineEnds: number[];
+  newCursor: number;
+  truncated: boolean;
+}
+
 /**
- * Read new lines from a file starting at the given byte offset.
- * Returns the lines and the new cursor position.
+ * Read new complete lines from a file starting at the given byte offset.
+ * Caps each read chunk, honors readSync's returned byte count, and holds
+ * back any incomplete trailing line without a newline.
  */
 export function readNewLines(
   filePath: string,
-  cursor: number
-): { lines: string[]; newCursor: number } {
+  cursor: number,
+  maxChunkBytes = MAX_READ_CHUNK_BYTES,
+): ReadLinesResult {
   let size: number;
   try {
-    size = statSync(filePath).size;
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { lines: [], lineEnds: [], newCursor: cursor, truncated: false };
+    }
+    size = st.size;
   } catch {
-    return { lines: [], newCursor: cursor };
+    return { lines: [], lineEnds: [], newCursor: cursor, truncated: false };
   }
 
-  if (size <= cursor) {
-    // File hasn't grown (or was truncated — reset cursor)
-    return { lines: [], newCursor: size < cursor ? 0 : cursor };
+  let truncated = false;
+  let effectiveCursor = cursor;
+  if (size < cursor) {
+    truncated = true;
+    effectiveCursor = 0;
   }
 
-  const buf = Buffer.alloc(size - cursor);
+  if (size <= effectiveCursor) {
+    return { lines: [], lineEnds: [], newCursor: effectiveCursor, truncated };
+  }
+
+  const toRead = Math.min(size - effectiveCursor, maxChunkBytes);
+  const buf = Buffer.alloc(toRead);
   const fd = openSync(filePath, 'r');
+  let bytesRead = 0;
   try {
-    readSync(fd, buf, 0, buf.length, cursor);
+    bytesRead = readSync(fd, buf, 0, toRead, effectiveCursor);
   } finally {
     closeSync(fd);
   }
 
-  const text = buf.toString('utf-8');
-  const rawLines = text.split('\n').filter(l => l.trim().length > 0);
+  if (bytesRead <= 0) {
+    return { lines: [], lineEnds: [], newCursor: effectiveCursor, truncated };
+  }
 
-  return { lines: rawLines, newCursor: size };
+  const slice = buf.subarray(0, bytesRead);
+  const lines: string[] = [];
+  const lineEnds: number[] = [];
+  let pos = 0;
+  let lastCompleteEnd = effectiveCursor;
+  while (pos < slice.length) {
+    const nl = slice.indexOf(10, pos);
+    if (nl < 0) break;
+    const text = slice.subarray(pos, nl).toString('utf-8');
+    const lineEnd = effectiveCursor + nl + 1;
+    lastCompleteEnd = lineEnd;
+    if (text.trim().length > 0) {
+      lines.push(text);
+      lineEnds.push(lineEnd);
+    }
+    pos = nl + 1;
+  }
+
+  return { lines, lineEnds, newCursor: lastCompleteEnd, truncated };
 }

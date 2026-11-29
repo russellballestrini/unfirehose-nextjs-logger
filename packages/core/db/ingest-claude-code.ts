@@ -13,6 +13,7 @@ import { normalizeClaudeCodeEntry } from '../claude-code-adapter';
 import { knownOffset, readdirSyncSafe, statSyncSafe } from './ingest-cache';
 import { getOrCreateSession, insertContentBlocks, insertMessage } from './ingest-rows';
 import { extractTodosFromEntry } from './ingest-todos';
+import { lastByteIsNewline } from './ingest-harness';
 
 /**
  * Walk the subagents/ directory for a Claude Code session and ingest every
@@ -37,7 +38,8 @@ export async function ingestSubagentsForSession(
     if (!subStat) continue;
 
     const subOffset = knownOffset(db, subFilePath);
-    const subStartByte = subOffset ?? 0;
+    let subStartByte = subOffset ?? 0;
+    if (subStat.size < subStartByte) subStartByte = 0;
     if (subStat.size <= subStartByte) continue;
 
     result.filesScanned++;
@@ -53,8 +55,12 @@ export async function ingestSubagentsForSession(
     });
     if (subOffset === undefined) result.sessionsAdded++;
 
+    const subEndsWithNewline = await lastByteIsNewline(subFilePath, subStat.size);
+    let subPartialTail = '';
+
     const subStream = createReadStream(subFilePath, {
       start: subStartByte,
+      end: subStat.size - 1,
       encoding: 'utf-8',
     });
     const subRl = createInterface({ input: subStream, crlfDelay: Infinity });
@@ -84,23 +90,32 @@ export async function ingestSubagentsForSession(
 
     const subBatch: string[] = [];
     let subBatchBytes = 0;
+    let held: string | null = null;
     for await (const line of subRl) {
-      subBatch.push(line);
-      subBatchBytes += Buffer.byteLength(line);
+      if (held !== null) {
+        subBatch.push(held);
+        subBatchBytes += Buffer.byteLength(held);
+      }
+      held = line;
       if (subBatch.length >= 500 || subBatchBytes >= 2 * 1024 * 1024) {
         subBatchInsert(subBatch.splice(0));
         subBatchBytes = 0;
       }
     }
+    if (held !== null) {
+      if (subEndsWithNewline) subBatch.push(held);
+      else subPartialTail = held;
+    }
     if (subBatch.length > 0) subBatchInsert(subBatch);
 
+    const nextOffset = Math.max(subStartByte, subStat.size - Buffer.byteLength(subPartialTail));
     db.prepare(
       `INSERT INTO ingest_offsets (file_path, byte_offset, last_ingested)
        VALUES (?, ?, datetime('now'))
        ON CONFLICT(file_path) DO UPDATE SET
          byte_offset = excluded.byte_offset,
          last_ingested = excluded.last_ingested`
-    ).run(subFilePath, subStat.size);
+    ).run(subFilePath, nextOffset);
 
     db.prepare(
       'UPDATE sessions SET updated_at = ? WHERE session_uuid = ?'
@@ -224,10 +239,10 @@ export async function archiveToolResultsForSession(
 
     if (!existsSync(destPath)) {
       if (!madeDir) {
-        await mkdir(attachmentsDir, { recursive: true });
+        await mkdir(attachmentsDir, { recursive: true, mode: 0o700 });
         madeDir = true;
       }
-      await writeFile(destPath, buffer);
+      await writeFile(destPath, buffer, { mode: 0o600 });
     }
 
     insert.run(meta.sessionId, toolUseId, relPath, mimeType, st.size, hash, srcPath);

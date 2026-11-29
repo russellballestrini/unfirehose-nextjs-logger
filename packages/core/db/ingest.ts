@@ -91,6 +91,14 @@ export type { PostRow } from './ingest-posts';
 
 // Poison pill: when an agent emits UNEOF, the orchestrator culls its deployment
 export const AGENT_FINISHED_TOKEN = 'UNEOF';
+const AGENT_FINISHED_RE = /^\s*UNEOF\s*$/m;
+const TMUX_NAME_RE = /^[A-Za-z0-9_.-]+$/;
+
+function isValidTmuxTarget(session: unknown, win: unknown): boolean {
+  if (typeof session !== 'string' || !TMUX_NAME_RE.test(session)) return false;
+  if (win != null && win !== '' && (typeof win !== 'string' || !TMUX_NAME_RE.test(win))) return false;
+  return true;
+}
 
 function tmuxSendKeys(target: string, keys: string): void {
   execFile('tmux', ['send-keys', '-t', target, keys, 'Enter'], { timeout: 3000 }, () => {});
@@ -115,6 +123,10 @@ function cullUneofDeployments(db: ReturnType<typeof getDb>, projectIds: Set<numb
   `).all(...projectIds) as any[];
 
   for (const d of deployments) {
+    if (!isValidTmuxTarget(d.tmux_session, d.tmux_window)) {
+      console.warn(`[uneof] Skipping deployment ${d.id} — invalid tmux target`);
+      continue;
+    }
     const target = d.tmux_window ? `${d.tmux_session}:${d.tmux_window}` : d.tmux_session;
     console.log(`[uneof] Culling deployment ${d.id} — sending /exit to ${target}`);
     tmuxSendKeys(target, '/exit');
@@ -199,15 +211,30 @@ function ledgerAfterIngest(db: ReturnType<typeof getDb>): number {
   }
 }
 
-export async function ingestAll(opts: IngestOptions = {}): Promise<IngestResult> {
-  // One offsets snapshot per pass — see knownOffset. A targeted pass reads
-  // a handful of offsets; the snapshot is 80k rows and costs more than it saves.
-  setOffsetsSnapshot(opts.dirs ? null : snapshotOffsets(getDb()));
-  try {
-    return await ingestAllPass(opts);
-  } finally {
-    setOffsetsSnapshot(null);
-  }
+let _ingestQueue: Promise<unknown> = Promise.resolve();
+let _activeIngests = 0;
+
+/** True while an ingestAll() pass (worker or watcher) is currently executing. */
+export function isIngesting(): boolean {
+  return _activeIngests > 0;
+}
+
+export function ingestAll(opts: IngestOptions = {}): Promise<IngestResult> {
+  const run = async (): Promise<IngestResult> => {
+    _activeIngests++;
+    // One offsets snapshot per pass — see knownOffset. A targeted pass reads
+    // a handful of offsets; the snapshot is 80k rows and costs more than it saves.
+    setOffsetsSnapshot(opts.dirs ? null : snapshotOffsets(getDb()));
+    try {
+      return await ingestAllPass(opts);
+    } finally {
+      setOffsetsSnapshot(null);
+      _activeIngests--;
+    }
+  };
+  const next = _ingestQueue.then(run, run);
+  _ingestQueue = next.catch(() => {});
+  return next;
 }
 
 async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
@@ -309,9 +336,10 @@ async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
       const fstat = statSyncSafe(filePath);
       if (!fstat) continue;
 
-      // Check ingestion offset
+      // Check ingestion offset (reset to 0 if the file was truncated)
       const offset = knownOffset(db, filePath);
-      const startByte = offset ?? 0;
+      let startByte = offset ?? 0;
+      if (fstat.size < startByte) startByte = 0;
 
       const parentHasNewBytes = fstat.size > startByte;
 
@@ -345,9 +373,10 @@ async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
       let ccPartialTail = '';
       const chain = new SessionChainTracker(db, meta.sessionId, { reset: startByte === 0, filePath });
 
-      // Stream new lines from the file
+      // Stream new lines from the file (bounded to the stat'd size so partial tail offset stays aligned)
       const stream = createReadStream(filePath, {
         start: startByte,
+        end: fstat.size - 1,
         encoding: 'utf-8',
       });
       const rl = createInterface({ input: stream, crlfDelay: Infinity });
@@ -381,11 +410,11 @@ async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
                 }
               }
 
-              // Detect UNEOF poison pill in assistant output
+              // Detect UNEOF poison pill in assistant output (standalone line only)
               if (!detectedUneof && entry.type === 'assistant' && entry.message?.content) {
                 const blocks = Array.isArray(entry.message.content) ? entry.message.content : [];
                 for (const b of blocks) {
-                  if (b.type === 'text' && typeof b.text === 'string' && b.text.includes(AGENT_FINISHED_TOKEN)) {
+                  if (b.type === 'text' && typeof b.text === 'string' && AGENT_FINISHED_RE.test(b.text)) {
                     detectedUneof = true;
                     break;
                   }
@@ -463,14 +492,15 @@ async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
         uneofProjects.add(projectId);
       }
 
-      // Update ingestion offset — to the end of the last complete line.
+      // Update ingestion offset — to the end of the last complete line, clamped >= startByte.
+      const nextOffset = Math.max(startByte, fstat.size - Buffer.byteLength(ccPartialTail));
       db.prepare(
         `INSERT INTO ingest_offsets (file_path, byte_offset, last_ingested)
          VALUES (?, ?, datetime('now'))
          ON CONFLICT(file_path) DO UPDATE SET
            byte_offset = excluded.byte_offset,
            last_ingested = excluded.last_ingested`
-      ).run(filePath, fstat.size - Buffer.byteLength(ccPartialTail));
+      ).run(filePath, nextOffset);
 
       // Update session modified timestamp
       db.prepare(
@@ -659,15 +689,19 @@ async function ingestAllPass(opts: IngestOptions = {}): Promise<IngestResult> {
           AND cb.tool_name = 'Agent'
           AND s.project_id = ?
           AND s.session_uuid != ?
-          AND m.timestamp BETWEEN datetime(?, '-30 seconds') AND datetime(?, '+30 seconds')
+          AND m.timestamp BETWEEN ? AND ?
         LIMIT 1
       `);
 
       const linkDelegation = db.transaction(() => {
         for (const sess of unlinkedSessions) {
           if (!sess.created_at) continue;
+          const createdMs = Date.parse(sess.created_at);
+          if (!Number.isFinite(createdMs)) continue;
+          const winStart = new Date(createdMs - 30_000).toISOString();
+          const winEnd = new Date(createdMs + 30_000).toISOString();
           const parent = findParentAgent.get(
-            sess.project_id, sess.session_uuid, sess.created_at, sess.created_at
+            sess.project_id, sess.session_uuid, winStart, winEnd
           ) as { session_uuid: string } | undefined;
           if (parent) {
             db.prepare(

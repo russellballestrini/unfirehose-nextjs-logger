@@ -47,5 +47,5 @@ export function sshMuxOpts(): string[] {
 
 /** Every option a probe passes to ssh: the connection rules, then the multiplexing. */
 export function sshBaseOpts(): string[] {
-  return ['-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no', '-o', 'BatchMode=yes', ...sshMuxOpts()];
+  return ['-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes', ...sshMuxOpts()];
 }

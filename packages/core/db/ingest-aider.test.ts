@@ -164,4 +164,26 @@ describe('Aider chat history', () => {
       rmSync(elsewhere, { recursive: true, force: true });
     }
   });
+
+  it('sanitizes PII when backfilling first_prompt and survives corrupt reader_state', () => {
+    const a = aiderRepo();
+    try {
+      // Write a run whose startup output lands first (no prompt yet), then append a prompt with an email.
+      writeFileSync(a.file, '# aider chat started at 2026-10-23 10:00:00\n\n> Aider v0.86.1\n\n');
+      const old = (Date.now() - 3600_000) / 1000;
+      utimesSync(a.file, old, old);
+      ingestForeignSource(db, source([a.root]), { now: LATER });
+      expect(sessions()[0].first_prompt).toBeNull();
+      appendFileSync(a.file, '#### Please email bob@example.com with the report  \n\nDone.\n\n');
+      utimesSync(a.file, old, old);
+      ingestForeignSource(db, source([a.root]), { now: LATER });
+      expect(sessions()[0].first_prompt).not.toContain('bob@example.com');
+      expect(sessions()[0].first_prompt).toContain('report');
+      // Corrupt reader_state and append another run: must not throw.
+      db.prepare("UPDATE ingest_offsets SET reader_state = 'not-json' WHERE file_path = ?").run(a.file);
+      appendFileSync(a.file, '# aider chat started at 2026-10-23 11:00:00\n\n#### hi  \n\nHello.\n\n');
+      utimesSync(a.file, old, old);
+      expect(() => ingestForeignSource(db, source([a.root]), { now: LATER })).not.toThrow();
+    } finally { rmSync(a.dir, { recursive: true, force: true }); }
+  });
 });

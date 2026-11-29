@@ -99,4 +99,20 @@ describe('Codex rollouts read in place', () => {
       expect(ingestForeignSource(db, source(c.root)).filesScanned).toBe(0);
     } finally { rmSync(c.dir, { recursive: true, force: true }); }
   });
+
+  it('resets offset on file truncation and tolerates corrupt reader_state JSON', () => {
+    const c = codexHome();
+    try {
+      const full = readFileSync(c.file, 'utf8');
+      const lines = full.trim().split('\n');
+      ingestForeignSource(db, source(c.root));
+      // Corrupt persisted reader_state and shrink file below stored offset.
+      db.prepare("UPDATE ingest_offsets SET reader_state = '{corrupt' WHERE file_path = ?").run(c.file);
+      writeFileSync(c.file, lines.slice(0, 4).join('\n') + '\n');
+      const r = ingestForeignSource(db, source(c.root));
+      expect(r.filesScanned).toBe(1);
+      const stored = db.prepare('SELECT byte_offset FROM ingest_offsets WHERE file_path = ?').get(c.file) as { byte_offset: number };
+      expect(stored.byte_offset).toBe(Buffer.byteLength(lines.slice(0, 4).join('\n') + '\n'));
+    } finally { rmSync(c.dir, { recursive: true, force: true }); }
+  });
 });

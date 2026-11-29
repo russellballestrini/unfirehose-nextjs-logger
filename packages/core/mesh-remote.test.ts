@@ -31,14 +31,26 @@ const answer = (err: Error | null, stdout = 'uf=1\nEND', stderr = '') =>
 beforeEach(() => { vi.clearAllMocks(); forgetSpeaker(); });
 
 describe('probeRemote', () => {
-  it('asks the node over ssh with a connect timeout and no host-key prompt', async () => {
+  it('asks the node over ssh with a connect timeout, accept-new host-key checking, and -- before host', async () => {
     answer(null);
     await probeRemote('cammy');
     const [cmd, args] = execFile.mock.calls[0] as [string, string[]];
     expect(cmd).toBe('ssh');
     expect(args).toContain('cammy');
     expect(args.join(' ')).toContain('ConnectTimeout=5');
-    expect(args.join(' ')).toContain('StrictHostKeyChecking=no');
+    expect(args.join(' ')).toContain('StrictHostKeyChecking=accept-new');
+    const sepIdx = args.indexOf('--');
+    expect(sepIdx).toBeGreaterThan(-1);
+    expect(args[sepIdx + 1]).toBe('cammy');
+  });
+
+  it('rejects invalid SSH hostnames without spawning ssh', async () => {
+    answer(null);
+    const r1 = await probeRemote('-oProxyCommand=id');
+    const r2 = await probeRemote('host;id');
+    expect(r1).toMatchObject({ reachable: false, error: 'Invalid SSH host' });
+    expect(r2).toMatchObject({ reachable: false, error: 'Invalid SSH host' });
+    expect(execFile).not.toHaveBeenCalled();
   });
 
   it('runs sh on the remote and hands it the script on stdin', async () => {

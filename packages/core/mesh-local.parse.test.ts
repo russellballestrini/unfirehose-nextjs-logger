@@ -72,4 +72,14 @@ describe('raplWatts', () => {
   it('rounds to one decimal', () => {
     expect(raplWatts(['0'], ['1234567'], 0.1)).toBe(12.3);
   });
+
+  it('uses per-package max_energy_range_uj when unwrapping and rejects out-of-range watts', () => {
+    const range = 262_143_328_850;
+    const before = String(range - 400_000);
+    // 0.4 J + 0.6 J = 1.0 J over 0.1 s = 10 W
+    expect(raplWatts([before], ['600000'], 0.1, [String(range)])).toBe(10);
+    // Zero delta (<= 0 W) or absurd spike (>= 10000 W) is rejected.
+    expect(raplWatts(['1000'], ['1000'], 0.1)).toBeNull();
+    expect(raplWatts(['0'], [String(1_500_000_000)], 0.1)).toBeNull();
+  });
 });

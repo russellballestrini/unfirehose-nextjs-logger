@@ -29,12 +29,13 @@ import { speakers, nextSpeakers, type Speaker } from './userland/speakers';
  * and the speaker that answered is remembered per host for the next poll.
  */
 const PROBE_TIMEOUT_MS = 15000;
+const VALID_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
 
 interface SshResult { err: Error | null; code: number | null; stdout: string; stderr: string }
 
 function sshRun(host: string, speaker: Speaker): Promise<SshResult> {
   return new Promise((resolve) => {
-    const args = [...sshBaseOpts(), ...(speaker.tty ? ['-tt'] : []), host, ...speaker.command];
+    const args = [...sshBaseOpts(), ...(speaker.tty ? ['-tt'] : []), '--', host, ...speaker.command];
     const child = execFile('ssh', args,
       { encoding: 'utf-8', timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => resolve({
@@ -69,6 +70,9 @@ const answered = (r: SshResult, sp: Speaker) => {
 export type WireAnswer = { wire: string; speaker: string } | { wire: null; error: string };
 
 export async function probeRemoteWire(host: string): Promise<WireAnswer> {
+  if (!VALID_SSH_HOST_RE.test(host)) {
+    return { wire: null, error: 'Invalid SSH host' };
+  }
   const all = speakers();
   const known = remembered.get(host);
   const start = all.find(sp => sp.id === known) ?? all[0]!;

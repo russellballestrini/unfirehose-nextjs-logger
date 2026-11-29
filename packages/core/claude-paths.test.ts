@@ -73,4 +73,16 @@ describe('Claude subagent transcript paths', () => {
     expect(claudePaths.sessionFile('project', 'parent/agentid')).toBe('/mock/home/.claude/projects/project/parent/subagents/agent-agentid.jsonl');
     expect(claudePaths.sessionFile('project', 'parent/workflows/wf-1/agentid')).toBe('/mock/home/.claude/projects/project/parent/subagents/workflows/wf-1/agent-agentid.jsonl');
   });
+
+  it('rejects path traversal and unsafe segments', () => {
+    expect(() => claudePaths.projectDir('../etc')).toThrow();
+    expect(() => claudePaths.projectDir('a/b')).toThrow();
+    expect(() => claudePaths.projectDir('a\\b')).toThrow();
+    expect(() => claudePaths.projectDir('a\0b')).toThrow();
+    expect(() => claudePaths.sessionFile('project', '../secret')).toThrow();
+    expect(() => claudePaths.sessionFile('project', 'parent/../secret')).toThrow();
+    expect(() => claudePaths.sessionFile('project', '/abs/path')).toThrow();
+    expect(() => claudePaths.subagentsDir('project', 'a/b')).toThrow();
+    expect(() => claudePaths.toolResultsDir('project', '..')).toThrow();
+  });
 });

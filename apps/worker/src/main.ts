@@ -1,5 +1,5 @@
 import { startWatcher, stopWatcher } from '@unturf/unfirehose/db/watcher';
-import { ingestAll, getDbStats, ingestActivityAt, type IngestResult } from '@unturf/unfirehose/db/ingest';
+import { ingestAll, isIngesting, getDbStats, ingestActivityAt, type IngestResult } from '@unturf/unfirehose/db/ingest';
 import { POLL_INTERVAL_MS, nextPollDelayMs } from './poll-cadence';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { checkpointTruncate } from '@unturf/unfirehose/db/pragmas';
@@ -140,7 +140,7 @@ async function main() {
   let ledgerBackfillDone = false;
   let ledgerLogged = 0;
   const ledgerInterval = setInterval(() => {
-    if (ingestInFlight) return;
+    if (ingestInFlight || isIngesting()) return;
     try {
       const db = getDb();
       // A credential the head scan just found raised an alert: send it now.
@@ -321,7 +321,7 @@ async function main() {
   let vacuumDeferral = '';
   const maintenanceInterval = setInterval(() => {
     try {
-      const r = maintenanceTick(getDb(), { inFlight: ingestInFlight, lastActivityAt: ingestActivityAt() }, { bootAt });
+      const r = maintenanceTick(getDb(), { inFlight: ingestInFlight || isIngesting(), lastActivityAt: ingestActivityAt() }, { bootAt });
       for (const line of describeTick(r)) console.log(`[worker] ${line}`);
       const deferred = r.skipped.find((s) => s.startsWith('vacuum:'));
       if (deferred && !vacuumDeferral) console.log(`[worker] VACUUM due, deferred until ingest is quiet (${deferred.slice(8)})`);

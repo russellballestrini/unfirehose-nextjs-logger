@@ -230,7 +230,7 @@ function rollupOneBucket(db: Database): boolean {
   const meta = samples[0];
 
   const insertCold = db.prepare(`
-    INSERT INTO mesh_snapshots_15m (
+    INSERT OR REPLACE INTO mesh_snapshots_15m (
       timestamp, hostname, cpu_cores,
       load_avg_1, load_avg_5, load_avg_15,
       mem_total_gb, mem_used_gb,

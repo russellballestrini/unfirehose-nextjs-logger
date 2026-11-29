@@ -3,6 +3,7 @@ import { harnessPaths } from './harness-paths';
 import { agntPaths } from './agnt-paths';
 import { fetchPaths } from './fetch-paths';
 import { uncloseaiPaths } from './uncloseai-paths';
+import { resolveSessionFile } from './session-paths';
 
 describe('harnessPaths', () => {
   it('lays a session out as {root}/{slug}/{id}.jsonl', () => {
@@ -26,5 +27,18 @@ describe('harnessPaths', () => {
     expect(agntPaths.root).toContain('.agnt');
     expect(fetchPaths.root).toContain('.fetch');
     expect(uncloseaiPaths.root).toContain('.uncloseai');
+  });
+
+  it('rejects traversal segments and invalid harness ids', () => {
+    const p = harnessPaths('/data/harness');
+    expect(() => p.projectDir('..')).toThrow();
+    expect(() => p.projectDir('a/b')).toThrow();
+    expect(() => p.projectDir('a\\b')).toThrow();
+    expect(() => p.projectDir('a\0b')).toThrow();
+    expect(() => p.sessionFile('slug', '../escape')).toThrow();
+    expect(() => p.sessionFile('slug', 'a/b')).toThrow();
+    expect(() => resolveSessionFile('../evil:slug', 'abc')).toThrow();
+    expect(() => resolveSessionFile('bad/harness:slug', 'abc')).toThrow();
+    expect(() => resolveSessionFile('custom:../escape', 'abc')).toThrow();
   });
 });

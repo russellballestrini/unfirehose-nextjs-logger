@@ -46,7 +46,21 @@ export function phaseOffsetMs(host: string, intervalMs: number): number {
   return Math.abs(h) % intervalMs;
 }
 
-async function probeAndPersistNode(host: string): Promise<void> {
+/** Wrap an async task so overlapping invocations are dropped until the in-flight run settles. */
+export function singleFlight(fn: () => Promise<void>): () => Promise<void> {
+  let inFlight = false;
+  return async () => {
+    if (inFlight) return;
+    inFlight = true;
+    try { await fn(); } finally { inFlight = false; }
+  };
+}
+
+const probingHosts = new Set<string>();
+
+export async function probeAndPersistNode(host: string): Promise<void> {
+  if (probingHosts.has(host)) return;
+  probingHosts.add(host);
   // Straight to the node and straight to the database. This used to fetch
   // /api/mesh?host=… from the web server and then POST the answer back to
   // /api/mesh/history — two HTTP round trips through the process whose job
@@ -59,6 +73,8 @@ async function probeAndPersistNode(host: string): Promise<void> {
     insertMeshSnapshots(getDb(), [node], [host]);
   } catch (err) {
     console.error(`[sampler] mesh sample for ${host} failed:`, err);
+  } finally {
+    probingHosts.delete(host);
   }
 }
 
@@ -135,10 +151,12 @@ function main() {
       })
       .catch((err) => console.error('[sampler] vllm cache sample failed:', err));
   }, VLLM_CACHE_SAMPLE_MS);
-  const vllmFast = setInterval(() => {
+  const runVllmFast = singleFlight(() =>
     sampleVllmCache(getDb(), hosts(), { knownOnly: true })
-      .catch((err) => console.error('[sampler] vllm fast sample failed:', err));
-  }, MESH_POLL_INTERVAL_MS);
+      .then(() => {})
+      .catch((err) => console.error('[sampler] vllm fast sample failed:', err)),
+  );
+  const vllmFast = setInterval(() => { void runVllmFast(); }, MESH_POLL_INTERVAL_MS);
 
   // Measured energy, attributed (ticket 4004): here, beside the samples it
   // reads, so no page or payload build joins snapshots to messages. The

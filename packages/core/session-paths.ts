@@ -178,11 +178,20 @@ const HARNESSES: Record<string, HarnessAdapter> = Object.fromEntries(
 );
 
 
+const HARNESS_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function assertValidHarnessId(harness: string): void {
+  if (!HARNESS_ID_RE.test(harness)) {
+    throw new Error(`Invalid harness id: ${JSON.stringify(harness)}`);
+  }
+}
+
 function genericNativeAdapter(harness: string): HarnessAdapter {
+  assertValidHarnessId(harness);
+  const paths = harnessPaths(path.join(homedir(), `.${harness}`, 'unfirehose'));
   return {
     name: harness,
-    sessionFile: (slug, id) =>
-      path.join(homedir(), `.${harness}`, 'unfirehose', slug, `${id}.jsonl`),
+    sessionFile: (slug, id) => paths.sessionFile(slug, id),
     normalize: passthroughNative,
   };
 }

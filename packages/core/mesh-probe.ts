@@ -888,7 +888,7 @@ export function calcSystemWatts(opts: {
   isLaptop: boolean;
 }): number {
   const cpuIdle = 0.2;
-  const utilization = Math.min(opts.load1m / opts.cores, 1.1);
+  const utilization = Math.min(opts.load1m / Math.max(1, opts.cores), 1.1);
   const cpuWatts = opts.tdpWatts * (cpuIdle + utilization * (1 - cpuIdle));
 
   // RAM: servers use larger DIMMs (~3W each), laptops use SODIMMs (~2W each)

@@ -29,6 +29,11 @@ import path from 'path';
 import { witnessHash } from '../provenance';
 import { QUIESCENT_MS, quiescent } from './provenance-ingest';
 import type { RewriteRow, RewriteSummary } from '../rewrite-rows';
+import { sanitizePII } from '../pii';
+
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, '\\$&');
+}
 
 /** Longest line body the shadow and a rewrite row keep verbatim. */
 export const SHADOW_TEXT_CAP = 4096;
@@ -153,7 +158,16 @@ interface Candidate { session_uuid: string; file_path: string; mtime: number }
 // mtime has not moved since we last looked cannot have been rewritten
 // (a rewrite is a write), so it is skipped outright. Both the per-event
 // check and the end-of-pass sweep consult this.
+const MAX_LAST_COMPARED = 4096;
 const _lastCompared = new Map<string, number>();
+
+function recordLastCompared(sessionUuid: string, mtime: number): void {
+  _lastCompared.delete(sessionUuid);
+  _lastCompared.set(sessionUuid, mtime);
+  while (_lastCompared.size > MAX_LAST_COMPARED) {
+    _lastCompared.delete(_lastCompared.keys().next().value!);
+  }
+}
 
 const uuidOf = (filePath: string) => path.basename(filePath).replace(/\.jsonl$/, '');
 
@@ -171,7 +185,8 @@ function parseDigest(s: ShadowRow): LineDigest | null {
 }
 
 function cap(line: string): { text: string; truncated: 0 | 1 } {
-  return line.length > SHADOW_TEXT_CAP ? { text: line.slice(0, SHADOW_TEXT_CAP), truncated: 1 } : { text: line, truncated: 0 };
+  const clean = sanitizePII(line).sanitized;
+  return clean.length > SHADOW_TEXT_CAP ? { text: clean.slice(0, SHADOW_TEXT_CAP), truncated: 1 } : { text: clean, truncated: 0 };
 }
 
 /**
@@ -199,11 +214,11 @@ function candidates(db: Database.Database, limit: number): Candidate[] {
   const held = db.prepare('SELECT DISTINCT session_uuid FROM session_shadow_leaves LIMIT ?')
     .all(limit * 4) as { session_uuid: string }[];
   const where = db.prepare(
-    'SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ORDER BY last_ingested DESC LIMIT 1',
+    "SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ESCAPE '\\' ORDER BY last_ingested DESC LIMIT 1",
   );
   for (const h of held) {
     if (byUuid.has(h.session_uuid)) continue;
-    const known = where.get(`%/${h.session_uuid}.jsonl`) as { file_path: string } | undefined;
+    const known = where.get(`%/${escapeLike(h.session_uuid)}.jsonl`) as { file_path: string } | undefined;
     if (known) consider(known.file_path);
   }
   const chained = db.prepare('SELECT hashed FROM session_chain WHERE session_uuid = ?');
@@ -326,7 +341,7 @@ function compareOne(db: Database.Database, st: Stmts, c: Candidate): { rewrites:
       if (shadow.length > fileLines) st.dropPast.run(c.session_uuid, fileLines);
     })();
   } catch { return null; /* one unreadable file never stops the pass */ }
-  _lastCompared.set(c.session_uuid, c.mtime);
+  recordLastCompared(c.session_uuid, c.mtime);
   if (out.rewrites || out.truncations) {
     console.log(`[rewrite-watch] ${c.session_uuid.slice(0, 8)}: ${out.rewrites} rewritten, ${out.truncations} truncated`);
   }
@@ -343,14 +358,18 @@ export function pruneShadows(db: Database.Database, limit = 100): number {
   const held = db.prepare('SELECT DISTINCT session_uuid FROM session_shadow_leaves LIMIT ?')
     .all(limit) as { session_uuid: string }[];
   const where = db.prepare(
-    'SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ORDER BY last_ingested DESC LIMIT 1',
+    "SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ESCAPE '\\' ORDER BY last_ingested DESC LIMIT 1",
   );
   const del = db.prepare('DELETE FROM session_shadow_leaves WHERE session_uuid = ?');
   let n = 0;
   for (const h of held) {
-    const known = where.get(`%/${h.session_uuid}.jsonl`) as { file_path: string } | undefined;
+    const known = where.get(`%/${escapeLike(h.session_uuid)}.jsonl`) as { file_path: string } | undefined;
     // quiescent() answers true for a missing file too.
-    if (!known || quiescent(known.file_path, SHADOW_PRUNE_MS)) { del.run(h.session_uuid); n += 1; }
+    if (!known || quiescent(known.file_path, SHADOW_PRUNE_MS)) {
+      del.run(h.session_uuid);
+      _lastCompared.delete(h.session_uuid);
+      n += 1;
+    }
   }
   return n;
 }

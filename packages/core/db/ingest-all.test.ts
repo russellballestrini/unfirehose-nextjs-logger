@@ -631,3 +631,48 @@ describe('housekeepingDue', () => {
     expect(housekeepingDue(quiet, now, 0)).toBe(true);
   });
 });
+
+describe('ingest serialization, sidechain usage skip, and truncation reset', () => {
+  it('serializes overlapping ingestAll calls and reports isIngesting accurately', async () => {
+    const { ingestAll, isIngesting } = await import('./ingest');
+    expect(isIngesting()).toBe(false);
+    const [r1, r2] = await Promise.all([ingestAll(), ingestAll()]);
+    expect(r1.messagesAdded).toBe(0);
+    expect(r2.messagesAdded).toBe(0);
+    expect(isIngesting()).toBe(false);
+  });
+
+  it('skips usage_minutes rollups for native sidechain sessions and resets offset on file truncation', async () => {
+    const dir = path.join(home, '.testharness', 'unfirehose', '-home-fox-git-demo');
+    const sideFile = path.join(dir, 'dddddddd-1111-2222-3333-444444444444.jsonl');
+    const beforeUsage = one<{ out: number }>("SELECT COALESCE(SUM(output_tokens), 0) AS out FROM usage_minutes WHERE minute = '2026-09-05T12:00'").out;
+    fs.writeFileSync(sideFile, [
+      JSON.stringify({
+        $schema: 'unfirehose/1.0', type: 'session',
+        harness: 'testharness', sidechain: true, createdAt: '2026-09-05T12:00:00.000Z',
+      }),
+      JSON.stringify({
+        $schema: 'unfirehose/1.0', type: 'message', role: 'assistant',
+        id: 'side-m1', timestamp: '2026-09-05T12:00:05.000Z', model: 'qwen3-coder',
+        content: [{ type: 'text', text: 'subtask done' }],
+        usage: { inputTokens: 100, outputTokens: 77 },
+      }),
+    ].join('\n') + '\n');
+
+    const { ingestAll } = await import('./ingest');
+    await ingestAll();
+    const afterUsage = one<{ out: number }>("SELECT COALESCE(SUM(output_tokens), 0) AS out FROM usage_minutes WHERE minute = '2026-09-05T12:00'").out;
+    expect(afterUsage).toBe(beforeUsage);
+
+    // Truncate the file to a shorter size with a brand new message: offset resets to 0.
+    const shortBody = JSON.stringify({
+      $schema: 'unfirehose/1.0', type: 'message', role: 'user',
+      id: 'side-m2-after-trunc', timestamp: '2026-09-05T12:01:00.000Z',
+      content: [{ type: 'text', text: 'fresh' }],
+    }) + '\n';
+    fs.writeFileSync(sideFile, shortBody);
+    await ingestAll();
+    expect(one<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE message_uuid = 'side-m2-after-trunc'").n).toBe(1);
+    expect(one<{ b: number }>(`SELECT byte_offset AS b FROM ingest_offsets WHERE file_path = '${sideFile}'`).b).toBe(Buffer.byteLength(shortBody));
+  });
+});

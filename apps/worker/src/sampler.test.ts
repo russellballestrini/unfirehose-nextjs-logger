@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { phaseOffsetMs, MESH_POLL_INTERVAL_MS, reconcileMeshHosts } from './sampler';
+import { phaseOffsetMs, MESH_POLL_INTERVAL_MS, reconcileMeshHosts, singleFlight } from './sampler';
 import { respawnDelayMs, RESPAWN_MAX_MS } from './sampler-supervisor';
 
 describe('phaseOffsetMs', () => {
@@ -72,5 +72,26 @@ describe('reconcileMeshHosts', () => {
     expect(r).toEqual({ added: [], removed: [] });
     expect(h.started).toEqual(['localhost']);
     expect(h.stopped).toEqual([]);
+  });
+});
+
+describe('singleFlight', () => {
+  it('drops overlapping calls while one is in flight and runs again after it settles', async () => {
+    let calls = 0;
+    let release!: () => void;
+    const guarded = singleFlight(async () => {
+      calls++;
+      await new Promise<void>((r) => { release = r; });
+    });
+    const first = guarded();
+    await guarded();
+    await guarded();
+    expect(calls).toBe(1);
+    release();
+    await first;
+    const second = guarded();
+    expect(calls).toBe(2);
+    release();
+    await second;
   });
 });

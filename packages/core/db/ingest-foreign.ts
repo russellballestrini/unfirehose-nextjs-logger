@@ -53,6 +53,7 @@ import { knownProjectRoots } from './project-roots';
 import { foreignSessionFiles } from '../harness-files';
 import { FOREIGN_FORMATS, ingestedHarnesses, type HarnessFormat } from '../harness-registry';
 import { HARNESS_ROOTS } from '../harness-roots';
+import { sanitizePII } from '../pii';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -110,6 +111,7 @@ function landSession(db: Db, harness: string, meta: ForeignSessionMeta, messages
     counts.sessionsAdded++;
     if (!hadSessions) counts.projectsAdded++;
   }
+  const isSidechain = Boolean(meta.sidechain || meta.delegatedFrom);
   db.transaction(() => {
     for (const message of messages) {
       const messageId = insertMessage(db, sessionId, message);
@@ -117,7 +119,7 @@ function landSession(db: Db, harness: string, meta: ForeignSessionMeta, messages
       counts.messagesAdded++;
       counts.blocksAdded += insertContentBlocks(db, messageId, message.content);
       const usage = message.usage;
-      if (usage && message.timestamp) {
+      if (usage && message.timestamp && !isSidechain && !message.sidechain) {
         updateUsageMinutes(db, projectId, message.timestamp, {
           inputTokens: usage.inputTokens ?? 0,
           outputTokens: usage.outputTokens ?? 0,
@@ -144,26 +146,59 @@ function storeOffset(db: Db, file: string, offset: number, mtimeMs: number | nul
     .run(file, offset, mtimeMs, state === undefined ? null : JSON.stringify(state));
 }
 
+function parseReaderState<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function backfillFirstPrompt(db: Db, sessionId: number, rawPrompt: string | null): void {
+  if (!rawPrompt) return;
+  const sanitized = sanitizePII(rawPrompt).sanitized;
+  db.prepare('UPDATE sessions SET first_prompt = ? WHERE id = ? AND first_prompt IS NULL').run(sanitized, sessionId);
+}
+
 /** Complete lines of `file` from `start`, at most ~APPEND_BUDGET bytes, and where the next read starts. */
 function readCompleteLines(file: string, start: number, size: number): { lines: Array<{ text: string; offset: number }>; end: number } {
   const fd = openSync(file, 'r');
   try {
-    let pending = Buffer.alloc(0);
+    let chunks: Buffer[] = [];
+    let pendingBytes = 0;
     let position = start;
     let pendingStart = start;
     const lines: Array<{ text: string; offset: number }> = [];
-    // Keep reading past the budget only to finish a line already begun.
-    while (position < size && (position - start < APPEND_BUDGET || pending.length > 0)) {
-      const buf = Buffer.alloc(Math.min(1024 * 1024, size - position));
-      const n = readSync(fd, buf, 0, buf.length, position);
+    while (position < size && pendingBytes < APPEND_BUDGET) {
+      const pastBudget = position - start >= APPEND_BUDGET;
+      if (pastBudget && pendingBytes === 0) break;
+      const remaining = pastBudget ? APPEND_BUDGET - pendingBytes : size - position;
+      const toRead = Math.min(1024 * 1024, size - position, remaining);
+      if (toRead <= 0) break;
+      const buf = Buffer.alloc(toRead);
+      const n = readSync(fd, buf, 0, toRead, position);
       if (!n) break;
       position += n;
-      pending = pending.length ? Buffer.concat([pending, buf.subarray(0, n)]) : buf.subarray(0, n);
-      let nl: number;
-      while ((nl = pending.indexOf(10)) >= 0) {
-        lines.push({ text: pending.subarray(0, nl).toString('utf8'), offset: pendingStart });
-        pendingStart += nl + 1;
-        pending = pending.subarray(nl + 1);
+      const slice = buf.subarray(0, n);
+      let cursor = 0;
+      while (cursor < n) {
+        const nl = slice.indexOf(10, cursor);
+        if (nl < 0) {
+          const rem = slice.subarray(cursor);
+          chunks.push(rem);
+          pendingBytes += rem.length;
+          break;
+        }
+        const part = slice.subarray(cursor, nl);
+        const lineBuf = chunks.length > 0 ? Buffer.concat([...chunks, part]) : part;
+        lines.push({ text: lineBuf.toString('utf8'), offset: pendingStart });
+        pendingStart += lineBuf.length + 1;
+        chunks = [];
+        pendingBytes = 0;
+        cursor = nl + 1;
+        if (pastBudget) return { lines, end: pendingStart };
       }
     }
     return { lines, end: pendingStart };
@@ -182,10 +217,11 @@ function ingestCodexFile(db: Db, file: string, counts: Counts): void {
   const st = statSyncSafe(file);
   if (!st) return;
   const row = offsetRow(db, file);
-  const start = row?.byte_offset ?? 0;
+  let start = row?.byte_offset ?? 0;
+  let state: CodexReaderState = start > 0 ? parseReaderState<CodexReaderState>(row?.reader_state, {}) : {};
+  if (st.size < start) { start = 0; state = {}; }
   if (st.size <= start) return;
   counts.filesScanned++;
-  const state: CodexReaderState = start > 0 && row?.reader_state ? JSON.parse(row.reader_state) : {};
   const key = createHash('sha256').update(file).digest('hex');
   const { lines, end } = readCompleteLines(file, start, st.size);
   const messages: UfMessage[] = [];
@@ -341,7 +377,7 @@ function ingestAiderFile(db: Db, file: string, counts: Counts, now: number): voi
   if (!st) return;
   const row = offsetRow(db, file);
   let start = row?.byte_offset ?? 0;
-  let state: AiderSessionState | null = start > 0 && row?.reader_state ? JSON.parse(row.reader_state) : null;
+  let state: AiderSessionState | null = start > 0 ? parseReaderState<AiderSessionState | null>(row?.reader_state, null) : null;
   // Shorter than where we stopped: the log was cleared or replaced. Ids
   // carry each run's header time, so its new runs do not collide with old ones.
   if (st.size < start) { start = 0; state = null; }
@@ -380,7 +416,7 @@ function ingestAiderFile(db: Db, file: string, counts: Counts, now: number): voi
         cliVersion: state.version ? `aider ${state.version}` : 'aider',
       }, messages, counts);
       // A run's startup lines can land a pass before its first prompt does.
-      if (firstPrompt) db.prepare('UPDATE sessions SET first_prompt = ? WHERE id = ? AND first_prompt IS NULL').run(firstPrompt, sessionId);
+      backfillFirstPrompt(db, sessionId, firstPrompt);
     }
     messages = [];
   };
@@ -412,15 +448,22 @@ function ingestAiderFile(db: Db, file: string, counts: Counts, now: number): voi
 
 interface AgyReaderState extends AgyState { createdAt?: string }
 
+interface AgySummariesResult {
+  map: Map<string, AgySummaryMeta>;
+  dbPresent: boolean;
+}
+
 /**
  * Load conversation metadata from `<AGY_HOME>/conversation_summaries.db`
  * (workspace path, title, agent name, parent conversation id) read-only.
- * Absent or unreadable DB degrades cleanly to an empty map.
+ * Returns an empty map with `dbPresent: false` when the DB is absent, or
+ * `null` when the DB exists but cannot be opened/queried so callers fail
+ * closed and never accidentally ingest proxy sessions.
  */
-function agySummaries(root: string): Map<string, AgySummaryMeta> {
+function agySummaries(root: string): AgySummariesResult | null {
   const out = new Map<string, AgySummaryMeta>();
   const dbPath = path.join(path.dirname(root), 'conversation_summaries.db');
-  if (!existsSync(dbPath)) return out;
+  if (!existsSync(dbPath)) return { map: out, dbPresent: false };
   let sdb: Database.Database | null = null;
   try {
     sdb = new Database(dbPath, { readonly: true, fileMustExist: true });
@@ -440,11 +483,12 @@ function agySummaries(root: string): Map<string, AgySummaryMeta> {
         nestingDepth: Number(r.nesting_depth) || 0,
       });
     }
-  } catch { /* missing table, locked, or corrupt: transcripts still ingest without metadata */ }
-  finally {
+    return { map: out, dbPresent: true };
+  } catch {
+    return null;
+  } finally {
     try { sdb?.close(); } catch { /* ignore */ }
   }
-  return out;
 }
 
 /**
@@ -453,16 +497,27 @@ function agySummaries(root: string): Map<string, AgySummaryMeta> {
  * raw turns (`/tmp/agy-proxy-ws-*` / `agent_name = 'raw'`) so proxied traffic
  * already logged by another harness (e.g. uncloseai-cli) is not counted twice.
  */
-function ingestAgyFile(db: Db, file: string, root: string, summaries: Map<string, AgySummaryMeta>, counts: Counts): void {
+function ingestAgyFile(
+  db: Db,
+  file: string,
+  root: string,
+  summaries: AgySummariesResult,
+  counts: Counts,
+  now: number,
+): void {
   const sessionId = path.relative(root, file).split(path.sep)[0];
   if (!sessionId || !/^[a-zA-Z0-9-]+$/.test(sessionId)) return;
-  const meta = summaries.get(sessionId);
+  const meta = summaries.map.get(sessionId);
   if (isAgyProxySession(meta)) return;
   const st = statSyncSafe(file);
   if (!st) return;
+  // When conversation_summaries.db exists and a newly-touched transcript has
+  // no summary row yet, wait a pass for the summary row to commit so a proxy
+  // session is not ingested before its metadata lands.
+  if (summaries.dbPresent && !meta && now - st.mtimeMs < SETTLE_MS) return;
   const row = offsetRow(db, file);
   let start = row?.byte_offset ?? 0;
-  let state: AgyReaderState = start > 0 && row?.reader_state ? JSON.parse(row.reader_state) : {};
+  let state: AgyReaderState = start > 0 ? parseReaderState<AgyReaderState>(row?.reader_state, {}) : {};
   if (st.size < start) { start = 0; state = {}; }
   if (st.size <= start) return;
   counts.filesScanned++;
@@ -492,7 +547,7 @@ function ingestAgyFile(db: Db, file: string, root: string, summaries: Map<string
       delegatedFrom: meta?.parentConversationId || null,
       cliVersion: 'agy',
     }, messages, counts);
-    if (firstUser) db.prepare('UPDATE sessions SET first_prompt = ? WHERE id = ? AND first_prompt IS NULL').run(firstUser, sid);
+    backfillFirstPrompt(db, sid, firstUser);
   }
   storeOffset(db, file, end, st.mtimeMs, state);
 }
@@ -558,8 +613,9 @@ export function ingestForeignSource(db: Db, source: ForeignSource, opts: { now?:
     }
     case 'agy-transcript': {
       const summaries = agySummaries(source.root);
+      if (!summaries) break;
       for (const f of files) {
-        try { ingestAgyFile(db, f, source.root, summaries, counts); } catch (err) { console.error(`[ingest] agy ${f}:`, err); }
+        try { ingestAgyFile(db, f, source.root, summaries, counts, now); } catch (err) { console.error(`[ingest] agy ${f}:`, err); }
       }
       break;
     }

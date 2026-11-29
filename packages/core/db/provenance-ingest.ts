@@ -17,9 +17,14 @@
  * silently. See packages/schema/docs/sessions.md § Chain.
  */
 import type Database from 'better-sqlite3';
-import { readFileSync, statSync } from 'fs';
+import { readFileSync, realpathSync, statSync } from 'fs';
 import path from 'path';
 import { ChainState, emptyChainState, witnessHash, type ChainStateData, type ChainVerdict, splitChainedLine, lineHash, trailingHash } from '../provenance';
+import { sanitizePII } from '../pii';
+
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, '\\$&');
+}
 
 export interface SessionChainRow extends ChainStateData {
   session_uuid: string;
@@ -373,6 +378,20 @@ export interface LaneCheck { anchored: number; unanchored: string[]; uncheckable
  * checked and is reported as such, never as anchored or unanchored.
  * Returns null when there is nothing to check.
  */
+function resolveLanePath(dataDir: string, realDataDir: string, rel: string): string | 'missing' | 'escape' {
+  if (path.isAbsolute(rel)) return 'escape';
+  const base = path.resolve(dataDir);
+  const abs = path.resolve(base, rel);
+  if (!abs.startsWith(base + path.sep)) return 'escape';
+  try {
+    const real = realpathSync(abs);
+    return real.startsWith(realDataDir + path.sep) ? real : 'escape';
+  } catch (e: any) {
+    if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return 'escape';
+    return 'missing';
+  }
+}
+
 export function checkLaneHeads(db: Database.Database, sessionUuid: string): LaneCheck | null {
   const row = db.prepare('SELECT lane_heads, file_path FROM session_chain WHERE session_uuid = ?')
     .get(sessionUuid) as { lane_heads: string | null; file_path: string | null } | undefined;
@@ -380,12 +399,15 @@ export function checkLaneHeads(db: Database.Database, sessionUuid: string): Lane
   let heads: Record<string, unknown>;
   try { heads = JSON.parse(row.lane_heads); } catch { return null; }
   const dataDir = path.dirname(path.dirname(path.dirname(row.file_path)));
+  let realDataDir: string;
+  try { realDataDir = realpathSync(dataDir); } catch { realDataDir = path.resolve(dataDir); }
   const out: LaneCheck = { anchored: 0, unanchored: [], uncheckable: [] };
   for (const [rel, head] of Object.entries(heads)) {
-    const abs = path.resolve(dataDir, rel);
-    const inside = !path.isAbsolute(rel) && abs.startsWith(dataDir + path.sep);
-    if (!inside || typeof head !== 'string' || !/^[0-9a-f]{64}$/.test(head)) { out.uncheckable.push(rel); continue; }
-    const got = laneHashes(abs);
+    if (typeof head !== 'string' || !/^[0-9a-f]{64}$/.test(head)) { out.uncheckable.push(rel); continue; }
+    const resolved = resolveLanePath(dataDir, realDataDir, rel);
+    if (resolved === 'escape') { out.uncheckable.push(rel); continue; }
+    if (resolved === 'missing') { out.unanchored.push(rel); continue; }
+    const got = laneHashes(resolved);
     if (got === 'unreadable') out.uncheckable.push(rel);
     else if (got === 'missing' || !got.has(head)) out.unanchored.push(rel);
     else out.anchored += 1;
@@ -475,7 +497,7 @@ export function recordAnchorEvent(
   db: Database.Database, sessionUuid: string,
   e: { seq: number; kind: string; seq_to?: number | null; recorded_hash?: string | null; current_hash?: string | null; current_text?: string | null },
 ): boolean {
-  const text = e.current_text == null ? null : String(e.current_text).slice(0, ANCHOR_EVENT_TEXT_CAP);
+  const text = e.current_text == null ? null : sanitizePII(String(e.current_text)).sanitized.slice(0, ANCHOR_EVENT_TEXT_CAP);
   const r = db.prepare(
     `INSERT OR IGNORE INTO session_anchor_events (session_uuid, seq, seq_to, kind, recorded_hash, current_hash, current_text)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -609,11 +631,11 @@ export function backfillWitness(
   // name (the user's own home) does not exist. 850 fleet sessions were
   // recorded as missing that way on 2026-09-16 before this lookup.
   const seen = db.prepare(
-    "SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ORDER BY last_ingested DESC LIMIT 1",
+    "SELECT file_path FROM ingest_offsets WHERE file_path LIKE ? ESCAPE '\\' ORDER BY last_ingested DESC LIMIT 1",
   );
   for (const r of rows) {
     let filePath: string;
-    const known = seen.get(`%/${r.session_uuid}.jsonl`) as { file_path: string } | undefined;
+    const known = seen.get(`%/${escapeLike(r.session_uuid)}.jsonl`) as { file_path: string } | undefined;
     if (known) filePath = known.file_path;
     else { try { filePath = resolve(r.project, r.session_uuid); } catch { continue; } }
     if (!quiescent(filePath)) continue;          // still being written: not evidence yet

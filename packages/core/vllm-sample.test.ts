@@ -68,13 +68,23 @@ describe('fetchVllmMetrics', () => {
     expect(commands().every((c) => c.file === 'sh')).toBe(true);
   });
 
-  it('reaches another node over ssh with a connect timeout and no prompts', async () => {
+  it('reaches another node over ssh with a connect timeout, no prompts, and -- before host', async () => {
     answerOn(18888);
     await fetchVllmMetrics(db, 'gpu-box');
     const [file, args] = execFile.mock.calls[0] as [string, string[]];
     expect(file).toBe('ssh');
     expect(args).toContain('gpu-box');
     expect(args).toContain('BatchMode=yes');
+    const sepIdx = args.indexOf('--');
+    expect(sepIdx).toBeGreaterThan(-1);
+    expect(args[sepIdx + 1]).toBe('gpu-box');
+  });
+
+  it('rejects invalid SSH hostnames without spawning ssh', async () => {
+    answerOn(18888);
+    expect(await fetchVllmMetrics(db, '-oProxyCommand=id')).toBeNull();
+    expect(await fetchVllmMetrics(db, 'bad host')).toBeNull();
+    expect(execFile).not.toHaveBeenCalled();
   });
 
   it('gives up quietly when no port answers', async () => {

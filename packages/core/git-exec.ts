@@ -49,6 +49,7 @@ export function execAsync(
       else resolve({ stdout, stderr });
     });
     // A child left waiting on stdin never exits.
+    child.stdin?.on('error', () => {});
     child.stdin?.end();
   });
 }
@@ -72,6 +73,7 @@ export function gitExec(
       else resolve(stdout);
     });
     // Always close stdin: a child left waiting on it never exits.
+    child.stdin?.on('error', () => {});
     if (stdin !== undefined) child.stdin?.end(stdin);
     else child.stdin?.end();
   });

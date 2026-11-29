@@ -201,15 +201,16 @@ export async function ingestJsonlSource(
     // project: ~24k of them, three queries each, 4 s of the pass measured
     // 2026-09-17. Stat the files, and only a project with something to
     // ingest goes any further.
-    const pending: Array<{ sessionUuid: string; filePath: string; size: number; offset: number | undefined }> = [];
+    const pending: Array<{ sessionUuid: string; filePath: string; size: number; offset: number | undefined; startByte: number }> = [];
     for (const file of files) {
       const sessionUuid = file.replace('.jsonl', '');
       const filePath = path.join(harness.root, slug, `${sessionUuid}.jsonl`);
       const fstat = statSyncSafe(filePath);
       if (!fstat) continue;
       const offset = knownOffset(db, filePath);
-      if (fstat.size <= (offset ?? 0)) continue;
-      pending.push({ sessionUuid, filePath, size: fstat.size, offset });
+      const startByte = offset !== undefined && fstat.size < offset ? 0 : (offset ?? 0);
+      if (fstat.size <= startByte) continue;
+      pending.push({ sessionUuid, filePath, size: fstat.size, offset, startByte });
     }
     if (pending.length === 0) continue;
 
@@ -223,9 +224,8 @@ export async function ingestJsonlSource(
     const hadSessions = stmt(db, 'SELECT 1 AS x FROM sessions WHERE project_id = ? LIMIT 1').get(projectId);
     if (!hadSessions) result.projectsAdded++;
 
-    for (const { sessionUuid, filePath, size, offset } of pending) {
+    for (const { sessionUuid, filePath, size, offset, startByte } of pending) {
       const fstat = { size };
-      const startByte = offset ?? 0;
 
       result.filesScanned++;
 
@@ -233,6 +233,9 @@ export async function ingestJsonlSource(
         cliVersion: harness.name,
         harness: harness.name,
       });
+      const sessFlags = stmt(db, 'SELECT is_sidechain, delegated_from FROM sessions WHERE id = ?')
+        .get(sessionId) as { is_sidechain: number; delegated_from: string | null } | undefined;
+      let sessionIsSidechain = Boolean(sessFlags?.is_sidechain || sessFlags?.delegated_from);
 
       if (offset === undefined) result.sessionsAdded++;
 
@@ -252,6 +255,7 @@ export async function ingestJsonlSource(
 
       const stream = createReadStream(filePath, {
         start: startByte,
+        end: fstat.size - 1,
         encoding: 'utf-8',
       });
       const rl = createInterface({ input: stream, crlfDelay: Infinity });
@@ -284,6 +288,7 @@ export async function ingestJsonlSource(
                 params.push(entry.gitBranch);
               }
               if (typeof entry.sidechain === 'boolean') {
+                sessionIsSidechain = entry.sidechain;
                 updates.push('is_sidechain = ?');
                 params.push(entry.sidechain ? 1 : 0);
               }
@@ -368,7 +373,7 @@ export async function ingestJsonlSource(
             extractTodosFromEntry(db, projectId, sessionId, entry, sessionUuid);
 
             const usage = message.usage;
-            if (usage && message.timestamp) {
+            if (usage && message.timestamp && !sessionIsSidechain && !message.sidechain) {
               updateUsageMinutes(db, projectId, message.timestamp, {
                 inputTokens: usage.inputTokens ?? 0,
                 outputTokens: usage.outputTokens ?? 0,
@@ -407,13 +412,14 @@ export async function ingestJsonlSource(
       }
       db.transaction(() => chain.flush())();
 
+      const nextOffset = Math.max(startByte, fstat.size - Buffer.byteLength(partialTail));
       db.prepare(
         `INSERT INTO ingest_offsets (file_path, byte_offset, last_ingested)
          VALUES (?, ?, datetime('now'))
          ON CONFLICT(file_path) DO UPDATE SET
            byte_offset = excluded.byte_offset,
            last_ingested = excluded.last_ingested`
-      ).run(filePath, fstat.size - Buffer.byteLength(partialTail));
+      ).run(filePath, nextOffset);
 
       db.prepare(
         'UPDATE sessions SET updated_at = ? WHERE session_uuid = ?'

@@ -509,6 +509,22 @@ export function migrate(db: Database.Database) {
   addColumn('mesh_snapshots', 'harness_counts', 'TEXT');
   addColumn('mesh_snapshots_15m', 'agent_processes', 'INTEGER');
   addColumn('mesh_snapshots_15m', 'harness_counts', 'TEXT');
+  // Enforce one cold-tier row per (hostname, timestamp) bucket so re-rollups
+  // replace rather than duplicate. Dedupe existing rows first on legacy DBs.
+  const hasMesh15mUnique = db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_mesh_15m_host_ts'",
+  ).get();
+  if (!hasMesh15mUnique) {
+    db.transaction(() => {
+      db.exec(`
+        DELETE FROM mesh_snapshots_15m
+         WHERE id NOT IN (
+           SELECT MAX(id) FROM mesh_snapshots_15m GROUP BY hostname, timestamp
+         );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mesh_15m_host_ts ON mesh_snapshots_15m(hostname, timestamp);
+      `);
+    })();
+  }
   addColumn('training_runs', 'uuid', 'TEXT');
   addColumn('training_runs', 'deleted_at', 'TEXT');
   addColumn('training_runs', 'source_path', 'TEXT');

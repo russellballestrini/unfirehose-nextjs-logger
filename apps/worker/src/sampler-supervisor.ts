@@ -39,16 +39,29 @@ export function superviseChild(
   const spawnOnce = () => {
     if (stopped) return;
     const startedAt = Date.now();
-    // execArgv carries the tsx loader in development, so a .ts entry runs.
-    child = fork(entry, [], { env: { ...process.env, [flag]: '1' } });
-    log(`[worker] ${name} started (pid ${child.pid})`);
-    child.on('exit', (code, signal) => {
+    let handled = false;
+    const scheduleRespawn = (reason: string) => {
+      if (handled) return;
+      handled = true;
       child = null;
       if (stopped) return;
       if (Date.now() - startedAt >= HEALTHY_AFTER_MS) attempt = 0;
       const delay = respawnDelayMs(attempt++);
-      log(`[worker] ${name} exited (${signal ?? `code ${code}`}); restarting in ${delay / 1000}s`);
+      log(`[worker] ${name} ${reason}; restarting in ${delay / 1000}s`);
       timer = setTimeout(spawnOnce, delay);
+    };
+    // execArgv carries the tsx loader in development, so a .ts entry runs.
+    const c = fork(entry, [], { env: { ...process.env, [flag]: '1' } });
+    child = c;
+    log(`[worker] ${name} started (pid ${c.pid})`);
+    c.on('error', (err) => {
+      if (c.pid && c.exitCode === null && c.signalCode === null) {
+        try { c.kill('SIGTERM'); } catch { /* ignore */ }
+      }
+      scheduleRespawn(`error (${err.message})`);
+    });
+    c.on('exit', (code, signal) => {
+      scheduleRespawn(`exited (${signal ?? `code ${code}`})`);
     });
   };
   spawnOnce();

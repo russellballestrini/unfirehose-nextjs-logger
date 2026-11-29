@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, rmSync, utimesSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, rmSync, utimesSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { createTestDb } from '../test/db-helper';
@@ -553,5 +553,27 @@ describe('lane anchors: the closed record’s laneHeads against the lane files',
       expect(row[k], k).toBeNull();
     }
     expect(auditLanes(db, 25)).toEqual({ anchored: 0, unanchored: 0, cannotTell: 0 });
+  });
+
+  it('rejects a symlink lane that points outside the harness data dir and sanitizes PII in anchor events', async () => {
+    const outsideDir = mkdtempSync(path.join(tmpdir(), 'uf-outside-'));
+    try {
+      const secretFile = path.join(outsideDir, 'secret.jsonl');
+      const j = new ChainedJournal(secretFile);
+      const outsideHead = j.append({ ok: 1 });
+      mkdirSync(path.join(data, 'telemetry'), { recursive: true });
+      symlinkSync(secretFile, path.join(data, 'telemetry', 'link.jsonl'));
+      writeClosedJournal('l6', { laneHeads: { 'telemetry/link.jsonl': outsideHead } });
+      await ingestJsonlSource(db, source());
+      const c = checkLaneHeads(db, 'l6')!;
+      expect(c.anchored).toBe(0);
+      expect(c.uncheckable).toEqual(['telemetry/link.jsonl']);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+    const { recordAnchorEvent } = await import('./provenance-ingest');
+    recordAnchorEvent(db, 'pii-sess', { seq: 0, kind: 'rewritten', current_text: 'send email to secret@example.com' });
+    const [ev] = getAnchorEvents(db, 'pii-sess');
+    expect(ev.current_text).not.toContain('secret@example.com');
   });
 });

@@ -3,12 +3,21 @@ import { RouterConfig, loadCursors, saveCursors } from './config';
 import { findJsonlFiles, readNewLines } from './scanner';
 import { sendBatch } from './sender';
 
+interface PendingLine {
+  file: string;
+  text: string;
+  endOffset: number;
+}
+
 export class Router {
   private config: RouterConfig;
+  /** Committed (acknowledged) byte offsets per file — the only state persisted to disk. */
   private cursors: Record<string, number>;
+  /** In-memory read frontier per file so repeated scans do not re-queue already-buffered lines. */
+  private readCursors: Record<string, number>;
   private watchers: FSWatcher[] = [];
   private flushTimer: ReturnType<typeof setInterval> | null = null;
-  private pendingLines: string[] = [];
+  private pendingLines: PendingLine[] = [];
   private sending = false;
   private totalSent = 0;
   private totalErrors = 0;
@@ -16,6 +25,7 @@ export class Router {
   constructor(config: RouterConfig) {
     this.config = config;
     this.cursors = loadCursors();
+    this.readCursors = { ...this.cursors };
   }
 
   start() {
@@ -30,6 +40,9 @@ export class Router {
             this.scan();
           }
         });
+        w.on?.('error', (err) => {
+          log(`watch error on ${watchPath}: ${err}`);
+        });
         this.watchers.push(w);
         log(`watching ${watchPath}`);
       } catch (err) {
@@ -38,11 +51,11 @@ export class Router {
     }
 
     // Periodic flush
-    this.flushTimer = setInterval(() => this.flush(), this.config.flush_interval_ms);
+    this.flushTimer = setInterval(() => { void this.flush(); }, this.config.flush_interval_ms);
 
-    // Save cursors on exit
+    // On shutdown, stop watchers/timers and persist only already-committed cursors.
     const cleanup = () => {
-      saveCursors(this.cursors);
+      this.stop();
       process.exit(0);
     };
     process.on('SIGINT', cleanup);
@@ -64,20 +77,33 @@ export class Router {
 
   private scan() {
     const files = findJsonlFiles(this.config.watch_paths);
+    let cursorReset = false;
 
     for (const file of files) {
-      const cursor = this.cursors[file] ?? 0;
-      const { lines, newCursor } = readNewLines(file, cursor);
+      const readPos = this.readCursors[file] ?? this.cursors[file] ?? 0;
+      const { lines, lineEnds, newCursor, truncated } = readNewLines(file, readPos);
+
+      if (truncated) {
+        this.cursors[file] = 0;
+        this.readCursors[file] = newCursor;
+        cursorReset = true;
+      }
 
       if (lines.length > 0) {
-        this.pendingLines.push(...lines);
-        this.cursors[file] = newCursor;
+        for (let i = 0; i < lines.length; i++) {
+          this.pendingLines.push({ file, text: lines[i], endOffset: lineEnds[i] });
+        }
+        this.readCursors[file] = newCursor;
       }
+    }
+
+    if (cursorReset) {
+      saveCursors(this.cursors);
     }
 
     // Auto-flush if we hit batch size
     if (this.pendingLines.length >= this.config.batch_size) {
-      this.flush();
+      void this.flush();
     }
   }
 
@@ -92,7 +118,7 @@ export class Router {
       const result = await sendBatch(
         this.config.endpoint,
         this.config.api_key,
-        batch
+        batch.map((item) => item.text)
       );
 
       this.totalSent += result.accepted;
@@ -100,6 +126,7 @@ export class Router {
 
       if (result.statusCode === 401) {
         log(`ERROR: invalid API key (401). Check api_key in ~/.unfirehose.json`);
+        this.pendingLines.unshift(...batch);
         this.stop();
         process.exit(1);
       }
@@ -111,10 +138,13 @@ export class Router {
         log(`${result.errors} errors in batch`);
       }
 
-      // Save cursors after successful send
+      // Commit cursors only after sendBatch succeeded
+      for (const item of batch) {
+        this.cursors[item.file] = item.endOffset;
+      }
       saveCursors(this.cursors);
     } catch (err) {
-      // Put lines back for retry
+      // Put lines back for retry; committed cursors remain untouched
       this.pendingLines.unshift(...batch);
       log(`send failed, ${batch.length} events queued for retry: ${err}`);
     }
@@ -123,7 +153,7 @@ export class Router {
 
     // If there are more pending, flush again
     if (this.pendingLines.length >= this.config.batch_size) {
-      this.flush();
+      void this.flush();
     }
   }
 }

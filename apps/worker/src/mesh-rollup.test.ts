@@ -69,4 +69,15 @@ describe('rollup keeps measured energy', () => {
     rollupDrain(db, 1);
     expect(db.prepare('SELECT measured_wh, energy_grade FROM mesh_snapshots_15m').get()).toEqual({ measured_wh: null, energy_grade: 'C' });
   });
+
+  it('enforces uniqueness on (hostname, timestamp) and replaces cleanly on re-rollup', () => {
+    const start = Math.floor((Date.now() - 29 * 86_400_000) / 900_000) * 900_000;
+    seed(start);
+    expect(rollupDrain(db, 1)).toBe(1);
+    // Re-seed same bucket and roll up again: INSERT OR REPLACE keeps 1 row.
+    seed(start);
+    expect(rollupDrain(db, 1)).toBe(1);
+    const count = (db.prepare('SELECT COUNT(*) AS c FROM mesh_snapshots_15m').get() as { c: number }).c;
+    expect(count).toBe(1);
+  });
 });

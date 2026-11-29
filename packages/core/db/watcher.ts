@@ -79,9 +79,30 @@ function debouncedIngest() {
 // the same settled state 150 ms later.
 const QUICK_TRAIL_MS = 150;
 const QUICK_PACE = 10;
+const MAX_QUICK_ENTRIES = 2048;
 const quickNotBefore = new Map<string, number>();
 const quickPending = new Map<string, ReturnType<typeof setTimeout>>();
 let quickFailed = false;
+
+function recordQuickNotBefore(filePath: string, until: number): void {
+  quickNotBefore.delete(filePath);
+  quickNotBefore.set(filePath, until);
+  if (quickNotBefore.size <= MAX_QUICK_ENTRIES) return;
+  const now = Date.now();
+  for (const [k, exp] of quickNotBefore) {
+    if (exp <= now) quickNotBefore.delete(k);
+    if (quickNotBefore.size <= MAX_QUICK_ENTRIES) return;
+  }
+  while (quickNotBefore.size > MAX_QUICK_ENTRIES) {
+    quickNotBefore.delete(quickNotBefore.keys().next().value!);
+  }
+}
+
+function attachWatcherError(w: FSWatcher, label: string): void {
+  w.on?.('error', (err) => {
+    console.error(`[watcher] ${label} error:`, err);
+  });
+}
 
 function quickRewriteCheck(filePath: string) {
   const t0 = Date.now();
@@ -91,7 +112,7 @@ function quickRewriteCheck(filePath: string) {
     if (!quickFailed) { quickFailed = true; console.error('[watcher] rewrite check failed:', err); }
   }
   const took = Date.now() - t0;
-  quickNotBefore.set(filePath, Date.now() + Math.max(QUICK_TRAIL_MS, QUICK_PACE * took));
+  recordQuickNotBefore(filePath, Date.now() + Math.max(QUICK_TRAIL_MS, QUICK_PACE * took));
 }
 
 export function onJournalEvent(filePath: string) {
@@ -111,12 +132,15 @@ export async function startWatcher() {
 
   // Watch Claude Code (custom adapter — uses sessions-index.json)
   try {
-    if (!enabled || enabled.includes('claude-code')) watcher = watch(claudePaths.projects, { recursive: true }, (_event, filename) => {
-      if (filename && (filename.endsWith('.jsonl') || filename.endsWith('sessions-index.json'))) {
-        if (filename.endsWith('.jsonl')) onJournalEvent(join(claudePaths.projects, String(filename)));
-        noteChange(claudePaths.projects, String(filename));
-      }
-    });
+    if (!enabled || enabled.includes('claude-code')) {
+      watcher = watch(claudePaths.projects, { recursive: true }, (_event, filename) => {
+        if (filename && (filename.endsWith('.jsonl') || filename.endsWith('sessions-index.json'))) {
+          if (filename.endsWith('.jsonl')) onJournalEvent(join(claudePaths.projects, String(filename)));
+          noteChange(claudePaths.projects, String(filename));
+        }
+      });
+      attachWatcherError(watcher, 'claude-code');
+    }
     console.log('[watcher] watching', claudePaths.projects);
   } catch (err) {
     console.error('[watcher] failed to start:', err);
@@ -130,6 +154,7 @@ export async function startWatcher() {
           noteChange(fetchPaths.root, String(filename));
         }
       });
+      attachWatcherError(fetchWatcher, 'fetch');
       console.log('[watcher] watching', fetchPaths.root);
     } catch (err) {
       console.error('[watcher] fetch watch failed:', err);
@@ -149,6 +174,7 @@ export async function startWatcher() {
           noteChange(harness.root, String(filename));
         }
       });
+      attachWatcherError(w, harness.name);
       harnessWatchers.set(harness.name, w);
       console.log(`[watcher] watching ${harness.name}:`, harness.root);
     } catch (err) {
@@ -172,6 +198,7 @@ export function stopWatcher() {
   }
   for (const t of quickPending.values()) clearTimeout(t);
   quickPending.clear();
+  quickNotBefore.clear();
   if (debounceTimer) {
     clearTimeout(debounceTimer);
     debounceTimer = null;

@@ -21,6 +21,7 @@ import { parseVllmCacheMetrics } from './vllm-metrics';
 const CANDIDATE_PORTS = [18888, 8000, 8080, 8089, 8001, 9090, 9091, 5001];
 const PORT_KEY = (host: string) => `vllm_metrics_port_${host}`;
 const LOCAL = new Set(['localhost', '127.0.0.1', '::1']);
+const VALID_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
 
 /** Only the six lines we want, out of an exposition that runs to hundreds of KB. */
 const METRICS_CMD = (port: number) =>
@@ -35,10 +36,13 @@ const METRICS_CMD = (port: number) =>
  */
 function run(host: string, cmd: string, timeout = 12_000): Promise<string> {
   const local = LOCAL.has(host);
+  if (!local && !VALID_SSH_HOST_RE.test(host)) {
+    return Promise.reject(new Error(`Invalid SSH host: ${host}`));
+  }
   const file = local ? 'sh' : 'ssh';
   const args: string[] = local
     ? ['-c', cmd]
-    : [...sshBaseOpts(), host, cmd];
+    : [...sshBaseOpts(), '--', host, cmd];
   return new Promise((resolve, reject) => {
     execFile(file, args, { timeout, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout) => (err && !stdout ? reject(err) : resolve(String(stdout))));
@@ -62,6 +66,7 @@ function rememberPort(db: Database.Database, host: string, port: number): void {
 
 /** Fetch the metrics lines from a host, trying the remembered port first. */
 export async function fetchVllmMetrics(db: Database.Database, host: string): Promise<{ body: string; port: number } | null> {
+  if (!LOCAL.has(host) && !VALID_SSH_HOST_RE.test(host)) return null;
   const known = rememberedPort(db, host);
   const ports = known ? [known, ...CANDIDATE_PORTS.filter((p) => p !== known)] : CANDIDATE_PORTS;
   for (const port of ports) {

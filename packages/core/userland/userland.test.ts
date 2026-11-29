@@ -482,6 +482,21 @@ describe('every userland comes out as a node', () => {
     expect(cut.truncated).toBe(true);
     expect(cut.cpuCores).toBe(4);
   });
+
+  it('uses per-package RAPLMAX when unwrapping a wrapped RAPL counter', () => {
+    const range = 262_143_328_850;
+    const wireText = [
+      'uf=1', 'os=Linux', 'userland=linux-gnu', 'nproc=4', 'mem_total=16777216 kB',
+      `RAPLMAX ${range} 0`,
+      `RAPL ${range - 500_000} 0 1500000 0 0.1`,
+      'END',
+    ].join('\n');
+    const node = parseWireProbe('rapl-host', wireText);
+    // 2.0 J over 0.1 s = 20 W CPU + non-CPU watts (not a 42949 W bogus 2^32 wrap!)
+    expect(node.powerSource).toBe('rapl');
+    expect(node.powerWatts).toBeGreaterThan(20);
+    expect(node.powerWatts).toBeLessThan(100);
+  });
 });
 
 describe('the speakers that are not shells', () => {
