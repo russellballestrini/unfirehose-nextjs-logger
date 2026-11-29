@@ -1,4 +1,4 @@
-import { readFileSync, appendFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, appendFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
 import { join, dirname } from 'path';
 import { createHash } from 'crypto';
 import { UNFIREHOSE_DIR } from './data-dir';
@@ -54,6 +54,16 @@ export function isTriaged(projectName: string, content: string): boolean {
   return set.has(contentKey(projectName, content));
 }
 
+function appendTriageContent(content: string): void {
+  const dir = dirname(TRIAGE_PATH);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (dir === UNFIREHOSE_DIR) {
+    try { chmodSync(dir, 0o700); } catch { /* best effort */ }
+  }
+  appendFileSync(TRIAGE_PATH, content, { mode: 0o600 });
+  try { chmodSync(TRIAGE_PATH, 0o600); } catch { /* best effort */ }
+}
+
 // Record a triage decision — appends to JSONL so it survives DB rebuilds
 export function recordTriage(projectName: string, content: string, status: string): void {
   const entry: TriageEntry = {
@@ -62,8 +72,7 @@ export function recordTriage(projectName: string, content: string, status: strin
     status,
     at: new Date().toISOString(),
   };
-  mkdirSync(dirname(TRIAGE_PATH), { recursive: true });
-  appendFileSync(TRIAGE_PATH, JSON.stringify(entry) + '\n');
+  appendTriageContent(JSON.stringify(entry) + '\n');
   // Invalidate cache
   _cache = null;
 }
@@ -72,8 +81,7 @@ export function recordTriage(projectName: string, content: string, status: strin
 export function recordTriageBatch(entries: Array<{ project: string; content: string; status: string }>): void {
   const now = new Date().toISOString();
   const lines = entries.map(e => JSON.stringify({ project: e.project, content: e.content, status: e.status, at: now }));
-  mkdirSync(dirname(TRIAGE_PATH), { recursive: true });
-  appendFileSync(TRIAGE_PATH, lines.join('\n') + '\n');
+  appendTriageContent(lines.join('\n') + '\n');
   _cache = null;
 }
 

@@ -311,6 +311,12 @@ function pushStemCandidates(stem: string, push: (s: string) => void): void {
   if (/^grok/i.test(stem)) push(`x-ai/${stem}`);
 }
 
+interface AliasTiers {
+  primary: string[];
+  fallback: string[];
+  all: string[];
+}
+
 /**
  * Normalize one of our logged model names toward an upstream catalog id.
  * Returns candidates most-specific first — the caller tries each in order.
@@ -323,9 +329,19 @@ function pushStemCandidates(stem: string, push: (s: string) => void): void {
  *   solidrust/Hermes-3-Llama-3.1-8B-AWQ   -> nousresearch/hermes-3-llama-3.1-8b
  */
 export function aliasCandidates(model: string): string[] {
+  return aliasCandidateTiers(model).all;
+}
+
+// Routes price tens of thousands of (session, model, day) rows per request
+// now that cost is booked per day; the dozen regexes below were most of that
+// time. The result depends only on the name, so it is cached by name.
+const ALIAS_MEMO_MAX = 4096;
+const aliasMemo = new Map<string, AliasTiers>();
+
+function aliasCandidateTiers(model: string): AliasTiers {
   const hit = aliasMemo.get(model);
   if (hit) return hit;
-  const out = computeAliasCandidates(model);
+  const out = computeAliasCandidateTiers(model);
   // Bounded: we log a few dozen distinct model names, not thousands. A
   // runaway set of names (a fuzzing harness, say) must not grow this forever.
   if (aliasMemo.size >= ALIAS_MEMO_MAX) aliasMemo.clear();
@@ -333,32 +349,26 @@ export function aliasCandidates(model: string): string[] {
   return out;
 }
 
-// Routes price tens of thousands of (session, model, day) rows per request
-// now that cost is booked per day; the dozen regexes below were most of that
-// time. The result depends only on the name, so it is cached by name.
-const ALIAS_MEMO_MAX = 4096;
-const aliasMemo = new Map<string, string[]>();
-
-function computeAliasCandidates(model: string): string[] {
-  const out: string[] = [];
-  const push = (s: string) => {
+function computeAliasCandidateTiers(model: string): AliasTiers {
+  const primary: string[] = [];
+  const pushPrimary = (s: string) => {
     const v = s.toLowerCase().trim();
-    if (v && !out.includes(v)) out.push(v);
+    if (v && !primary.includes(v)) primary.push(v);
   };
 
   const raw = model.trim();
-  push(raw);
+  pushPrimary(raw);
 
   // Explicit pin, checked against both the raw name and the bare name.
   const pinned = ALIAS_LOOKUP[raw.toLowerCase()];
-  if (pinned) out.unshift(pinned.toLowerCase());
+  if (pinned) primary.unshift(pinned.toLowerCase());
 
   // Strip a trailing context-window tag: `claude-opus-5[1m]`.
   const noTag = raw.replace(/\[[^\]]*\]$/, '');
-  push(noTag);
+  pushPrimary(noTag);
 
   const pinnedNoTag = ALIAS_LOOKUP[noTag.toLowerCase()];
-  if (pinnedNoTag) out.unshift(pinnedNoTag.toLowerCase());
+  if (pinnedNoTag) primary.unshift(pinnedNoTag.toLowerCase());
 
   // Peel a local-weights name back to the model it is a build of:
   //   hf.co/bartowski/NousResearch_NousCoder-14B-GGUF:Q4 -> nouscoder-14b
@@ -385,13 +395,19 @@ function computeAliasCandidates(model: string): string[] {
     dequant = next;
   }
 
-  for (const stem of [bare, dequant]) pushStemCandidates(stem, push);
+  for (const stem of [bare, dequant]) pushStemCandidates(stem, pushPrimary);
+
+  const fallback: string[] = [];
+  const pushFallback = (s: string) => {
+    const v = s.toLowerCase().trim();
+    if (v && !primary.includes(v) && !fallback.includes(v)) fallback.push(v);
+  };
   for (const stem of [bare, dequant]) {
     const stripped = stem.replace(EFFORT_SUFFIX, '');
-    if (stripped !== stem) pushStemCandidates(stripped, push);
+    if (stripped !== stem) pushStemCandidates(stripped, pushFallback);
   }
 
-  return out;
+  return { primary, fallback, all: [...primary, ...fallback] };
 }
 
 /**
@@ -467,11 +483,20 @@ export interface ResolvedPrice extends ModelPrice {
   backdated?: boolean;
 }
 
-function fromEntry(hit: CatalogEntry, source: CatalogSource, backdated: boolean): ResolvedPrice {
+function isValidModelPrice(p: ModelPrice): boolean {
+  return Number.isFinite(p.input) && p.input >= 0
+    && Number.isFinite(p.output) && p.output >= 0
+    && Number.isFinite(p.cacheRead) && p.cacheRead >= 0
+    && Number.isFinite(p.cacheWrite) && p.cacheWrite >= 0;
+}
+
+function fromEntry(hit: CatalogEntry, source: CatalogSource, backdated: boolean): ResolvedPrice | undefined {
+  if (!isValidModelPrice(hit)) return undefined;
   const isFree = !hit.input && !hit.output && !hit.cacheRead && !hit.cacheWrite;
   // Report list price, not whatever promo is running today — see
   // PROMO_DISCOUNTS for why a temporary discount is the wrong basis here.
   const { price, promo } = undiscount(hit.id, hit);
+  if (!isValidModelPrice(price)) return undefined;
   return {
     input: price.input,
     output: price.output,
@@ -486,6 +511,32 @@ function fromEntry(hit: CatalogEntry, source: CatalogSource, backdated: boolean)
   };
 }
 
+function lookupInSources(
+  candidates: string[],
+  prefer: CatalogSource[],
+  atSec: number | undefined,
+): ResolvedPrice | undefined {
+  for (const source of prefer) {
+    // History first when a time was asked for. A source with no history
+    // loaded falls through to its current catalog rather than to nothing.
+    if (atSec !== undefined && history[source].size) {
+      for (const c of candidates) {
+        const found = priceAt(source, c, atSec);
+        const resolved = found ? fromEntry(found.entry, source, found.backdated) : undefined;
+        if (resolved) return resolved;
+      }
+    }
+    const m = catalog[source];
+    if (!m.size) continue;
+    for (const c of candidates) {
+      const hit = m.get(c);
+      const resolved = hit ? fromEntry(hit, source, false) : undefined;
+      if (resolved) return resolved;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve a price for one of our model names.
  *
@@ -497,6 +548,11 @@ function fromEntry(hit: CatalogEntry, source: CatalogSource, backdated: boolean)
  * that instant is returned from the history book, so a token spent in June is
  * billed at June's price whatever the catalog says today. Without it, or when
  * no history has been loaded, the current catalog answers.
+ *
+ * Unstripped candidates are checked across every preferred oracle before
+ * effort-stripped fallbacks, so a separately priced `-max` or `-thinking`
+ * SKU in a secondary oracle is never shadowed by a stripped base model in an
+ * earlier one.
  *
  * Falls back to the built-in table, then gives up — and says so, rather than
  * returning zeros that render as "free".
@@ -511,29 +567,16 @@ export function resolvePrice(
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, source: 'synthetic' };
   }
 
-  const candidates = aliasCandidates(model);
+  const { primary, fallback } = aliasCandidateTiers(model);
   const atSec = toUnixSeconds(at);
 
-  for (const source of prefer) {
-    // History first when a time was asked for. A source with no history
-    // loaded falls through to its current catalog rather than to nothing.
-    if (atSec !== undefined && history[source].size) {
-      for (const c of candidates) {
-        const found = priceAt(source, c, atSec);
-        if (found) return fromEntry(found.entry, source, found.backdated);
-      }
-    }
-    const m = catalog[source];
-    if (!m.size) continue;
-    for (const c of candidates) {
-      const hit = m.get(c);
-      if (hit) return fromEntry(hit, source, false);
-    }
-  }
+  const hit = lookupInSources(primary, prefer, atSec)
+    ?? (fallback.length ? lookupInSources(fallback, prefer, atSec) : undefined);
+  if (hit) return hit;
 
   // Cold-start / offline fallback.
   const t = PRICING[model] ?? PRICING[model.replace(/\[[^\]]*\]$/, '')];
-  if (t) return { ...t, source: 'table' };
+  if (t && isValidModelPrice(t)) return { ...t, source: 'table' };
 
   return undefined;
 }

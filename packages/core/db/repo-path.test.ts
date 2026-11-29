@@ -33,6 +33,13 @@ describe('repoPathForProject', () => {
     expect(repoPathForProject('uncloseai:home-fox-git-demo', db)).toBe(tmp);
   });
 
+  it('escapes LIKE wildcards (_, %, \\) when matching across harness slots', () => {
+    withPath('codex:home-fox-git-myXrepo', tmp);
+    withPath('uncloseai:home-fox-git-my_repo', null);
+    expect(repoPathForProject('uncloseai:home-fox-git-my_repo', db)).toBeNull();
+    expect(repoPathForProject('uncloseai:home-fox-git-my%repo', db)).toBeNull();
+  });
+
   it('never returns a path that is not there', () => {
     withPath('ghost', '/definitely/not/here');
     expect(repoPathForProject('ghost', db)).toBeNull();

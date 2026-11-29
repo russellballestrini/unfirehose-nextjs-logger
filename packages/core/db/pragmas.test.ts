@@ -6,6 +6,7 @@ import path from 'path';
 import {
   applyBasePragmas,
   checkpointTruncate,
+  DEFAULT_BUSY_TIMEOUT_MS,
   freelistBytes,
   WAL_SIZE_LIMIT_BYTES,
 } from './pragmas';
@@ -41,6 +42,15 @@ describe('applyBasePragmas', () => {
   it('keeps foreign keys on', () => {
     const { db } = freshDb();
     expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    db.close();
+  });
+
+  it('defaults busy_timeout to 10000ms and honors an explicit override', () => {
+    const { db } = freshDb();
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(DEFAULT_BUSY_TIMEOUT_MS);
+    expect(DEFAULT_BUSY_TIMEOUT_MS).toBe(10_000);
+    applyBasePragmas(db, 7500);
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(7500);
     db.close();
   });
 });

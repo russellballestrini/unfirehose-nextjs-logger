@@ -326,4 +326,27 @@ describe('httpSend: fetch with a deadline, no redirects followed, a short error 
     stub(async () => { throw new Error(''); });
     expect(await httpSend(req)).toEqual({ status: null, error: 'send failed' });
   });
+
+  it('caps streaming error response body reads at 4 KB and cancels the stream', async () => {
+    let pulled = 0;
+    let cancelled = false;
+    const hugeBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        controller.enqueue(new Uint8Array(2048).fill(65)); // 'A'
+      },
+      cancel() { cancelled = true; },
+    });
+    stub(async () => ({
+      status: 500,
+      headers: new Headers(),
+      body: hugeBody,
+      text: async () => { throw new Error('must not call unbounded res.text()'); },
+    }));
+    const r = await httpSend(req);
+    expect(r.status).toBe(500);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThanOrEqual(3);
+    expect(r.error).toBe(`HTTP 500: ${'A'.repeat(200)}`);
+  });
 });

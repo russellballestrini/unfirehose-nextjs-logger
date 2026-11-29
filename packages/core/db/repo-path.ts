@@ -55,6 +55,8 @@ export function pathFromEncodedName(name: string): string | null {
   return null;
 }
 
+const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+
 /**
  * Resolve a project name to a directory, or null when nothing on disk
  * matches. Never returns a path that does not exist.
@@ -78,8 +80,8 @@ export function repoPathForProject(name: string, db?: Database.Database): string
     const bare = slug.replace(/^-+/, '');
     const rows = database.prepare(
       `SELECT COALESCE(p.path, p.last_cwd_seen) AS p FROM projects p
-        WHERE p.name = ? OR p.name = ? OR p.name LIKE ?`,
-    ).all(bare, `-${bare}`, `%:${bare}`) as Array<{ p: string | null }>;
+        WHERE p.name = ? OR p.name = ? OR p.name LIKE ? ESCAPE '\\'`,
+    ).all(bare, `-${bare}`, `%:${escapeLike(bare)}`) as Array<{ p: string | null }>;
     for (const r of rows) if (isDir(r.p)) return r.p!;
   } catch { /* fall through */ }
 

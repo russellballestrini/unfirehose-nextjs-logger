@@ -116,6 +116,70 @@ export function targetKind(k: unknown): StatusTarget['kind'] {
   return k === 'http-probe' || k === 'datadog-config' ? k : 'statuspage-feed';
 }
 
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
+function ipv4Octets(host: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (nums.some((n) => n > 255)) return null;
+  return nums as [number, number, number, number];
+}
+
+function isBlockedIpv4(a: number, b: number): boolean {
+  return a === 0 || a === 10 || a === 127 || a >= 224
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 100 && b >= 64 && b <= 127);
+}
+
+function ipv4FromMappedV6(ip: string): [number, number, number, number] | null {
+  const mapped = /^::ffff:(.+)$/.exec(ip);
+  if (!mapped) return null;
+  const dotted = ipv4Octets(mapped[1]);
+  if (dotted) return dotted;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped[1]);
+  if (!hex) return null;
+  const hi = parseInt(hex[1], 16);
+  const lo = parseInt(hex[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isBlockedIpv6(ip: string): boolean {
+  if (ip === '::' || ip === '::1') return true;
+  const mapped = ipv4FromMappedV6(ip);
+  if (mapped) return isBlockedIpv4(mapped[0], mapped[1]);
+  if (/^(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}|ff[0-9a-f]{2}):/.test(ip)) return true;
+  return /^(?:0+:){7}0*1?$/.test(ip);
+}
+
+function isBlockedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '');
+  if (!h || BLOCKED_HOSTNAMES.has(h) || h.endsWith('.localhost')) return true;
+  const v4 = ipv4Octets(h);
+  if (v4) return isBlockedIpv4(v4[0], v4[1]);
+  return h.includes(':') ? isBlockedIpv6(h) : false;
+}
+
+/** Validate a status-page target URL: http/https only, no private/loopback/link-local/metadata targets. */
+export function validateStatusTargetUrl(raw: string): { url: URL; error: null } | { url: null; error: string } {
+  let u: URL;
+  try { u = new URL(raw); } catch { return { url: null, error: 'Invalid target URL' }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { url: null, error: `Disallowed protocol: ${u.protocol}` };
+  }
+  if (isBlockedHost(u.hostname)) {
+    return { url: null, error: 'Blocked target host' };
+  }
+  return { url: u, error: null };
+}
+
 /** Defaults plus the human's additions, minus their removals. */
 export function resolveStatusTargets(overridesJson: string | null): StatusTarget[] {
   let o: TargetOverrides = {};
@@ -126,7 +190,9 @@ export function resolveStatusTargets(overridesJson: string | null): StatusTarget
   for (const t of o.added ?? []) {
     if (!t || typeof t.id !== 'string' || typeof t.feed !== 'string') continue;
     if (removed.has(t.id)) continue;
-    byId.set(t.id, { id: t.id, feed: t.feed, kind: targetKind(t.kind), url: t.url ?? t.feed, name: t.name ?? t.id, note: t.note, expect: Array.isArray(t.expect) ? t.expect.map(Number) : undefined });
+    if (!validateStatusTargetUrl(t.feed).url) continue;
+    const url = typeof t.url === 'string' && validateStatusTargetUrl(t.url).url ? t.url : t.feed;
+    byId.set(t.id, { id: t.id, feed: t.feed, kind: targetKind(t.kind), url, name: t.name ?? t.id, note: t.note, expect: Array.isArray(t.expect) ? t.expect.map(Number) : undefined });
   }
   return [...byId.values()];
 }
@@ -161,22 +227,75 @@ export function robotsAllows(robotsTxt: string, path: string): boolean {
   return best ? best.allow : true;
 }
 
-type Fetcher = (url: string, init?: { signal?: AbortSignal; headers?: Record<string, string> }) => Promise<{ status: number; text(): Promise<string> }>;
+type FetchResponse = {
+  status: number;
+  text(): Promise<string>;
+  body?: ReadableStream<Uint8Array> | {
+    getReader?: () => ReadableStreamDefaultReader<Uint8Array>;
+    cancel?: () => Promise<unknown>;
+  } | null;
+};
 
+type Fetcher = (
+  url: string,
+  init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: 'follow' | 'error' | 'manual' },
+) => Promise<FetchResponse>;
+
+const MAX_BODY_BYTES = 512 * 1024;
 const ROBOTS_TTL_MS = 24 * 60 * 60 * 1000;
 const robotsCache = new Map<string, { at: number; txt: string | null }>();
 
-async function robotsFor(host: string, fetchImpl: Fetcher, timeoutMs: number): Promise<string | null> {
+async function readCappedText(res: FetchResponse, maxBytes = MAX_BODY_BYTES): Promise<string> {
+  const body = res.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total = maxBytes;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { buf.set(c, offset); offset += c.byteLength; }
+    return new TextDecoder().decode(buf);
+  }
+  const text = await res.text();
+  return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+}
+
+async function robotsFor(origin: string, host: string, fetchImpl: Fetcher, timeoutMs: number): Promise<string | null> {
   const hit = robotsCache.get(host);
   if (hit && Date.now() - hit.at < ROBOTS_TTL_MS) return hit.txt;
   let txt: string | null = null;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), timeoutMs);
-    const res = await fetchImpl(`https://${host}/robots.txt`, { signal: ctl.signal, headers: UA });
+    const res = await fetchImpl(`${origin}/robots.txt`, { signal: ctl.signal, headers: UA, redirect: 'manual' });
+    if (res.status >= 200 && res.status < 300) {
+      txt = await readCappedText(res);
+    } else {
+      await res.body?.cancel?.().catch(() => {});
+    }
+  } catch {
+    txt = null;
+  } finally {
     clearTimeout(t);
-    txt = res.status >= 200 && res.status < 300 ? await res.text() : null;
-  } catch { txt = null; }
+  }
   robotsCache.set(host, { at: Date.now(), txt });
   return txt;
 }
@@ -339,32 +458,38 @@ export async function pollStatusTarget(
   const timestamp = (opts.now ?? new Date()).toISOString();
   const base = { targetId: target.id, timestamp, incidents: [] as StatusIncident[] };
 
-  const u = new URL(target.feed);
-  const robots = await robotsFor(u.host, fetchImpl, timeoutMs);
+  const validated = validateStatusTargetUrl(target.feed);
+  if (!validated.url) {
+    return { ...base, indicator: 'unreachable', description: validated.error, httpStatus: null, latencyMs: null };
+  }
+  const u = validated.url;
+
+  const robots = await robotsFor(u.origin, u.host, fetchImpl, timeoutMs);
   if (robots !== null && !robotsAllows(robots, u.pathname)) {
     return { ...base, indicator: 'blocked_by_robots', description: `robots.txt disallows ${u.pathname}`, httpStatus: null, latencyMs: null };
   }
 
   const t0 = Date.now();
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), timeoutMs);
-    const res = await fetchImpl(target.feed, { signal: ctl.signal, headers: UA });
-    clearTimeout(t);
+    const res = await fetchImpl(target.feed, { signal: ctl.signal, headers: UA, redirect: 'manual' });
     const latencyMs = Date.now() - t0;
     if (target.kind !== 'http-probe' && (res.status < 200 || res.status >= 300)) {
+      await res.body?.cancel?.().catch(() => {});
       return { ...base, indicator: 'unreachable', description: `HTTP ${res.status}`, httpStatus: res.status, latencyMs };
     }
     if (target.kind === 'http-probe') {
       const ok = (target.expect ?? [200]).includes(res.status);
       if (!ok) {
+        await res.body?.cancel?.().catch(() => {});
         const kind: StatusIndicator = res.status === 429 ? 'minor' : 'major';
         return { ...base, indicator: kind, description: `GET ${u.pathname} → HTTP ${res.status} in ${latencyMs}ms`, httpStatus: res.status, latencyMs };
       }
       // A model list with nothing in it is a gateway with nothing behind it.
       let models: number | null = null;
       try {
-        const j = JSON.parse(await res.text());
+        const j = JSON.parse(await readCappedText(res));
         const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : null;
         models = list ? list.length : null;
       } catch { models = null; }
@@ -375,7 +500,7 @@ export async function pollStatusTarget(
         .filter(Boolean).join(' · ');
       return { ...base, indicator, description: `GET ${u.pathname} → ${detail}`, httpStatus: res.status, latencyMs };
     }
-    const body = await res.text();
+    const body = await readCappedText(res);
     if (target.kind === 'datadog-config') {
       if (!/^\s*\{/.test(body)) {
         return { ...base, indicator: 'unknown', description: 'Response is not a Datadog status config', httpStatus: res.status, latencyMs };
@@ -403,6 +528,8 @@ export async function pollStatusTarget(
   } catch (err) {
     const aborted = err instanceof Error && err.name === 'AbortError';
     return { ...base, indicator: 'unreachable', description: aborted ? `timeout after ${timeoutMs}ms` : String(err instanceof Error ? err.message : err).slice(0, 200), httpStatus: null, latencyMs: Date.now() - t0 };
+  } finally {
+    clearTimeout(t);
   }
 }
 
@@ -451,12 +578,14 @@ export function getStatusCurrent(db: Database.Database): StatusCurrent[] {
 }
 
 export function getStatusHistory(db: Database.Database, targetId: string, hours: number) {
+  const clamped = Math.max(1, Math.min(hours, 24 * 28));
+  const cutoff = new Date(Date.now() - clamped * 3_600_000).toISOString();
   return db.prepare(`
     SELECT timestamp, indicator, description, http_status, latency_ms
       FROM status_polls
-     WHERE target_id = ? AND timestamp >= datetime('now', '-' || ? || ' hours')
+     WHERE target_id = ? AND timestamp >= ?
      ORDER BY timestamp
-  `).all(targetId, Math.max(1, Math.min(hours, 24 * 28)));
+  `).all(targetId, cutoff);
 }
 
 /** Raw polls older than 28 days fold into one row per hour: the worst light. */
@@ -479,9 +608,12 @@ export function rollupStatusPolls(db: Database.Database, keepDays = 28): number 
 /** One worker tick: poll every target, record each. Never throws. */
 export async function pollAllStatusTargets(db: Database.Database, opts: { fetchImpl?: Fetcher } = {}): Promise<StatusPoll[]> {
   const targets = getStatusTargets(db);
-  const polls = await Promise.all(targets.map((t) => pollStatusTarget(t, opts)));
-  for (const p of polls) {
-    try { recordStatusPoll(db, p); } catch { /* one bad row must not stop the tick */ }
+  const settled = await Promise.allSettled(targets.map((t) => pollStatusTarget(t, opts)));
+  const polls: StatusPoll[] = [];
+  for (const r of settled) {
+    if (r.status !== 'fulfilled') continue;
+    polls.push(r.value);
+    try { recordStatusPoll(db, r.value); } catch { /* one bad row must not stop the tick */ }
   }
   return polls;
 }

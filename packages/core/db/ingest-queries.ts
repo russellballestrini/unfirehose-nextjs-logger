@@ -106,6 +106,7 @@ export function getDbStats() {
 
 export function getProjectActivity(days = 30) {
   const db = getDb();
+  const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
   return db.prepare(`
     SELECT
       p.name,
@@ -123,10 +124,10 @@ export function getProjectActivity(days = 30) {
     FROM messages m
     JOIN sessions s ON m.session_id = s.id
     JOIN projects p ON s.project_id = p.id
-    WHERE m.timestamp > datetime('now', '-' || ? || ' days')
+    WHERE m.timestamp > ?
     GROUP BY p.id
     ORDER BY MAX(m.timestamp) DESC
-  `).all(days);
+  `).all(cutoff);
 }
 
 /**
@@ -141,6 +142,7 @@ export function getProjectActivity(days = 30) {
  */
 export function getProjectModelActivity(days = 30) {
   const db = getDb();
+  const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
   return db.prepare(`
     SELECT
       p.name                            AS name,
@@ -155,10 +157,10 @@ export function getProjectModelActivity(days = 30) {
     FROM messages m
     JOIN sessions s ON m.session_id = s.id
     JOIN projects p ON s.project_id = p.id
-    WHERE m.timestamp > datetime('now', '-' || ? || ' days')
+    WHERE m.timestamp > ?
       AND m.model IS NOT NULL AND m.model != ''
     GROUP BY p.id, m.model, m.provider, m.endpoint, day
-  `).all(days) as Array<{
+  `).all(cutoff) as Array<{
     name: string;
     model: string;
     provider: string | null;
@@ -174,6 +176,7 @@ export function getProjectModelActivity(days = 30) {
 
 export function getProjectRecentPrompts(projectName: string, limit = 5) {
   const db = getDb();
+  const cutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
   return db.prepare(`
     SELECT
       ${CB_TEXT} as prompt,
@@ -220,10 +223,10 @@ export function getProjectRecentPrompts(projectName: string, limit = 5) {
       AND ${CB_TEXT} NOT LIKE '%Caveat:%The messages below%'
       AND ${CB_TEXT} NOT LIKE '%DO NOT respond to these messages%'
       AND ${CB_TEXT} NOT LIKE '%<available-deferred-tools>%'
-      AND m.timestamp > datetime('now', '-30 days')
+      AND m.timestamp > ?
     ORDER BY m.timestamp DESC
     LIMIT ?
-  `).all(projectName, limit) as Array<{ prompt: string; timestamp: string; session_uuid: string; response: string | null }>;
+  `).all(projectName, cutoff, limit) as Array<{ prompt: string; timestamp: string; session_uuid: string; response: string | null }>;
 }
 
 /**

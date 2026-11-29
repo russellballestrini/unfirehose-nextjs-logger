@@ -97,14 +97,28 @@ function num(v: unknown): number | null {
 
 // Upstream quotes $/token. We store $/million. Absent or unparseable becomes
 // 0 — an absent cache price means the model has no cache tier, not that we
-// failed.
-function perTokenToPerMillion(v: unknown): number {
+// failed. Negative sentinels (e.g. OpenRouter's "-1" for variable/auto routes)
+// return null so the caller skips the row instead of booking negative cost.
+function nonNegative(v: unknown): number | null {
   const n = num(v);
-  return n === null ? 0 : n * 1_000_000;
+  if (n === null) return 0;
+  return n < 0 ? null : n;
 }
 
-function perMillion(v: unknown): number {
-  return num(v) ?? 0;
+function perTokenToPerMillion(v: unknown): number | null {
+  const n = nonNegative(v);
+  return n === null ? null : n * 1_000_000;
+}
+
+function perMillion(v: unknown): number | null {
+  return nonNegative(v);
+}
+
+function hasValidPrices(r: Pick<UpstreamRow, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>): boolean {
+  return Number.isFinite(r.input) && r.input >= 0
+    && Number.isFinite(r.output) && r.output >= 0
+    && Number.isFinite(r.cacheRead) && r.cacheRead >= 0
+    && Number.isFinite(r.cacheWrite) && r.cacheWrite >= 0;
 }
 
 function intOrNull(v: unknown): number | null {
@@ -124,13 +138,18 @@ function parseOpenAiCompatible(body: unknown): UpstreamRow[] {
   for (const m of data as Array<Record<string, unknown>>) {
     if (!m || typeof m.id !== 'string' || !m.id) continue;
     const p = (m.pricing ?? {}) as Record<string, unknown>;
+    const input = perTokenToPerMillion(p.prompt);
+    const output = perTokenToPerMillion(p.completion);
+    const cacheRead = perTokenToPerMillion(p.input_cache_read);
+    const cacheWrite = perTokenToPerMillion(p.input_cache_write);
+    if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
     out.push({
       id: m.id,
       name: typeof m.name === 'string' ? m.name : null,
-      input:      perTokenToPerMillion(p.prompt),
-      output:     perTokenToPerMillion(p.completion),
-      cacheRead:  perTokenToPerMillion(p.input_cache_read),
-      cacheWrite: perTokenToPerMillion(p.input_cache_write),
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
       contextLen: intOrNull(m.context_length),
       releasedOn: typeof m.created === 'number'
         ? new Date(m.created * 1000).toISOString().slice(0, 10)
@@ -158,13 +177,18 @@ function parseLiteLLM(body: unknown): UpstreamRow[] {
     const mode = typeof m.mode === 'string' ? m.mode : 'chat';
     if (!LITELLM_TOKEN_MODES.has(mode)) continue;
     if (m.input_cost_per_token === undefined && m.output_cost_per_token === undefined) continue;
+    const input = perTokenToPerMillion(m.input_cost_per_token);
+    const output = perTokenToPerMillion(m.output_cost_per_token);
+    const cacheRead = perTokenToPerMillion(m.cache_read_input_token_cost);
+    const cacheWrite = perTokenToPerMillion(m.cache_creation_input_token_cost);
+    if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
     out.push({
       id: key,
       name: null,
-      input:      perTokenToPerMillion(m.input_cost_per_token),
-      output:     perTokenToPerMillion(m.output_cost_per_token),
-      cacheRead:  perTokenToPerMillion(m.cache_read_input_token_cost),
-      cacheWrite: perTokenToPerMillion(m.cache_creation_input_token_cost),
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
       contextLen: intOrNull(m.max_input_tokens ?? m.max_tokens),
       releasedOn: null,
     });
@@ -189,14 +213,19 @@ function parseModelsDev(body: unknown): UpstreamRow[] {
       const cost = m?.cost as Record<string, unknown> | undefined;
       // No cost object = no price claim. Skip rather than book a $0.
       if (!cost || typeof cost !== 'object') continue;
+      const input = perMillion(cost.input);
+      const output = perMillion(cost.output);
+      const cacheRead = perMillion(cost.cache_read);
+      const cacheWrite = perMillion(cost.cache_write);
+      if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
       const limit = (m?.limit ?? {}) as Record<string, unknown>;
       out.push({
         id: `${providerId}/${key}`,
         name: typeof m?.name === 'string' ? m.name : null,
-        input:      perMillion(cost.input),
-        output:     perMillion(cost.output),
-        cacheRead:  perMillion(cost.cache_read),
-        cacheWrite: perMillion(cost.cache_write),
+        input,
+        output,
+        cacheRead,
+        cacheWrite,
         contextLen: intOrNull(limit.context),
         releasedOn: dateOrNull(m?.release_date),
       });
@@ -217,13 +246,17 @@ function parseLlmPrices(body: unknown): UpstreamRow[] {
   const out: UpstreamRow[] = [];
   for (const m of prices as Array<Record<string, unknown>>) {
     if (!m || typeof m.id !== 'string' || !m.id) continue;
+    const input = perMillion(m.input);
+    const output = perMillion(m.output);
+    const cacheRead = perMillion(m.input_cached);
+    if (input === null || output === null || cacheRead === null) continue;
     const vendor = typeof m.vendor === 'string' && m.vendor ? m.vendor : null;
     out.push({
       id: vendor ? `${vendor}/${m.id}` : m.id,
       name: typeof m.name === 'string' ? m.name : null,
-      input:      perMillion(m.input),
-      output:     perMillion(m.output),
-      cacheRead:  perMillion(m.input_cached),
+      input,
+      output,
+      cacheRead,
       cacheWrite: 0,
       contextLen: null,
       releasedOn: null,
@@ -435,7 +468,7 @@ export async function syncPricing(
 
     let rows: UpstreamRow[];
     try {
-      rows = await fetchOne(source);
+      rows = (await fetchOne(source)).filter(hasValidPrices);
       if (!rows.length) throw new Error('empty catalog');
     } catch (err) {
       result.error = err instanceof Error ? err.message : String(err);

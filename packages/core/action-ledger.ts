@@ -656,7 +656,7 @@ const order = (flags: Set<ActionFlag>): ActionFlag[] => ACTION_FLAGS.filter((f) 
 /** Text a file tool wrote: Write's content, Edit's new_string, a patch's added lines. */
 function writtenText(input: Input): string {
   const parts: string[] = [];
-  for (const k of ['content', 'new_string', 'newString', 'new_str', 'new_source', 'file_text', 'contents', 'code_edit', 'text']) {
+  for (const k of ['content', 'Content', 'new_string', 'newString', 'new_str', 'new_source', 'file_text', 'contents', 'code_edit', 'text', 'Replacement']) {
     const s = str(input[k]);
     if (s) parts.push(s);
   }

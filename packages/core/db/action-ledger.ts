@@ -347,7 +347,8 @@ export interface LedgerPage {
   status: LedgerStatus;
 }
 
-const likeEscape = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+const escapeLikeChars = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+const likeEscape = (s: string) => `%${escapeLikeChars(s)}%`;
 
 interface Where { sql: string[]; args: unknown[] }
 
@@ -374,7 +375,10 @@ function buildWhere(db: Database.Database, q: LedgerQuery, omit: 'kind' | 'flag'
   if (q.kind && omit !== 'kind') { w.sql.push('l.kind = ?'); w.args.push(q.kind); }
   if (q.flag && omit !== 'flag') {
     w.sql.push('l.flagged = 1');
-    if (q.flag !== 'any') { w.sql.push(`(' ' || l.flags || ' ') LIKE ?`); w.args.push(`% ${q.flag} %`); }
+    if (q.flag !== 'any') {
+      w.sql.push(`(' ' || l.flags || ' ') LIKE ? ESCAPE '\\'`);
+      w.args.push(`% ${escapeLikeChars(q.flag)} %`);
+    }
   }
   if (q.path) { w.sql.push(`l.paths LIKE ? ESCAPE '\\'`); w.args.push(likeEscape(q.path)); }
   if (q.command) { w.sql.push(`l.command LIKE ? ESCAPE '\\'`); w.args.push(likeEscape(q.command)); }

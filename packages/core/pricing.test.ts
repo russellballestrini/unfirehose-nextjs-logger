@@ -106,6 +106,38 @@ describe('alias resolution', () => {
     expect(thinking?.matchedId).toBe('google/gemini-3.5-flash-thinking');
     expect(thinking?.input).toBe(2.0);
   });
+
+  it('prefers an unstripped effort-suffixed SKU in a later oracle over a stripped base model in an earlier one', () => {
+    setPriceCatalog('openrouter', [
+      { id: 'google/gemini-4-neon', source: 'openrouter', input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0, fetchedAt: 0 },
+    ]);
+    setPriceCatalog('modelsdev', [
+      { id: 'google/gemini-4-neon-max', source: 'modelsdev', input: 9, output: 45, cacheRead: 0.9, cacheWrite: 0, fetchedAt: 0 },
+    ]);
+    const p = resolvePrice('gemini-4-neon-max', ['openrouter', 'modelsdev']);
+    expect(p?.source).toBe('modelsdev');
+    expect(p?.matchedId).toBe('google/gemini-4-neon-max');
+    expect(p?.input).toBe(9);
+
+    // When no oracle has the exact effort-suffixed SKU, fallback strips the suffix and respects oracle preference.
+    const high = resolvePrice('gemini-4-neon-high', ['openrouter', 'modelsdev']);
+    expect(high?.source).toBe('openrouter');
+    expect(high?.matchedId).toBe('google/gemini-4-neon');
+  });
+
+  it('ignores negative sentinel prices in catalogs and history', () => {
+    setPriceCatalog('openrouter', [
+      { id: 'openrouter/auto', source: 'openrouter', input: -1_000_000, output: -1_000_000, cacheRead: 0, cacheWrite: 0, fetchedAt: 0 },
+      { id: 'vendor/bad-cache', source: 'openrouter', input: 1, output: 2, cacheRead: -1, cacheWrite: 0, fetchedAt: 0 },
+    ]);
+    setPriceCatalog('modelsdev', [
+      { id: 'vendor/bad-cache', source: 'modelsdev', input: 1.5, output: 3, cacheRead: 0.1, cacheWrite: 0, fetchedAt: 0 },
+    ]);
+    expect(resolvePrice('openrouter/auto', ['openrouter', 'modelsdev'])).toBeUndefined();
+    const fallback = resolvePrice('vendor/bad-cache', ['openrouter', 'modelsdev']);
+    expect(fallback?.source).toBe('modelsdev');
+    expect(fallback?.input).toBe(1.5);
+  });
 });
 
 describe('the defect this fixes: opus-5 priced at $0', () => {

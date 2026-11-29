@@ -308,11 +308,22 @@ export function ntfyUrl(server: string, topic: string): string {
 
 // ── Validation ───────────────────────────────────────────────────────────
 
+function isBlockedMetadataHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '');
+  if (h === 'metadata.google.internal' || h === 'metadata.goog') return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
+  if (h === 'fd00:ec2::254') return true;
+  if (/^::ffff:(?:169\.254\.\d{1,3}\.\d{1,3}|a9fe:[0-9a-f]{1,4})$/.test(h)) return true;
+  return false;
+}
+
 /**
- * http or https, a host, no credentials in the URL. Localhost and LAN
- * addresses are allowed on purpose: this is a single-user app on our own
- * machine, a self-hosted ntfy or a receiver on the same box is a normal
- * destination, and whoever can create a rule can already reach those.
+ * http or https, a host, no credentials in the URL, and no cloud metadata or
+ * link-local endpoints. Localhost and LAN addresses are allowed on purpose:
+ * this is a single-user app on our own machine, a self-hosted ntfy or a
+ * receiver on the same box is a normal destination, and whoever can create a
+ * rule can already reach those.
  */
 export function validateUrl(raw: unknown, { httpsOnly = false } = {}): string | null {
   if (typeof raw !== 'string' || !raw.trim()) return 'a URL is required';
@@ -322,6 +333,7 @@ export function validateUrl(raw: unknown, { httpsOnly = false } = {}): string | 
     return httpsOnly ? 'must be an https:// URL' : 'must be an http:// or https:// URL';
   }
   if (!u.hostname) return 'URL needs a host';
+  if (isBlockedMetadataHost(u.hostname)) return 'link-local and cloud metadata addresses are not allowed';
   if (u.username || u.password) return 'put credentials in the token field, not the URL';
   return null;
 }

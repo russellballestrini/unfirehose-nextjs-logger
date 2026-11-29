@@ -145,6 +145,23 @@ describe('validation', () => {
     expect(validateUrl('http://hooks.slack.com/x', { httpsOnly: true })).toBe('must be an https:// URL');
   });
 
+  it('blocks cloud metadata and link-local IP addresses in validateUrl and validateDestination', () => {
+    for (const blocked of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://169.254.0.1/hook',
+      'http://[fe80::1]/hook',
+      'http://[febf::1]/hook',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+    ]) {
+      expect(validateUrl(blocked), blocked).toMatch(/metadata|link-local/i);
+      expect(validateDestination('webhook', { url: blocked }, {})).toHaveProperty('url');
+    }
+    expect(validateDestination('ntfy', { server: 'http://169.254.169.254', topic: 'alerts' }, {})).toHaveProperty('server');
+    expect(validateDestination('slack', {}, { webhookUrl: 'https://[::ffff:169.254.169.254]/x' })).toHaveProperty('webhookUrl');
+  });
+
   it('checks topics the way ntfy does', () => {
     expect(validateTopic('fox_alerts-1')).toBeNull();
     expect(validateTopic('has space')).not.toBeNull();

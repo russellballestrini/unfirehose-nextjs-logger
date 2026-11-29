@@ -34,12 +34,20 @@ describe('agy-adapter helpers', () => {
     expect(parseAgyWorkspaceUri(null)).toBeNull();
   });
 
-  it('strips <USER_REQUEST> envelopes and preserves plain prompts', () => {
+  it('strips <USER_REQUEST> envelopes and preserves plain prompts and inner closing tags', () => {
     expect(stripAgyUserWrapper('<USER_REQUEST>\nFix the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>')).toBe('Fix the build');
     expect(stripAgyUserWrapper('  plain question  ')).toBe('plain question');
+    expect(stripAgyUserWrapper(
+      '<USER_REQUEST>\nPlease fix prompts containing </USER_REQUEST> literally\n</USER_REQUEST>\n'
+      + '<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>cfg</USER_SETTINGS_CHANGE>',
+    )).toBe('Please fix prompts containing </USER_REQUEST> literally');
+    expect(stripAgyUserWrapper(
+      '<USER_REQUEST>\nQuoted <ADDITIONAL_METADATA>sample</ADDITIONAL_METADATA> stays\n</USER_REQUEST>\n'
+      + '<USER_SETTINGS_CHANGE>s</USER_SETTINGS_CHANGE>\n<ADDITIONAL_METADATA>real</ADDITIONAL_METADATA>',
+    )).toBe('Quoted <ADDITIONAL_METADATA>sample</ADDITIONAL_METADATA> stays');
   });
 
-  it('decodes JSON-encoded string values in tool_calls args', () => {
+  it('decodes JSON-encoded string values in tool_calls args and blocks prototype keys', () => {
     expect(decodeAgyToolArgs({
       CommandLine: '"ls -la"',
       WaitMsBeforeAsync: '5000',
@@ -53,6 +61,13 @@ describe('agy-adapter helpers', () => {
       Raw: 'not-json',
       AlreadyNum: 42,
     });
+    const malicious = JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad","Safe":"\\"ok\\""}');
+    const decoded = decodeAgyToolArgs(malicious);
+    expect(decoded).toEqual({ Safe: 'ok' });
+    expect(Object.prototype.hasOwnProperty.call(decoded, '__proto__')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(decoded, 'constructor')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(decoded, 'prototype')).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(decodeAgyToolArgs(null)).toEqual({});
     expect(decodeAgyToolArgs(['a'])).toEqual({});
   });
@@ -160,5 +175,35 @@ describe('normalizeAgyEntry', () => {
     const manyCalls = Array.from({ length: 70 }, (_, i) => ({ name: i === 0 ? '' : `t${i}` }));
     normalizeAgyEntry({ step_index: 10, type: 'PLANNER_RESPONSE', tool_calls: manyCalls }, state, CTX);
     expect(state.pendingTools?.length).toBe(64);
+  });
+
+  it('resets pendingTools on USER_INPUT and before new PLANNER_RESPONSE tool calls', () => {
+    const state: AgyState = {};
+    // Turn 1 issues a tool call that is interrupted (never emits GENERIC)
+    normalizeAgyEntry({
+      step_index: 0, type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'old_tool', args: {} }],
+    }, state, CTX);
+    expect(state.pendingTools).toEqual([{ toolCallId: 'agy:conv-1:0:tc:0', toolName: 'old_tool' }]);
+
+    // New USER_INPUT clears stale pending tool calls
+    normalizeAgyEntry({ step_index: 1, type: 'USER_INPUT', content: 'next turn' }, state, CTX);
+    expect(state.pendingTools).toEqual([]);
+
+    // Interrupted PLANNER_RESPONSE followed directly by another PLANNER_RESPONSE resets before pushing
+    normalizeAgyEntry({
+      step_index: 2, type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'stale_tool', args: {} }],
+    }, state, CTX);
+    normalizeAgyEntry({
+      step_index: 3, type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'fresh_tool', args: {} }],
+    }, state, CTX);
+    const res = normalizeAgyEntry({
+      step_index: 4, type: 'GENERIC', status: 'DONE', content: 'ok',
+    }, state, CTX);
+    expect(res).toMatchObject({
+      content: [{ type: 'tool-result', toolCallId: 'agy:conv-1:3:tc:0', toolName: 'fresh_tool', output: 'ok' }],
+    });
   });
 });

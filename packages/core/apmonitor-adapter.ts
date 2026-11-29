@@ -10,7 +10,7 @@
  */
 
 import { readFileSync, existsSync, statSync } from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -103,6 +103,12 @@ export function readAPMonitorState(statefilePath?: string): APMonitorState {
   }
 }
 
+const VALID_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+
+function posixSingleQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * Read APMonitor statefile from a remote host via SSH.
  */
@@ -112,9 +118,36 @@ export function readRemoteAPMonitorState(
 ): APMonitorState {
   const filepath = statefilePath || DEFAULT_STATEFILE;
 
+  if (!VALID_SSH_HOST_RE.test(host)) {
+    return {
+      resources: [],
+      statefilePath: `${host}:${filepath}`,
+      lastModified: null,
+      error: 'Invalid host',
+    };
+  }
+  if (filepath.includes('\0')) {
+    return {
+      resources: [],
+      statefilePath: `${host}:${filepath}`,
+      lastModified: null,
+      error: 'Invalid statefile path',
+    };
+  }
+
   try {
-    const raw = execSync(
-      `ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no ${host} 'cat ${filepath} 2>/dev/null && echo "---STAT---" && stat -c %Y ${filepath} 2>/dev/null'`,
+    const quotedPath = posixSingleQuote(filepath);
+    const remoteCmd = `cat -- ${quotedPath} 2>/dev/null && echo "---STAT---" && stat -c %Y -- ${quotedPath} 2>/dev/null`;
+    const raw = execFileSync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '--',
+        host,
+        remoteCmd,
+      ],
       { encoding: 'utf-8', timeout: 10000 },
     );
 
@@ -128,7 +161,7 @@ export function readRemoteAPMonitorState(
     return {
       resources,
       statefilePath: `${host}:${filepath}`,
-      lastModified: mtime ? new Date(parseInt(mtime) * 1000).toISOString() : null,
+      lastModified: mtime ? new Date(parseInt(mtime, 10) * 1000).toISOString() : null,
       error: null,
     };
   } catch (err: any) {

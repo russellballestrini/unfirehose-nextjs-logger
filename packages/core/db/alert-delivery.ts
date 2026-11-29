@@ -359,6 +359,42 @@ export interface SendResult {
 export type Sender = (req: OutboundRequest) => Promise<SendResult>;
 
 const SEND_TIMEOUT_MS = 10_000;
+const MAX_ERROR_BODY_BYTES = 4096;
+
+async function readShortBody(res: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<string> {
+  const body = res.body as { getReader?: () => ReadableStreamDefaultReader<Uint8Array> } | null | undefined;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value?.byteLength) continue;
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total = maxBytes;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { buf.set(c, offset); offset += c.byteLength; }
+    return new TextDecoder().decode(buf);
+  }
+  if (typeof res.text === 'function') {
+    return (await res.text()).slice(0, maxBytes);
+  }
+  return '';
+}
 
 /** Strip a destination URL out of anything we are about to store or show. */
 export function scrubError(message: string, req?: OutboundRequest): string {
@@ -376,7 +412,7 @@ export function scrubError(message: string, req?: OutboundRequest): string {
 /**
  * fetch with a deadline, no redirects followed (a 3xx is reported, so a
  * destination cannot bounce us somewhere the rule did not name), and a
- * short read of an error body for the attempt log.
+ * short capped read of an error body for the attempt log.
  */
 export const httpSend: Sender = async (req) => {
   try {
@@ -393,7 +429,7 @@ export const httpSend: Sender = async (req) => {
     }
     const ra = res.headers.get('retry-after');
     const retryAfterMs = ra && /^\d+$/.test(ra) ? Number(ra) * 1000 : null;
-    const text = (await res.text().catch(() => '')).slice(0, 200);
+    const text = (await readShortBody(res).catch(() => '')).slice(0, 200);
     return { status: res.status, error: scrubError(`HTTP ${res.status}${text ? `: ${text}` : ''}`, req), retryAfterMs };
   } catch (err) {
     const e = err as Error & { cause?: { code?: string; message?: string } };

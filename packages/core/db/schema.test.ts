@@ -1,4 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { mkdtempSync, rmSync, statSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
 import { createTestDb } from '../test/db-helper';
 
 describe('schema migration', () => {
@@ -108,5 +111,36 @@ describe('schema migration', () => {
     expect(names).toContain('cache_read_tokens');
     expect(names).toContain('cache_creation_tokens');
     db.close();
+  });
+
+  it('enforces 0o700 on UNFIREHOSE_DIR and 0o600 on DB_PATH and triage.jsonl', async () => {
+    const base = mkdtempSync(path.join(tmpdir(), 'uf-perms-'));
+    const dataDir = path.join(base, 'data');
+    const dbPath = path.join(dataDir, 'unfirehose.db');
+    const prevDir = process.env.UNFIREHOSE_DIR;
+    const prevDb = process.env.UNFIREHOSE_DB_PATH;
+    process.env.UNFIREHOSE_DIR = dataDir;
+    process.env.UNFIREHOSE_DB_PATH = dbPath;
+    vi.resetModules();
+    let db: { close(): void; pragma(sql: string, opts?: { simple?: boolean }): unknown } | null = null;
+    try {
+      const schemaMod = await import('./schema');
+      db = schemaMod.getDb();
+      expect(db.pragma('busy_timeout', { simple: true })).toBe(10_000);
+      expect(statSync(dataDir).mode & 0o777).toBe(0o700);
+      expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+
+      const triageMod = await import('./triage');
+      triageMod.recordTriage('demo', 'item-1', 'completed');
+      expect(statSync(triageMod.TRIAGE_FILE_PATH).mode & 0o777).toBe(0o600);
+      triageMod.recordTriageBatch([{ project: 'demo', content: 'item-2', status: 'deleted' }]);
+      expect(statSync(triageMod.TRIAGE_FILE_PATH).mode & 0o777).toBe(0o600);
+    } finally {
+      db?.close();
+      if (prevDir === undefined) delete process.env.UNFIREHOSE_DIR; else process.env.UNFIREHOSE_DIR = prevDir;
+      if (prevDb === undefined) delete process.env.UNFIREHOSE_DB_PATH; else process.env.UNFIREHOSE_DB_PATH = prevDb;
+      vi.resetModules();
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

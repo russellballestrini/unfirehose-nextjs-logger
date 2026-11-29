@@ -5,8 +5,13 @@ import path from 'path';
 
 /** What the one ssh call returns, per test. */
 let sshOutput: string | Error = new Error('ssh: Could not resolve hostname');
+const execCalls: Array<{ file: string; args: string[] }> = [];
 vi.mock('child_process', () => ({
-  execSync: () => { if (sshOutput instanceof Error) throw sshOutput; return sshOutput; },
+  execFileSync: (file: string, args: string[]) => {
+    execCalls.push({ file, args });
+    if (sshOutput instanceof Error) throw sshOutput;
+    return sshOutput;
+  },
 }));
 
 const { toResources, readAPMonitorState, readRemoteAPMonitorState } =
@@ -115,5 +120,35 @@ describe('readRemoteAPMonitorState', () => {
     const state = readRemoteAPMonitorState('unreachable-node.invalid');
     expect(state.error).toBe('Connection timed out');
     expect(state.resources).toEqual([]);
+  });
+
+  it('invokes ssh via execFileSync with BatchMode, accept-new, --, and POSIX-single-quoted path', () => {
+    execCalls.length = 0;
+    sshOutput = `${JSON.stringify(STATE)}\n---STAT---\n1757000000\n`;
+    const weirdPath = "/var/tmp/ap'$(id).json";
+    const state = readRemoteAPMonitorState('cammy.lan', weirdPath);
+    expect(state.error).toBeNull();
+    expect(execCalls).toHaveLength(1);
+    expect(execCalls[0].file).toBe('ssh');
+    expect(execCalls[0].args.slice(0, 8)).toEqual([
+      '-o', 'BatchMode=yes',
+      '-o', 'ConnectTimeout=5',
+      '-o', 'StrictHostKeyChecking=accept-new',
+      '--',
+      'cammy.lan',
+    ]);
+    expect(execCalls[0].args[8]).toContain("'/var/tmp/ap'\\''$(id).json'");
+  });
+
+  it('rejects invalid hosts and NUL paths without spawning ssh', () => {
+    execCalls.length = 0;
+    for (const badHost of ['', '-oProxyCommand=sh', 'box; rm -rf /', 'user@box', 'a'.repeat(254)]) {
+      const state = readRemoteAPMonitorState(badHost);
+      expect(state.error).toBe('Invalid host');
+      expect(state.resources).toEqual([]);
+    }
+    const nulPath = readRemoteAPMonitorState('cammy', '/var/tmp/a\0b.json');
+    expect(nulPath.error).toBe('Invalid statefile path');
+    expect(execCalls).toHaveLength(0);
   });
 });

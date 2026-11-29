@@ -396,6 +396,10 @@ describe('target rules', () => {
     expect(classifyToolCall('run_command', { CommandLine: 'git status' })).toMatchObject({ kind: 'git', command: 'git status' });
     expect(classifyToolCall('read_file', { Path: '/home/fox/git/repo/README.md' })).toMatchObject({ kind: 'fs-read', paths: ['/home/fox/git/repo/README.md'] });
     expect(classifyToolCall('write_file', { Path: '/home/fox/git/repo/out.ts', Content: 'export const x = 1;' })).toMatchObject({ kind: 'fs-write', paths: ['/home/fox/git/repo/out.ts'] });
+    const agyWriteSecret = classifyToolCall('write_file', { Path: '/home/fox/git/repo/secret.ts', Content: `const k = '${AWS_KEY}';` })!;
+    expect(agyWriteSecret.flags).toContain('secrets-in-diff');
+    const agyEditSecret = classifyToolCall('edit_file', { Path: '/home/fox/git/repo/secret.ts', Target: 'old', Replacement: `const tok = '${GH_TOKEN}';` })!;
+    expect(agyEditSecret.flags).toContain('secrets-in-diff');
     for (const cmd of [
       'shred data.db',
       'truncate -s 0 /var/log/app.log',

@@ -62,6 +62,11 @@ describe('getDb()', () => {
     expect(fk[0].foreign_keys).toBe(1);
   });
 
+  it('keeps busy_timeout at 10000ms rather than reverting to 5000ms', () => {
+    const db = getDb();
+    expect(db.pragma('busy_timeout', { simple: true })).toBe(10_000);
+  });
+
   it('seeds 11 default alert thresholds', () => {
     const db = getDb();
     const count = db

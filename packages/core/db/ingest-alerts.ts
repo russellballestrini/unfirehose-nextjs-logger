@@ -3,6 +3,15 @@
 import { getDb } from './schema';
 import { setSetting } from './ingest-settings';
 
+const THRESHOLD_METRIC_SQL = new Map<string, string>([
+  ['total_tokens', 'SELECT COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) as total FROM usage_minutes WHERE minute >= ?'],
+  ['input_tokens', 'SELECT COALESCE(SUM(input_tokens), 0) as total FROM usage_minutes WHERE minute >= ?'],
+  ['output_tokens', 'SELECT COALESCE(SUM(output_tokens), 0) as total FROM usage_minutes WHERE minute >= ?'],
+  ['cache_read_tokens', 'SELECT COALESCE(SUM(cache_read_tokens), 0) as total FROM usage_minutes WHERE minute >= ?'],
+  ['cache_creation_tokens', 'SELECT COALESCE(SUM(cache_creation_tokens), 0) as total FROM usage_minutes WHERE minute >= ?'],
+  ['message_count', 'SELECT COALESCE(SUM(message_count), 0) as total FROM usage_minutes WHERE minute >= ?'],
+]);
+
 export function checkThresholds(db: ReturnType<typeof getDb>): number {
   const thresholds = db
     .prepare('SELECT * FROM alert_thresholds WHERE enabled = 1')
@@ -17,27 +26,14 @@ export function checkThresholds(db: ReturnType<typeof getDb>): number {
   const now = new Date();
 
   for (const t of thresholds) {
+    const sql = THRESHOLD_METRIC_SQL.get(t.metric);
+    if (!sql) continue;
+
     const windowStart = new Date(now.getTime() - t.window_minutes * 60 * 1000);
     const windowStartStr = windowStart.toISOString().slice(0, 16);
 
-    let actual = 0;
-    if (t.metric === 'total_tokens') {
-      const row = db
-        .prepare(
-          `SELECT COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) as total
-           FROM usage_minutes WHERE minute >= ?`
-        )
-        .get(windowStartStr) as { total: number };
-      actual = row.total;
-    } else {
-      const col = t.metric; // input_tokens, output_tokens
-      const row = db
-        .prepare(
-          `SELECT COALESCE(SUM(${col}), 0) as total FROM usage_minutes WHERE minute >= ?`
-        )
-        .get(windowStartStr) as { total: number };
-      actual = row.total;
-    }
+    const row = db.prepare(sql).get(windowStartStr) as { total: number };
+    const actual = row.total;
 
     if (actual > t.threshold_value) {
       // Check if we already alerted in this window (don't spam)

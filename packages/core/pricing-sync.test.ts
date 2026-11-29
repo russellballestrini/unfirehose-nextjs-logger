@@ -265,6 +265,56 @@ describe('five books', () => {
     expect(lp[0]).toMatchObject({ id: 'anthropic/claude-fable-5-1', input: 10, output: 50, cacheRead: 0.25, cacheWrite: 0 });
   });
 
+  it('rejects models with negative sentinel prices in every oracle adapter and sync', async () => {
+    const or = parseCatalog('openrouter', {
+      data: [
+        { id: 'openrouter/auto', pricing: { prompt: '-1', completion: '-1' } },
+        { id: 'bad/cache-read', pricing: { prompt: '0.000001', completion: '0.000002', input_cache_read: '-0.000001' } },
+        { id: 'bad/cache-write', pricing: { prompt: '0.000001', completion: '0.000002', input_cache_write: '-1' } },
+        { id: 'good/model', pricing: { prompt: '0.000001', completion: '0.000002' } },
+      ],
+    });
+    expect(or.map((r) => r.id)).toEqual(['good/model']);
+
+    const ll = parseCatalog('litellm', {
+      'neg-model': { mode: 'chat', input_cost_per_token: -1, output_cost_per_token: 0.000002 },
+      'ok-model': { mode: 'chat', input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 },
+    });
+    expect(ll.map((r) => r.id)).toEqual(['ok-model']);
+
+    const md = parseCatalog('modelsdev', {
+      acme: {
+        models: {
+          bad: { cost: { input: -5, output: 10 } },
+          ok: { cost: { input: 5, output: 10, cache_read: 0.5, cache_write: 6 } },
+        },
+      },
+    });
+    expect(md.map((r) => r.id)).toEqual(['acme/ok']);
+
+    const lp = parseCatalog('llmprices', {
+      prices: [
+        { id: 'neg', vendor: 'acme', input: 1, output: -2 },
+        { id: 'pos', vendor: 'acme', input: 1, output: 2, input_cached: 0.1 },
+      ],
+    });
+    expect(lp.map((r) => r.id)).toEqual(['acme/pos']);
+
+    // Even a directly injected negative UpstreamRow is filtered out during syncPricing.
+    const r = await syncPricing(db, {
+      sources: ['openrouter'],
+      fetchUpstream: feeds({
+        openrouter: [
+          row('openrouter/auto', -1_000_000, -1_000_000),
+          row('good/model', 1, 2),
+        ],
+      }),
+      now: clock,
+    });
+    expect(r[0]).toMatchObject({ ok: true, models: 1, added: 1 });
+    expect(priceHistory('openrouter/auto', db)).toHaveLength(0);
+  });
+
   it('resolves our logged name against every book and reports whether they agree', async () => {
     await syncPricing(db, {
       fetchUpstream: feeds({

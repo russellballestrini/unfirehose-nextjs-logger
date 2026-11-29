@@ -180,6 +180,8 @@ describe('searching our ledger', () => {
     expect(queryLedger(db, { path: 'page.tsx' }).rows[0].paths).toEqual(['/home/fox/git/web/app/page.tsx']);
     expect(queryLedger(db, { command: 'reset --hard' }).total).toBe(1);
     expect(queryLedger(db, { command: '%' }).total).toBe(0);
+    expect(queryLedger(db, { flag: '%' }).total).toBe(0);
+    expect(queryLedger(db, { flag: '____' }).total).toBe(0);
   });
 
   it('uses an index for the default page', () => {

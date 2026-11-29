@@ -1,5 +1,36 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizePII, redactForExport } from './pii';
+import { sanitizePII, redactForExport, findSecrets, redactSecrets } from './pii';
+
+describe('redactSecrets PEM private keys', () => {
+  const PEM_BODY = 'MIIEowIBAAKCAQEAv3rY5eCrEtKeYmAtErIaL9x8y7z6w5v4u3t2s1r0';
+  const RSA_PEM = [
+    '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+    PEM_BODY,
+    'secondLineOfKeyMaterial1234567890abcdef',
+    '-----END ' + 'RSA PRIVATE KEY-----',
+  ].join('\n');
+
+  it('redacts the full PEM private key block through END marker and keeps surrounding text', () => {
+    const input = `before\n${RSA_PEM}\nafter`;
+    const redacted = redactSecrets(input);
+    expect(redacted).toBe('before\n__SECRET_PRIVATE_KEY__\nafter');
+    expect(redacted).not.toContain(PEM_BODY);
+    expect(findSecrets(input)).toHaveLength(1);
+  });
+
+  it('redacts truncated PEM blocks through end of string', () => {
+    const truncated = 'prefix\n-----BEGIN ' + 'OPENSSH PRIVATE KEY-----\n' + PEM_BODY + '\nmoreKeyBytes';
+    const redacted = redactSecrets(truncated);
+    expect(redacted).toBe('prefix\n__SECRET_PRIVATE_KEY__');
+    expect(redacted).not.toContain(PEM_BODY);
+  });
+
+  it('redacts multiple PEM blocks independently without swallowing text between them', () => {
+    const pgp = '-----BEGIN ' + 'PGP PRIVATE KEY BLOCK-----\n' + PEM_BODY + '\n-----END ' + 'PGP PRIVATE KEY BLOCK-----';
+    const input = `${RSA_PEM}\nbetween\n${pgp}`;
+    expect(redactSecrets(input)).toBe('__SECRET_PRIVATE_KEY__\nbetween\n__SECRET_PRIVATE_KEY__');
+  });
+});
 
 describe('redactForExport', () => {
   it('leaves plain text alone', () => {

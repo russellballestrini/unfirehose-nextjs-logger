@@ -54,7 +54,10 @@ export interface AgyStepContext {
 }
 
 const AGY_PROXY_WS_RE = /(?:^|\/)tmp\/agy-proxy-ws-/;
-const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+const TRAILING_ENVELOPE_TAGS = ['ADDITIONAL_METADATA', 'USER_SETTINGS_CHANGE'] as const;
+const USER_REQUEST_OPEN = '<USER_REQUEST>';
+const USER_REQUEST_CLOSE = '</USER_REQUEST>';
+const UNSAFE_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_PENDING_TOOLS = 64;
 const ERROR_STATUSES = new Set(['ERROR', 'INVALID']);
 
@@ -89,10 +92,30 @@ export function parseAgyWorkspaceUri(raw: string | null | undefined): string | n
   return trimmed.startsWith('/') ? trimmed : null;
 }
 
-/** Remove agy's <USER_REQUEST> / <ADDITIONAL_METADATA> envelope from a user prompt. */
+function stripTrailingEnvelopes(text: string): string {
+  let s = text.trim();
+  let stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const tag of TRAILING_ENVELOPE_TAGS) {
+      const close = `</${tag}>`;
+      if (!s.endsWith(close)) continue;
+      const open = s.lastIndexOf(`<${tag}>`);
+      if (open === -1) continue;
+      s = s.slice(0, open).trimEnd();
+      stripped = true;
+    }
+  }
+  return s;
+}
+
+/** Remove agy's <USER_REQUEST> / <ADDITIONAL_METADATA> / <USER_SETTINGS_CHANGE> envelopes from a user prompt. */
 export function stripAgyUserWrapper(text: string): string {
-  const m = USER_REQUEST_RE.exec(text);
-  return (m ? m[1] : text).trim();
+  const s = stripTrailingEnvelopes(text);
+  if (s.startsWith(USER_REQUEST_OPEN) && s.endsWith(USER_REQUEST_CLOSE)) {
+    return s.slice(USER_REQUEST_OPEN.length, -USER_REQUEST_CLOSE.length).trim();
+  }
+  return s;
 }
 
 /**
@@ -104,6 +127,7 @@ export function decodeAgyToolArgs(args: unknown): Record<string, unknown> {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
   const out: Record<string, unknown> = {};
   for (const [key, val] of Object.entries(args as Record<string, unknown>)) {
+    if (UNSAFE_ARG_KEYS.has(key)) continue;
     if (typeof val === 'string') {
       try {
         out[key] = JSON.parse(val);
@@ -160,7 +184,7 @@ function plannerMessage(raw: any, state: AgyState, ctx: AgyStepContext, base: Om
   }
   const calls = Array.isArray(raw.tool_calls) ? raw.tool_calls : [];
   if (calls.length) {
-    const queue = state.pendingTools ?? [];
+    const queue: AgyPendingTool[] = [];
     calls.forEach((tc: any, i: number) => {
       const toolName = typeof tc?.name === 'string' && tc.name ? tc.name : 'unknown';
       const toolCallId = `${base.id}:tc:${i}`;
@@ -234,6 +258,7 @@ export function normalizeAgyEntry(raw: any, state: AgyState, ctx: AgyStepContext
   };
   switch (raw.type) {
     case 'USER_INPUT': {
+      state.pendingTools = [];
       const text = typeof raw.content === 'string' ? stripAgyUserWrapper(raw.content) : '';
       return text ? { ...base, role: 'user', content: [{ type: 'text', text }] } : null;
     }

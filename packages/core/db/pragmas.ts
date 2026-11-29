@@ -20,6 +20,7 @@ import { statSync } from 'fs';
  * transaction cannot leave a permanent scar.
  */
 export const WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_BUSY_TIMEOUT_MS = 10_000;
 
 /**
  * Pragmas every unfirehose SQLite connection needs. Kept in one place because
@@ -27,7 +28,10 @@ export const WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024;
  * helpers, so a fix in one never reached our others — `journal_size_limit` was
  * missing from all five.
  */
-export function applyBasePragmas(db: Database.Database): void {
+export function applyBasePragmas(
+  db: Database.Database,
+  busyTimeoutMs: number = DEFAULT_BUSY_TIMEOUT_MS,
+): void {
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
@@ -35,10 +39,12 @@ export function applyBasePragmas(db: Database.Database): void {
   // Web, worker and `make pricing` are three processes writing one file.
   // Without a busy handler a second writer gets SQLITE_BUSY the instant the
   // first holds the lock — the price ledger's first `make pricing` collided
-  // with a worker sync and logged "database is locked" for one oracle. WAL
-  // write transactions here are short (a few thousand rows), so waiting up
-  // to five seconds turns that into a queue rather than a failure.
-  db.pragma('busy_timeout = 5000');
+  // with a worker sync and logged "database is locked" for one oracle. Default
+  // 10s matches schema.ts so applyBasePragmas never silently lowers the wait.
+  const timeout = Number.isFinite(busyTimeoutMs) && busyTimeoutMs >= 0
+    ? Math.floor(busyTimeoutMs)
+    : DEFAULT_BUSY_TIMEOUT_MS;
+  db.pragma(`busy_timeout = ${timeout}`);
 }
 
 export interface CheckpointResult {

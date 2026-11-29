@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   parseStatuspageFeed, inferIndicator, robotsAllows, resolveStatusTargets,
-  pollStatusTarget, _resetRobotsCache, DEFAULT_STATUS_TARGETS,
-  parseDatadogConfig, datadogComponents, targetKind,
+  pollStatusTarget, pollAllStatusTargets, _resetRobotsCache, DEFAULT_STATUS_TARGETS,
+  parseDatadogConfig, datadogComponents, targetKind, validateStatusTargetUrl,
+  recordStatusPoll, getStatusHistory,
 } from './status-pages';
+import { createTestDb } from './test/db-helper';
 
 // Trimmed from status.claude.com/history.atom, 2026-09-03 14:49Z.
 const FEED = `<?xml version="1.0" encoding="UTF-8"?>
@@ -438,5 +440,115 @@ describe('pollStatusTarget on a datadog-config (openrouter)', () => {
     const b = await pollStatusTarget(or, { fetchImpl: mk('<Error><Code>AccessDenied</Code></Error>', 403) });
     expect(b.indicator).toBe('unreachable');
     expect(b.description).toBe('HTTP 403');
+  });
+});
+
+describe('status target URL validation, body caps, redirects, and ISO history', () => {
+  beforeEach(() => _resetRobotsCache());
+
+  it('rejects non-http(s) protocols and private/loopback/link-local/metadata hosts', () => {
+    expect(validateStatusTargetUrl('https://status.example.com/feed.xml').url).not.toBeNull();
+    expect(validateStatusTargetUrl('http://status.example.com/feed.xml').url).not.toBeNull();
+    for (const bad of [
+      'not a url',
+      'file:///etc/passwd',
+      'ftp://example.com/feed',
+      'http://localhost/feed',
+      'http://sub.localhost/feed',
+      'http://127.0.0.1/feed',
+      'http://10.0.0.1/feed',
+      'http://172.16.0.1/feed',
+      'http://192.168.1.1/feed',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::1]/feed',
+      'http://[fe80::1]/feed',
+      'http://[fd00:ec2::254]/latest/meta-data/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:127.0.0.1]/feed',
+      'http://metadata.google.internal/computeMetadata/v1/',
+    ]) {
+      expect(validateStatusTargetUrl(bad).url, bad).toBeNull();
+    }
+
+    // resolveStatusTargets drops disallowed custom feeds
+    const resolved = resolveStatusTargets(JSON.stringify({
+      added: [
+        { id: 'bad-imds', name: 'Bad', feed: 'http://169.254.169.254/latest/meta-data/' },
+        { id: 'good-custom', name: 'Good', feed: 'https://status.example.org/history.atom' },
+      ],
+    }));
+    expect(resolved.map((t) => t.id)).not.toContain('bad-imds');
+    expect(resolved.map((t) => t.id)).toContain('good-custom');
+  });
+
+  it('handles malformed or blocked URLs inside pollStatusTarget without throwing or fetching', async () => {
+    let called = false;
+    const fetchImpl = async () => { called = true; return { status: 200, text: async () => '' }; };
+    const bad = await pollStatusTarget(
+      { id: 'bad', name: 'Bad', url: 'http://bad', kind: 'statuspage-feed', feed: 'not a url' },
+      { fetchImpl },
+    );
+    expect(bad.indicator).toBe('unreachable');
+    expect(bad.httpStatus).toBeNull();
+    const privateRes = await pollStatusTarget(
+      { id: 'priv', name: 'Priv', url: 'http://127.0.0.1', kind: 'statuspage-feed', feed: 'http://127.0.0.1/feed' },
+      { fetchImpl },
+    );
+    expect(privateRes.indicator).toBe('unreachable');
+    expect(called).toBe(false);
+  });
+
+  it('passes redirect: manual and caps streaming response bodies at 512 KB', async () => {
+    const redirectsSeen: Array<string | undefined> = [];
+    let chunksPulled = 0;
+    let cancelled = false;
+    const target = { id: 'big', name: 'Big', url: 'https://status.big.example', kind: 'statuspage-feed' as const, feed: 'https://status.big.example/feed.xml' };
+    const bigStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        if (chunksPulled === 1) {
+          controller.enqueue(new TextEncoder().encode('<feed><entry><title>Hi</title><content><strong>Investigating</strong></content></entry></feed>'));
+        } else {
+          controller.enqueue(new Uint8Array(64 * 1024).fill(32));
+        }
+      },
+      cancel() { cancelled = true; },
+    });
+    const poll = await pollStatusTarget(target, {
+      fetchImpl: async (url, init) => {
+        redirectsSeen.push(init?.redirect);
+        if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+        return { status: 200, text: async () => { throw new Error('must not call unbounded text()'); }, body: bigStream };
+      },
+    });
+    expect(redirectsSeen).toEqual(['manual', 'manual']);
+    expect(cancelled).toBe(true);
+    expect(chunksPulled).toBeLessThan(15);
+    expect(poll.indicator).toBe('minor');
+  });
+
+  it('uses ISO-8601 bounds in getStatusHistory and Promise.allSettled in pollAllStatusTargets', async () => {
+    const db = createTestDb();
+    try {
+      const now = Date.now();
+      const oldTs = new Date(now - 3 * 3_600_000).toISOString();
+      const recentTs = new Date(now - 10 * 60_000).toISOString();
+      recordStatusPoll(db, { targetId: 'anthropic', timestamp: oldTs, indicator: 'none', description: 'old', incidents: [], httpStatus: 200, latencyMs: 10 });
+      recordStatusPoll(db, { targetId: 'anthropic', timestamp: recentTs, indicator: 'minor', description: 'recent', incidents: [], httpStatus: 200, latencyMs: 20 });
+
+      const hist = getStatusHistory(db, 'anthropic', 1) as Array<{ timestamp: string; description: string }>;
+      expect(hist).toHaveLength(1);
+      expect(hist[0].description).toBe('recent');
+
+      const polls = await pollAllStatusTargets(db, {
+        fetchImpl: async (url) => {
+          if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+          return { status: 503, text: async () => '' };
+        },
+      });
+      expect(polls).toHaveLength(DEFAULT_STATUS_TARGETS.length);
+    } finally {
+      db.close();
+    }
   });
 });
