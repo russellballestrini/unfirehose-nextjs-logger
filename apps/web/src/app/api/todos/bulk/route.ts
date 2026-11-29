@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { recordTriageBatch } from '@unturf/unfirehose/db/triage';
+import { VALID_TODO_STATUSES } from '@/lib/sql-filters';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-
-const VALID_TODO_STATUSES = new Set([
-  'pending', 'in_progress', 'completed', 'cancelled', 'blocked', 'obsolete', 'deleted',
-]);
 
 /**
  * PATCH /api/todos/bulk

@@ -130,6 +130,21 @@ function dateOrNull(v: unknown): string | null {
   return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null;
 }
 
+function readPriceQuad(
+  convert: (v: unknown) => number | null,
+  rawInput: unknown,
+  rawOutput: unknown,
+  rawCacheRead: unknown,
+  rawCacheWrite: unknown,
+): { input: number; output: number; cacheRead: number; cacheWrite: number } | null {
+  const input = convert(rawInput);
+  const output = convert(rawOutput);
+  const cacheRead = convert(rawCacheRead);
+  const cacheWrite = convert(rawCacheWrite);
+  if (input === null || output === null || cacheRead === null || cacheWrite === null) return null;
+  return { input, output, cacheRead, cacheWrite };
+}
+
 /** OpenRouter and Nous: `{ data: [{ id, name, context_length, pricing: { prompt, completion, ... } }] }`, $/token as strings. */
 function parseOpenAiCompatible(body: unknown): UpstreamRow[] {
   const data = (body as { data?: unknown[] })?.data;
@@ -138,18 +153,12 @@ function parseOpenAiCompatible(body: unknown): UpstreamRow[] {
   for (const m of data as Array<Record<string, unknown>>) {
     if (!m || typeof m.id !== 'string' || !m.id) continue;
     const p = (m.pricing ?? {}) as Record<string, unknown>;
-    const input = perTokenToPerMillion(p.prompt);
-    const output = perTokenToPerMillion(p.completion);
-    const cacheRead = perTokenToPerMillion(p.input_cache_read);
-    const cacheWrite = perTokenToPerMillion(p.input_cache_write);
-    if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
+    const prices = readPriceQuad(perTokenToPerMillion, p.prompt, p.completion, p.input_cache_read, p.input_cache_write);
+    if (!prices) continue;
     out.push({
       id: m.id,
       name: typeof m.name === 'string' ? m.name : null,
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
+      ...prices,
       contextLen: intOrNull(m.context_length),
       releasedOn: typeof m.created === 'number'
         ? new Date(m.created * 1000).toISOString().slice(0, 10)
@@ -177,18 +186,18 @@ function parseLiteLLM(body: unknown): UpstreamRow[] {
     const mode = typeof m.mode === 'string' ? m.mode : 'chat';
     if (!LITELLM_TOKEN_MODES.has(mode)) continue;
     if (m.input_cost_per_token === undefined && m.output_cost_per_token === undefined) continue;
-    const input = perTokenToPerMillion(m.input_cost_per_token);
-    const output = perTokenToPerMillion(m.output_cost_per_token);
-    const cacheRead = perTokenToPerMillion(m.cache_read_input_token_cost);
-    const cacheWrite = perTokenToPerMillion(m.cache_creation_input_token_cost);
-    if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
+    const prices = readPriceQuad(
+      perTokenToPerMillion,
+      m.input_cost_per_token,
+      m.output_cost_per_token,
+      m.cache_read_input_token_cost,
+      m.cache_creation_input_token_cost,
+    );
+    if (!prices) continue;
     out.push({
       id: key,
       name: null,
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
+      ...prices,
       contextLen: intOrNull(m.max_input_tokens ?? m.max_tokens),
       releasedOn: null,
     });
@@ -213,19 +222,13 @@ function parseModelsDev(body: unknown): UpstreamRow[] {
       const cost = m?.cost as Record<string, unknown> | undefined;
       // No cost object = no price claim. Skip rather than book a $0.
       if (!cost || typeof cost !== 'object') continue;
-      const input = perMillion(cost.input);
-      const output = perMillion(cost.output);
-      const cacheRead = perMillion(cost.cache_read);
-      const cacheWrite = perMillion(cost.cache_write);
-      if (input === null || output === null || cacheRead === null || cacheWrite === null) continue;
+      const prices = readPriceQuad(perMillion, cost.input, cost.output, cost.cache_read, cost.cache_write);
+      if (!prices) continue;
       const limit = (m?.limit ?? {}) as Record<string, unknown>;
       out.push({
         id: `${providerId}/${key}`,
         name: typeof m?.name === 'string' ? m.name : null,
-        input,
-        output,
-        cacheRead,
-        cacheWrite,
+        ...prices,
         contextLen: intOrNull(limit.context),
         releasedOn: dateOrNull(m?.release_date),
       });

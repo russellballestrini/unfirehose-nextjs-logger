@@ -4,7 +4,7 @@ import { getDb } from '@unturf/unfirehose/db/schema';
 import { getSessionChain, getAnchorEvents, type SessionChainRow } from '@unturf/unfirehose/db/provenance-ingest';
 import { verifyLines } from '@unturf/unfirehose/provenance';
 import { harnessFor } from '@unturf/unfirehose/session-paths';
-import { isSafePathSegment } from '@/lib/sql-filters';
+import { isSafePathSegment, sessionProjectError } from '@/lib/sql-filters';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -74,13 +74,9 @@ export async function GET(
   };
 
   if (live) {
-    if (!project) {
-      return NextResponse.json({ error: 'project query param required for live=1' }, { status: 400 });
-    }
-    if (!isSafePathSegment(project)) {
-      return NextResponse.json({ error: 'Invalid project' }, { status: 400 });
-    }
-    const { adapter, slug } = harnessFor(project);
+    const projectErr = sessionProjectError(project, 'project query param required for live=1');
+    if (projectErr) return NextResponse.json({ error: projectErr }, { status: 400 });
+    const { adapter, slug } = harnessFor(project!);
     // A harness in a format of its own (Codex, Gemini CLI, Continue) is not
     // chained and has no session file to verify live; what ingest recorded stands.
     if (adapter.stored) return NextResponse.json({ ...body, live: null });

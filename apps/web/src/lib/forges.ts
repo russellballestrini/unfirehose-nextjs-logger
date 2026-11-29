@@ -10,16 +10,21 @@
  */
 const FORGE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
-const FORGES = [
-  {
-    name: 'github',
-    // ssh (git@github.com:owner/repo.git) and https alike.
-    match: /(?:^|[@/])github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/,
+function twoPartForge(name: string, host: string, apiBase: string) {
+  const escaped = host.replace(/\./g, '\\.');
+  return {
+    name,
+    match: new RegExp(`(?:^|[@/])${escaped}[:/]([^/]+\\/[^/]+?)(?:\\.git)?$`),
     minSegments: 2,
     maxSegments: 2,
-    api: (path: string) => `https://api.github.com/repos/${path}`,
-    web: (path: string) => `https://github.com/${path}`,
-  },
+    api: (path: string) => `${apiBase}/${path}`,
+    web: (path: string) => `https://${host}/${path}`,
+  };
+}
+
+const FORGES = [
+  // ssh (git@github.com:owner/repo.git) and https alike.
+  twoPartForge('github', 'github.com', 'https://api.github.com/repos'),
   {
     name: 'gitlab',
     // Our own GitLab, which may carry a port: ssh://git@git.unturf.com:2222/group/repo.git
@@ -30,14 +35,7 @@ const FORGES = [
     api: (path: string) => `https://git.unturf.com/api/v4/projects/${encodeURIComponent(path)}`,
     web: (path: string) => `https://git.unturf.com/${path}`,
   },
-  {
-    name: 'codeberg',
-    match: /(?:^|[@/])codeberg\.org[:/]([^/]+\/[^/]+?)(?:\.git)?$/,
-    minSegments: 2,
-    maxSegments: 2,
-    api: (path: string) => `https://codeberg.org/api/v1/repos/${path}`,
-    web: (path: string) => `https://codeberg.org/${path}`,
-  },
+  twoPartForge('codeberg', 'codeberg.org', 'https://codeberg.org/api/v1/repos'),
 ] as const;
 
 function hasSafeSegments(repoPath: string, minSegments: number, maxSegments: number): boolean {

@@ -243,17 +243,14 @@ export async function GET(request?: NextRequest) {
       let closed = false;
       let cleanedUp = false;
       let fsDebounce: ReturnType<typeof setTimeout> | undefined;
-      let pollInterval: ReturnType<typeof setInterval> | undefined;
-      let sessionScan: ReturnType<typeof setInterval> | undefined;
-      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const intervals: ReturnType<typeof setInterval>[] = [];
 
       cleanup = () => {
         if (cleanedUp) return;
         cleanedUp = true;
         closed = true;
-        clearInterval(pollInterval);
-        clearInterval(sessionScan);
-        clearInterval(heartbeat);
+        for (const id of intervals) clearInterval(id);
+        intervals.length = 0;
         clearTimeout(fsDebounce);
         for (const w of watchers) {
           try { w.close(); } catch { /* ignore */ }
@@ -407,16 +404,16 @@ export async function GET(request?: NextRequest) {
       void scanAndEmit();
 
       // Poll every 2 seconds as fallback (fs.watch isn't always reliable)
-      pollInterval = setInterval(() => {
+      intervals.push(setInterval(() => {
         if (closed) {
           cleanup();
           return;
         }
         void scanAndEmit();
-      }, 2000);
+      }, 2000));
 
       // Also scan for new hot sessions every 15 seconds
-      sessionScan = setInterval(async () => {
+      intervals.push(setInterval(async () => {
         if (closed) {
           cleanup();
           return;
@@ -429,10 +426,10 @@ export async function GET(request?: NextRequest) {
             break;
           }
         }
-      }, 15000);
+      }, 15000));
 
       // Keep connection alive with heartbeat
-      heartbeat = setInterval(() => {
+      intervals.push(setInterval(() => {
         if (closed) {
           cleanup();
           return;
@@ -442,7 +439,7 @@ export async function GET(request?: NextRequest) {
         } catch {
           cleanup();
         }
-      }, 10000);
+      }, 10000));
     },
     cancel() {
       cleanup();

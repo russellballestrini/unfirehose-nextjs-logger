@@ -1,23 +1,9 @@
 import { homedir } from 'os';
 import path from 'path';
+import { assertInsideRoot, assertSafeSegment } from './harness-paths';
 
 const CLAUDE_DIR = path.join(homedir(), '.claude');
 const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
-
-function assertSafeSegment(value: string, label: string): void {
-  if (!value || value === '.' || value === '..' || /[/\\\0]/.test(value)) {
-    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
-  }
-}
-
-function assertInsideRoot(baseRoot: string, targetPath: string): string {
-  const base = path.resolve(baseRoot);
-  const resolved = path.resolve(targetPath);
-  if (resolved !== base && !resolved.startsWith(base + path.sep)) {
-    throw new Error(`Path escapes base root: ${targetPath}`);
-  }
-  return resolved;
-}
 
 export const claudePaths = {
   root: CLAUDE_DIR,

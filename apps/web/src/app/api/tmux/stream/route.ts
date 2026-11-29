@@ -3,11 +3,9 @@ import { execFile } from 'child_process';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { clampInt, isSafeTmuxName, isValidHost, shellQuote } from '@/lib/security';
 
-const ALLOWED_SPECIAL_KEYS = new Set([
-  'Enter', 'Escape', 'Tab', 'BSpace', 'DC', 'Up', 'Down', 'Left', 'Right',
-  'Home', 'End', 'PageUp', 'PageDown', 'C-c', 'C-d', 'C-z', 'C-l', 'C-a',
-  'C-e', 'C-k', 'C-u', 'C-w', 'C-r', 'C-p', 'C-n', 'C-b', 'C-f',
-]);
+const ALLOWED_SPECIAL_KEYS = new Set(
+  'Enter Escape Tab BSpace DC Up Down Left Right Home End PageUp PageDown C-c C-d C-z C-l C-a C-e C-k C-u C-w C-r C-p C-n C-b C-f'.split(' '),
+);
 
 function runTmux(
   tmuxArgs: string[],

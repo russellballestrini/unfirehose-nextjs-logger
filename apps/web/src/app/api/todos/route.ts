@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { jsonError } from '@/lib/json-error';
-import { clampInt } from '@/lib/sql-filters';
+import { clampInt, VALID_TODO_STATUSES } from '@/lib/sql-filters';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { uuidv7 } from '@unturf/unfirehose/uuidv7';
 import { recordTriage } from '@unturf/unfirehose/db/triage';
@@ -9,10 +9,6 @@ import { resolveProjectPath } from '@unturf/unfirehose/project-name';
 import { execAsync } from '@unturf/unfirehose/git-exec';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-
-const VALID_TODO_STATUSES = new Set([
-  'pending', 'in_progress', 'completed', 'cancelled', 'blocked', 'obsolete', 'deleted',
-]);
 
 export async function POST(request: NextRequest) {
   try {

@@ -86,6 +86,11 @@ export function clampInt(
   return Math.min(max, Math.max(min, parsed));
 }
 
+/** Allowed todo statuses accepted by todo PATCH endpoints. */
+export const VALID_TODO_STATUSES = new Set([
+  'pending', 'in_progress', 'completed', 'cancelled', 'blocked', 'obsolete', 'deleted',
+]);
+
 /**
  * Validate an identifier that will be joined into a filesystem path
  * (project slug, session ID). Rejects empty values, `.`, `..`, NUL bytes,
@@ -94,6 +99,12 @@ export function clampInt(
 export function isSafePathSegment(value: string | null | undefined): value is string {
   if (!value || value === '.' || value === '..') return false;
   return !value.includes('..') && !value.includes('\0') && !value.includes('/') && !value.includes('\\');
+}
+
+/** Validate a required session/project query parameter, returning an error message or null. */
+export function sessionProjectError(project: string | null | undefined, requiredMsg: string): string | null {
+  if (!project) return requiredMsg;
+  return isSafePathSegment(project) ? null : 'Invalid project';
 }
 
 /** `col IN (?, ?, ?)` with its values. Absent when the list is empty. */

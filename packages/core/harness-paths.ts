@@ -19,13 +19,13 @@ export interface HarnessPaths {
   sessionFile(slug: string, sessionId: string): string;
 }
 
-function assertSafeSegment(value: string, label: string): void {
+export function assertSafeSegment(value: string, label: string): void {
   if (!value || value === '.' || value === '..' || /[/\\\0]/.test(value)) {
     throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
   }
 }
 
-function assertInsideRoot(baseRoot: string, targetPath: string): string {
+export function assertInsideRoot(baseRoot: string, targetPath: string): string {
   const base = path.resolve(baseRoot);
   const resolved = path.resolve(targetPath);
   if (resolved !== base && !resolved.startsWith(base + path.sep)) {

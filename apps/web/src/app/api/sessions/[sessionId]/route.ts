@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { stat } from 'fs/promises';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { storedSessionMessages } from '@unturf/unfirehose/db/session-messages';
-import { clampInt, isSafePathSegment } from '@/lib/sql-filters';
+import { clampInt, isSafePathSegment, sessionProjectError } from '@/lib/sql-filters';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -21,27 +21,20 @@ export async function GET(
   { params }: { params: Promise<{ sessionId: string }> }
 ) {
   const { sessionId } = await params;
-  const url = new URL(request.url);
-  const project = url.searchParams.get('project');
-  const typesParam = url.searchParams.get('types');
-  const offset = clampInt(url.searchParams.get('offset'), 0, 0, 1_000_000);
-  const limit = clampInt(url.searchParams.get('limit'), 500, 1, 5000);
-  const isStream = url.searchParams.get('stream') === 'true';
+  const sp = new URL(request.url).searchParams;
+  const project = sp.get('project');
+  const typesParam = sp.get('types');
+  const isStream = sp.get('stream') === 'true';
+  const offset = clampInt(sp.get('offset'), 0, 0, 1_000_000);
+  const limit = clampInt(sp.get('limit'), 500, 1, 5000);
 
-  if (!project) {
-    return NextResponse.json(
-      { error: 'project query param required' },
-      { status: 400 }
-    );
-  }
-  if (!isSafePathSegment(project)) {
-    return NextResponse.json({ error: 'Invalid project' }, { status: 400 });
-  }
+  const projectErr = sessionProjectError(project, 'project query param required');
+  if (projectErr) return NextResponse.json({ error: projectErr }, { status: 400 });
   if (!isSafePathSegment(sessionId)) {
     return NextResponse.json({ error: 'Invalid sessionId' }, { status: 400 });
   }
 
-  const { adapter, slug } = harnessFor(project);
+  const { adapter, slug } = harnessFor(project!);
   // A harness in a format of its own (Codex, Gemini CLI, Continue) has no
   // session file to stream; its session is the rows ingest stored.
   const filePath = adapter.stored ? null : adapter.sessionFile(slug, sessionId);
