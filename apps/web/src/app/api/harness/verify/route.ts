@@ -3,6 +3,12 @@ import { stat } from 'fs/promises';
 import path from 'path';
 import { homedir } from 'os';
 import { execAsync as exec } from '@unturf/unfirehose/git-exec';
+import { discoverNodes } from '@unturf/unfirehose/mesh';
+import { harnessById } from '@/lib/harnesses';
+import { isValidHost, shellQuote } from '@/lib/security';
+
+const SSH_OPTS = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new'];
+const NVM_PREFIX = 'export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; ';
 
 async function syncClaudeCredentials(host: string): Promise<boolean> {
   const credFile = path.join(homedir(), '.claude', '.credentials.json');
@@ -16,89 +22,100 @@ async function syncClaudeCredentials(host: string): Promise<boolean> {
     return false;
   }
 
-  const sshOpts = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no'];
-  await exec('ssh', [...sshOpts, host, 'umask 077 && mkdir -p ~/.claude'], { timeout: 10000 });
-  await exec('scp', [...sshOpts, '-p', credFile, `${host}:~/.claude/.credentials.json`], { timeout: 15000 });
+  await exec('ssh', [...SSH_OPTS, '--', host, 'umask 077 && mkdir -p ~/.claude'], { timeout: 10000 });
+  await exec('scp', [...SSH_OPTS, '-p', '--', credFile, `${host}:~/.claude/.credentials.json`], { timeout: 15000 });
 
   try {
     await stat(claudeJson);
-    await exec('scp', [...sshOpts, claudeJson, `${host}:~/.claude.json`], { timeout: 10000 });
+    await exec('scp', [...SSH_OPTS, '--', claudeJson, `${host}:~/.claude.json`], { timeout: 10000 });
   } catch { /* non-fatal */ }
 
   for (const f of [settingsFile, settingsLocalFile]) {
     try {
       await stat(f);
-      await exec('scp', [...sshOpts, '-p', f, `${host}:~/.claude/${path.basename(f)}`], { timeout: 10000 });
+      await exec('scp', [...SSH_OPTS, '-p', '--', f, `${host}:~/.claude/${path.basename(f)}`], { timeout: 10000 });
     } catch { /* non-fatal */ }
   }
 
   // Lock down permissions
-  await exec('ssh', [...sshOpts, host,
+  await exec('ssh', [
+    ...SSH_OPTS, '--', host,
     'chmod 700 ~/.claude && chmod 600 ~/.claude/.credentials.json ~/.claude/settings.json ~/.claude/settings.local.json ~/.claude.json 2>/dev/null || true',
   ], { timeout: 10000 });
 
   return true;
 }
 
-// POST /api/harness/verify — install + verify a harness on a node
+function runShellStep(host: string | null, script: string, timeout: number) {
+  const fullScript = `${NVM_PREFIX}${script}`;
+  if (host) {
+    return exec('ssh', [...SSH_OPTS, '--', host, `bash -lc ${shellQuote(fullScript)}`], { timeout });
+  }
+  return exec('bash', ['-lc', fullScript], { timeout });
+}
+
+function validateRemoteHost(host: unknown): { ok: true; remoteHost: string | null } | { ok: false; error: string } {
+  if (host === undefined || host === null || host === '' || host === 'localhost') {
+    return { ok: true, remoteHost: null };
+  }
+  if (!isValidHost(host)) {
+    return { ok: false, error: 'Invalid host' };
+  }
+  if (!discoverNodes().includes(host)) {
+    return { ok: false, error: `Unknown host: ${host}` };
+  }
+  return { ok: true, remoteHost: host };
+}
+
+// POST /api/harness/verify — install + verify a catalogued harness on a node
 export async function POST(request: NextRequest) {
   const body = await request.json();
-  const { host, install, verify, id } = body;
+  const { host, install, id } = body;
 
-  if (!verify || typeof verify !== 'string') {
-    return NextResponse.json({ error: 'verify command required' }, { status: 400 });
+  const harness = typeof id === 'string' ? harnessById(id) : undefined;
+  if (!harness) {
+    return NextResponse.json({ error: 'Valid harness id required' }, { status: 400 });
   }
 
-  const isRemote = host && host !== 'localhost';
-  const nvmPrefix = 'export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; ';
+  const hostCheck = validateRemoteHost(host);
+  if (!hostCheck.ok) {
+    return NextResponse.json({ error: hostCheck.error }, { status: 400 });
+  }
+  const remoteHost = hostCheck.remoteHost;
   const steps: { step: string; ok: boolean; output?: string }[] = [];
 
   try {
-    // Step 1: Install (if provided)
+    // Step 1: Install (only if caller requested install; always use server catalogue command)
     if (install) {
       try {
-        if (isRemote) {
-          const sshOpts = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no'];
-          const { stdout, stderr } = await exec('ssh', [...sshOpts, host, `bash -lc '${nvmPrefix}${install.replace(/'/g, "'\\''")}'`], { timeout: 180000 });
-          steps.push({ step: 'install', ok: true, output: (stdout + stderr).trim().slice(-500) });
-        } else {
-          const { stdout, stderr } = await exec('bash', ['-lc', `${nvmPrefix}${install}`], { timeout: 180000 });
-          steps.push({ step: 'install', ok: true, output: (stdout + stderr).trim().slice(-500) });
-        }
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        steps.push({ step: 'install', ok: false, output: (err.stderr || String(err)).slice(-500) });
+        const { stdout, stderr } = await runShellStep(remoteHost, harness.install, 180000);
+        steps.push({ step: 'install', ok: true, output: (stdout + stderr).trim().slice(-500) });
+      } catch (err: unknown) {
+        const stderr = (err as { stderr?: string }).stderr;
+        steps.push({ step: 'install', ok: false, output: (stderr || String(err)).slice(-500) });
         // Don't fail — install might error if already installed, try verify anyway
       }
     }
 
     // Step 2: Sync credentials (claude-code only)
-    if (id === 'claude-code' && isRemote) {
+    if (harness.id === 'claude-code' && remoteHost) {
       try {
-        const synced = await syncClaudeCredentials(host);
+        const synced = await syncClaudeCredentials(remoteHost);
         steps.push({ step: 'credentials', ok: synced, output: synced ? 'synced' : 'no local credentials found' });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
+      } catch (err: unknown) {
         steps.push({ step: 'credentials', ok: false, output: String(err).slice(-500) });
       }
     }
 
-    // Step 3: Verify
+    // Step 3: Verify (always use server catalogue command)
     let version = '';
     try {
-      if (isRemote) {
-        const sshOpts = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no'];
-        const { stdout } = await exec('ssh', [...sshOpts, host, `bash -lc '${nvmPrefix}${verify.replace(/'/g, "'\\''")}'`], { timeout: 30000 });
-        version = stdout.trim();
-        steps.push({ step: 'verify', ok: true, output: version });
-      } else {
-        const { stdout } = await exec('bash', ['-lc', `${nvmPrefix}${verify}`], { timeout: 30000 });
-        version = stdout.trim();
-        steps.push({ step: 'verify', ok: true, output: version });
-      }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } catch (err: any) {
-      steps.push({ step: 'verify', ok: false, output: (err.stderr || String(err)).slice(-500) });
+      const { stdout } = await runShellStep(remoteHost, harness.verify, 30000);
+      version = stdout.trim();
+      steps.push({ step: 'verify', ok: true, output: version });
+    } catch (err: unknown) {
+      const stderr = (err as { stderr?: string }).stderr;
+      steps.push({ step: 'verify', ok: false, output: (stderr || String(err)).slice(-500) });
       return NextResponse.json({ success: false, steps, error: 'Verification failed — harness not found or not working' });
     }
 

@@ -3,6 +3,7 @@ import os from 'os';
 import fs from 'fs';
 import { lanAddresses, listensOn, portOf } from '@/lib/lan';
 import { isLoopback, resolveBind, runningHost, saveChoice } from '@/lib/bind-host.mjs';
+import { isAllowedHostHeader } from '@/lib/security';
 
 /**
  * GET /api/lan — this machine's LAN addresses, for Settings → Phone.
@@ -69,12 +70,29 @@ export async function GET(request: Request) {
  * Sec-Fetch-Site, and an older one still sends Origin.
  */
 function sameOrigin(request: Request): boolean {
+  let host: string;
+  try {
+    host = (request.headers.get('host') ?? new URL(request.url).host).trim();
+  } catch {
+    return false;
+  }
+  const extraHosts = [process.env.UNFIREHOSE_HOST, process.env.UNFIREHOSE_BOUND_HOST].filter(
+    (h): h is string => Boolean(h),
+  );
+  if (!isAllowedHostHeader(host, extraHosts)) return false;
+
   const site = request.headers.get('sec-fetch-site');
-  if (site) return site === 'same-origin' || site === 'none';
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+
   const origin = request.headers.get('origin');
   if (!origin) return true; // curl and scripts on this machine
-  const host = request.headers.get('host');
-  try { return new URL(origin).host === (host ?? new URL(request.url).host); } catch { return false; }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.host.toLowerCase() === host.toLowerCase() && isAllowedHostHeader(parsed.host, extraHosts);
+  } catch {
+    return false;
+  }
 }
 
 export async function POST(request: Request) {

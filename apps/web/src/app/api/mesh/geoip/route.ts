@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { discoverNodes } from '@unturf/unfirehose/mesh';
+import { isValidHost } from '@/lib/security';
+
+const execFileAsync = promisify(execFile);
+const IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{2,45})$/;
 
 export interface GeoIPResult {
   hostname: string;
@@ -23,18 +28,30 @@ export interface GeoIPResult {
 const cache = new Map<string, { result: GeoIPResult; ts: number }>();
 const CACHE_TTL = 3600_000;
 
-function getEgressIP(host: string): string | null {
+async function getEgressIP(host: string): Promise<string | null> {
   try {
+    let raw: string;
     if (host === 'localhost') {
-      // Local egress IP
-      const ip = execSync("curl -s --max-time 5 ifconfig.me", { encoding: 'utf-8', timeout: 8000 }).trim();
-      return ip || null;
+      const res = await fetch('https://ifconfig.me/ip', { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      raw = (await res.text()).trim();
+    } else {
+      if (!isValidHost(host)) return null;
+      const { stdout } = await execFileAsync(
+        'ssh',
+        [
+          '-o', 'ConnectTimeout=5',
+          '-o', 'StrictHostKeyChecking=accept-new',
+          '-o', 'BatchMode=yes',
+          '--',
+          host,
+          'curl -fsS --max-time 5 https://ifconfig.me/ip',
+        ],
+        { encoding: 'utf-8', timeout: 15000 },
+      );
+      raw = stdout.trim();
     }
-    const ip = execSync(
-      `ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no ${host} 'curl -s --max-time 5 ifconfig.me'`,
-      { encoding: 'utf-8', timeout: 15000 }
-    ).trim();
-    return ip || null;
+    return IP_RE.test(raw) ? raw : null;
   } catch {
     return null;
   }
@@ -42,24 +59,24 @@ function getEgressIP(host: string): string | null {
 
 async function lookupGeoIP(ip: string): Promise<Omit<GeoIPResult, 'hostname' | 'ip'> | null> {
   try {
-    // ip-api.com — free, no key, 45 req/min, JSON by default
-    const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,message,city,regionName,region,country,countryCode,isp,org,as,lat,lon,timezone`, {
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
       signal: AbortSignal.timeout(5000),
     });
+    if (!res.ok) return null;
     const data = await res.json();
-    if (data.status !== 'success') return null;
+    if (!data?.success) return null;
     return {
       city: data.city ?? '',
-      region: data.regionName ?? '',
-      regionCode: data.region ?? '',
+      region: data.region ?? '',
+      regionCode: data.region_code ?? '',
       country: data.country ?? '',
-      countryCode: data.countryCode ?? '',
-      isp: data.isp ?? '',
-      org: data.org ?? '',
-      as: data.as ?? '',
-      lat: data.lat ?? 0,
-      lon: data.lon ?? 0,
-      timezone: data.timezone ?? '',
+      countryCode: data.country_code ?? '',
+      isp: data.connection?.isp ?? '',
+      org: data.connection?.org ?? '',
+      as: data.connection?.asn ? `AS${data.connection.asn}` : '',
+      lat: data.latitude ?? 0,
+      lon: data.longitude ?? 0,
+      timezone: data.timezone?.id ?? '',
     };
   } catch {
     return null;
@@ -70,15 +87,15 @@ export async function GET() {
   const nodeHosts = discoverNodes();
   const results: GeoIPResult[] = [];
 
-  for (const host of nodeHosts) {
-    // Check cache
+  for (let i = 0; i < nodeHosts.length; i++) {
+    const host = nodeHosts[i];
     const cached = cache.get(host);
     if (cached && Date.now() - cached.ts < CACHE_TTL) {
       results.push(cached.result);
       continue;
     }
 
-    const ip = getEgressIP(host);
+    const ip = await getEgressIP(host);
     if (!ip) {
       results.push({
         hostname: host,
@@ -106,9 +123,8 @@ export async function GET() {
     cache.set(host, { result, ts: Date.now() });
     results.push(result);
 
-    // Rate limit: ip-api.com allows 45/min. Pause 1.5s between lookups.
-    if (nodeHosts.indexOf(host) < nodeHosts.length - 1) {
-      await new Promise(r => setTimeout(r, 1500));
+    if (i < nodeHosts.length - 1) {
+      await new Promise((r) => setTimeout(r, 1500));
     }
   }
 

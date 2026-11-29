@@ -60,7 +60,15 @@ async function firstTail(qs: string): Promise<{ status: number; content: string 
 
 describe('GET /api/session/tail', () => {
   it('refuses anything that is not a session file inside a harness tree', async () => {
-    for (const p of ['/etc/passwd', '/home/x/.claude/projects/a/b.txt', '/home/x/.claude/projects/../a/b.jsonl', '/a/b.jsonl']) {
+    for (const p of [
+      '/etc/passwd',
+      '/home/x/.claude/projects/a/b.txt',
+      '/home/x/.claude/projects/../a/b.jsonl',
+      '/a/b.jsonl',
+      "/home/x/.claude/projects/a/b'$(id).jsonl",
+      '/home/x/.claude/projects/a/b;id.jsonl',
+      'relative/.claude/projects/a/b.jsonl',
+    ]) {
       expect((await firstTail(`path=${encodeURIComponent(p)}`)).status, p).toBe(400);
     }
     expect((await firstTail('')).status).toBe(400);
@@ -68,7 +76,9 @@ describe('GET /api/session/tail', () => {
 
   it('refuses a host that is not a hostname', async () => {
     const file = sessionFile([]);
-    expect((await firstTail(`path=${encodeURIComponent(file)}&host=${encodeURIComponent('a b; rm')}`)).status).toBe(400);
+    for (const h of ['a b; rm', '-oProxyCommand=id']) {
+      expect((await firstTail(`path=${encodeURIComponent(file)}&host=${encodeURIComponent(h)}`)).status, h).toBe(400);
+    }
   });
 
   it('renders Claude-shaped entries: reasoning, text, tool calls and results', async () => {
@@ -146,8 +156,10 @@ describe('GET /api/session/tail', () => {
     const { content } = await firstTail(`path=${encodeURIComponent('/home/x/.claude/projects/p/s.jsonl')}&host=demo-node`);
     expect(content).toBe('⏴ user\nover ssh\n\n⏵ assistant\nok');
     const args = ssh.calls.at(-1)!;
-    expect(args).toContain('demo-node');
-    expect(args.slice(-2)).toEqual(['--', '/home/x/.claude/projects/p/s.jsonl']);
-    expect(args[args.indexOf('-n') + 1]).toBe('80');          // twice the default 40 entries
+    const sep = args.indexOf('--');
+    expect(sep).toBeGreaterThan(-1);
+    expect(args[sep + 1]).toBe('demo-node');
+    expect(args).toContain('StrictHostKeyChecking=accept-new');
+    expect(args.at(-1)).toBe("tail -n 80 -- '/home/x/.claude/projects/p/s.jsonl'");
   });
 });

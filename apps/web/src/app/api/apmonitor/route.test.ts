@@ -57,16 +57,32 @@ describe('GET one host', () => {
     expect(local).not.toHaveBeenCalled();
   });
 
-  it('passes an explicit statefile path through', async () => {
-    await GET(req('?host=cammy&path=/srv/apmonitor/state.json'));
-    expect(remote).toHaveBeenCalledWith('cammy', '/srv/apmonitor/state.json');
+  it('passes a safe /var/tmp statefile path through', async () => {
+    await GET(req('?host=cammy&path=/var/tmp/apmonitor-state.json'));
+    expect(remote).toHaveBeenCalledWith('cammy', '/var/tmp/apmonitor-state.json');
   });
 
-  it('prefers the query path over the configured one', async () => {
+  it('prefers the safe query path over the configured one', async () => {
     // A caller asking for a specific file means it; settings are the default.
     prepare.mockReturnValue({ get: () => ({ value: '/etc/configured.json' }) });
-    await GET(req('?host=cammy&path=/tmp/override.json'));
-    expect(remote).toHaveBeenCalledWith('cammy', '/tmp/override.json');
+    await GET(req('?host=cammy&path=/var/tmp/override.json'));
+    expect(remote).toHaveBeenCalledWith('cammy', '/var/tmp/override.json');
+  });
+
+  it('rejects arbitrary or traversal statefile path overrides', async () => {
+    for (const bad of ['/etc/passwd', '/srv/apmonitor/state.json', '/var/tmp/../etc/passwd', '/var/tmp/sub/file.json', '/var/tmp/;id']) {
+      const res = await GET(req(`?host=cammy&path=${encodeURIComponent(bad)}`));
+      expect(res.status, bad).toBe(400);
+    }
+    expect(remote).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid or unknown remote hosts', async () => {
+    for (const bad of ['-oProxyCommand=id', 'cammy;id', 'not-in-mesh']) {
+      const res = await GET(req(`?host=${encodeURIComponent(bad)}`));
+      expect(res.status, bad).toBe(400);
+    }
+    expect(remote).not.toHaveBeenCalled();
   });
 
   it('falls back to the path configured in settings', async () => {

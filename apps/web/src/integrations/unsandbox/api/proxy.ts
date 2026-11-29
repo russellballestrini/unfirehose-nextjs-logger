@@ -5,6 +5,7 @@ import { readFile, stat } from 'fs/promises';
 import path from 'path';
 import { homedir } from 'os';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
+import { isSafeId } from '@/lib/security';
 import { authHeaders } from '../auth';
 
 // Auth pattern matches official un.ts CLI: https://unsandbox.com/cli/typescript
@@ -258,7 +259,7 @@ const session: Action = async ({ publicKey, secretKey, body }) => {
 
 const killSession: Action = async ({ publicKey, secretKey, body }) => {
   const { sessionId } = body;
-  if (!sessionId) return NextResponse.json({ error: 'Missing sessionId' }, { status: 400 });
+  if (!isSafeId(sessionId)) return NextResponse.json({ error: 'Invalid sessionId' }, { status: 400 });
   try {
     await apiDelete(publicKey, secretKey, `/sessions/${sessionId}`);
     return NextResponse.json({ ok: true });
@@ -312,7 +313,7 @@ const createService: Action = async ({ publicKey, secretKey, body }) => {
 
 const destroyService: Action = async ({ publicKey, secretKey, body }) => {
   const { serviceId } = body;
-  if (!serviceId) return NextResponse.json({ error: 'Missing serviceId' }, { status: 400 });
+  if (!isSafeId(serviceId)) return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
   try {
     await apiDelete(publicKey, secretKey, `/services/${serviceId}`);
     return NextResponse.json({ ok: true });
@@ -323,7 +324,7 @@ const destroyService: Action = async ({ publicKey, secretKey, body }) => {
 
 const serviceInfo: Action = async ({ publicKey, secretKey, body }) => {
   const { serviceId } = body;
-  if (!serviceId) return NextResponse.json({ error: 'Missing serviceId' }, { status: 400 });
+  if (!isSafeId(serviceId)) return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
   try {
     const data = await apiGet(publicKey, secretKey, `/services/${serviceId}`, 15000);
     return NextResponse.json(data);
@@ -334,7 +335,7 @@ const serviceInfo: Action = async ({ publicKey, secretKey, body }) => {
 
 const serviceLogs: Action = async ({ publicKey, secretKey, body }) => {
   const { serviceId } = body;
-  if (!serviceId) return NextResponse.json({ error: 'Missing serviceId' }, { status: 400 });
+  if (!isSafeId(serviceId)) return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
   try {
     const data = await apiGet(publicKey, secretKey, `/services/${serviceId}/logs`, 30000);
     return NextResponse.json(data);
@@ -345,7 +346,7 @@ const serviceLogs: Action = async ({ publicKey, secretKey, body }) => {
 
 const serviceWake: Action = async ({ publicKey, secretKey, body }) => {
   const { serviceId } = body;
-  if (!serviceId) return NextResponse.json({ error: 'Missing serviceId' }, { status: 400 });
+  if (!isSafeId(serviceId)) return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
   try {
     const data = await apiPost(publicKey, secretKey, `/services/${serviceId}/wake`, '{}', 30000);
     return NextResponse.json(data);
@@ -356,7 +357,7 @@ const serviceWake: Action = async ({ publicKey, secretKey, body }) => {
 
 const serviceRedeploy: Action = async ({ publicKey, secretKey, body }) => {
   const { serviceId } = body;
-  if (!serviceId) return NextResponse.json({ error: 'Missing serviceId' }, { status: 400 });
+  if (!isSafeId(serviceId)) return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
   try {
     const data = await apiPost(publicKey, secretKey, `/services/${serviceId}/redeploy`, '{}', 60000);
     return NextResponse.json(data);
@@ -368,7 +369,7 @@ const serviceRedeploy: Action = async ({ publicKey, secretKey, body }) => {
 const sessionExec: Action = async ({ publicKey, secretKey, body }) => {
   // Execute a command inside an existing session
   const { sessionId, command } = body;
-  if (!sessionId || !command) return NextResponse.json({ error: 'Missing sessionId or command' }, { status: 400 });
+  if (!isSafeId(sessionId) || !command) return NextResponse.json({ error: 'Missing or invalid sessionId or command' }, { status: 400 });
   try {
     const execPath = `/sessions/${sessionId}/execute`;
     const execPayload = JSON.stringify({ command });
@@ -411,12 +412,12 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json();
-  const handler = ACTIONS[body.action];
-  if (!handler) {
+  const action = typeof body?.action === 'string' ? body.action : '';
+  if (!Object.hasOwn(ACTIONS, action)) {
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });
   }
 
-  return handler({ publicKey, secretKey, body });
+  return ACTIONS[action]({ publicKey, secretKey, body });
 }
 
 // Build shell lines that inject Claude auth credentials into a container

@@ -22,8 +22,17 @@ vi.mock('@unturf/unfirehose/db/ingest', () => ({
   setSetting: (k: string, v: string) => { settings[k] = v; written.push([k, v]); },
 }));
 
-const extracted: string[] = [];
-vi.mock('child_process', () => ({ execSync: (cmd: string) => { extracted.push(cmd); return ''; } }));
+const tarCalls: string[][] = [];
+let tarVerboseOut = '-rw-r--r-- root/root 10 2026-09-01 00:00 projects/demo/sess.jsonl\n';
+let tarListOut = 'projects/demo/sess.jsonl\n';
+vi.mock('child_process', () => ({
+  execFileSync: (cmd: string, args: string[]) => {
+    tarCalls.push([cmd, ...args]);
+    if (args[0] === '-tvzf') return tarVerboseOut;
+    if (args[0] === '-tzf') return tarListOut;
+    return '';
+  },
+}));
 vi.mock('fs/promises', () => ({
   mkdir: async () => {}, writeFile: async () => {}, unlink: async () => {},
 }));
@@ -45,7 +54,9 @@ const post = (body: unknown) => POST({ json: async () => body } as never);
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
-  calls = []; written.length = 0; extracted.length = 0;
+  calls = []; written.length = 0; tarCalls.length = 0;
+  tarVerboseOut = '-rw-r--r-- root/root 10 2026-09-01 00:00 projects/demo/sess.jsonl\n';
+  tarListOut = 'projects/demo/sess.jsonl\n';
   for (const k of Object.keys(settings)) delete settings[k];
   settings.unsandbox_public_key = 'pk_test';
   settings.unsandbox_secret_key = 'sk_test';
@@ -99,15 +110,51 @@ describe('POST /api/unsandbox/sync', () => {
     expect(written[0][0]).toBe('unsandbox_last_sync_svc-1');
   });
 
-  it('unpacks an artifact into our own projects directory', async () => {
+  it('unpacks a validated artifact via execFileSync without shell', async () => {
     answers['/jobs/'] = {
       status: 'completed', exit_code: 0, stdout: '{"delta":false,"files":9}\n',
       artifacts: [{ filename: 'claude-sessions.tar.gz', data: Buffer.from('a tarball').toString('base64') }],
     };
     const body = await (await post({ serviceId: 'svc-1' })).json();
     expect(body.results[0]).toMatchObject({ ok: true, artifactBytes: 9, filesOnContainer: 9 });
-    expect(extracted[0]).toContain('tar xzf');
-    expect(extracted[0]).toContain('--strip-components=1');
+    expect(tarCalls.map((c) => c.slice(0, 2))).toEqual([
+      ['tar', '-tvzf'],
+      ['tar', '-tzf'],
+      ['tar', '-xzf'],
+    ]);
+    expect(tarCalls[2]).toContain('--strip-components=1');
+    expect(tarCalls[2]).toContain('--no-same-owner');
+    expect(tarCalls[2]).toContain('--no-same-permissions');
+  });
+
+  it('rejects invalid serviceId before hitting the API', async () => {
+    for (const bad of ['../etc', 'svc;id', 'a/b', '']) {
+      expect((await post({ serviceId: bad })).status, bad).toBe(400);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('blocks Tar Slip, absolute paths, symlinks, and disallowed file extensions', async () => {
+    answers['/jobs/'] = {
+      status: 'completed', exit_code: 0, stdout: '{"delta":false,"files":1}\n',
+      artifacts: [{ filename: 'claude-sessions.tar.gz', data: Buffer.from('bad').toString('base64') }],
+    };
+
+    for (const [verbose, list] of [
+      ['lrwxrwxrwx root/root 0 2026-09-01 projects/demo/link.jsonl -> /etc/passwd\n', 'projects/demo/link.jsonl\n'],
+      ['hrw-r--r-- root/root 0 2026-09-01 projects/demo/hard.jsonl link to /etc/passwd\n', 'projects/demo/hard.jsonl\n'],
+      ['-rw-r--r-- root/root 1 2026-09-01 /etc/passwd\n', '/etc/passwd\n'],
+      ['-rw-r--r-- root/root 1 2026-09-01 projects/../../.bashrc\n', 'projects/../../.bashrc\n'],
+      ['-rw-r--r-- root/root 1 2026-09-01 projects/demo/evil.sh\n', 'projects/demo/evil.sh\n'],
+    ]) {
+      tarCalls.length = 0;
+      tarVerboseOut = verbose;
+      tarListOut = list;
+      const body = await (await post({ serviceId: 'svc-1' })).json();
+      expect(body.results[0].ok, list).toBe(false);
+      expect(body.results[0].error, list).toContain('Extract failed');
+      expect(tarCalls.some((c) => c[1] === '-xzf'), list).toBe(false);
+    }
   });
 
   it('reports a script that ran and failed, with its stderr', async () => {

@@ -4,8 +4,16 @@ import path from 'path';
 import { homedir } from 'os';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
 import { getDb } from '@unturf/unfirehose/db/schema';
+import { HARNESSES } from '@unturf/unfirehose/harness-models';
+import { isSafeRepoUrl, shellQuote } from '@/lib/security';
 import { authHeaders, UNSANDBOX_API_BASE } from './auth';
 import type { BootContext } from '../server';
+
+const ALLOWED_UNSANDBOX_HARNESSES = new Set<string>([
+  ...HARNESSES.map((h) => h.cmd).filter(Boolean),
+  ...HARNESSES.map((h) => h.value).filter((v) => v && v !== 'custom'),
+  'uncloseai-cli',
+]);
 
 /**
  * Booting a harness in an unsandbox container: `POST /api/boot` with
@@ -24,12 +32,21 @@ export async function bootUnsandbox(body: any, projectPath: string, passedRepoUr
   }
 
   const { prompt, yolo, harness: harnessName, projectName } = body;
+  const resolvedHarness = harnessName || 'claude';
+  if (typeof resolvedHarness !== 'string' || !ALLOWED_UNSANDBOX_HARNESSES.has(resolvedHarness)) {
+    return NextResponse.json({ error: 'Unsupported harness' }, { status: 400 });
+  }
+
+  if (passedRepoUrl !== undefined && passedRepoUrl !== null && passedRepoUrl !== '' && !isSafeRepoUrl(passedRepoUrl)) {
+    return NextResponse.json({ error: 'Invalid repoUrl' }, { status: 400 });
+  }
 
   // Get the git remote URL — prefer passed URL, fall back to local project
   let repoUrl: string | null = passedRepoUrl || null;
   if (!repoUrl) {
     try {
-      repoUrl = await ctx.localGitRemote(projectPath);
+      const localRemote = await ctx.localGitRemote(projectPath);
+      repoUrl = localRemote && isSafeRepoUrl(localRemote) ? localRemote : null;
     } catch { /* no git remote */ }
   }
 
@@ -59,9 +76,9 @@ export async function bootUnsandbox(body: any, projectPath: string, passedRepoUr
   const sessionId = session.session_id || session.id;
 
   // 2. Bootstrap the session: install tools, clone repo, run harness
-  const repoName = path.basename(projectPath);
+  const rawRepoName = path.basename(projectPath).replace(/[^A-Za-z0-9._-]/g, '-');
+  const repoName = !rawRepoName || rawRepoName === '.' || rawRepoName === '..' ? 'workspace' : rawRepoName;
   const workDir = `/workspace/${repoName}`;
-  const resolvedHarness = harnessName || 'claude';
 
   const setupParts = [
     '#!/bin/bash',
@@ -100,13 +117,14 @@ export async function bootUnsandbox(body: any, projectPath: string, passedRepoUr
   }
 
   // Clone repo if we have a URL
+  const qWorkDir = shellQuote(workDir);
   if (repoUrl) {
-    setupParts.push(`git clone '${repoUrl}' '${workDir}' 2>&1 || (mkdir -p '${workDir}')`);
+    setupParts.push(`git clone ${shellQuote(repoUrl)} ${qWorkDir} 2>&1 || (mkdir -p ${qWorkDir})`);
   } else {
-    setupParts.push(`mkdir -p '${workDir}'`);
+    setupParts.push(`mkdir -p ${qWorkDir}`);
   }
 
-  setupParts.push(`cd '${workDir}'`);
+  setupParts.push(`cd ${qWorkDir}`);
 
   // Golden image provides claude — just ensure PATH includes ~/.local/bin
   setupParts.push(
@@ -140,12 +158,10 @@ export async function bootUnsandbox(body: any, projectPath: string, passedRepoUr
   if (resolvedHarness === 'claude') {
     if (yolo) harnessCmd += ' --dangerously-skip-permissions';
     if (yolo) {
-      const escaped = ctx.agentSystemPrompt.replace(/'/g, "'\\''");
-      harnessCmd += ` --append-system-prompt '${escaped}'`;
+      harnessCmd += ` --append-system-prompt ${shellQuote(ctx.agentSystemPrompt)}`;
     }
-    if (prompt) {
-      const escaped = prompt.replace(/'/g, "'\\''");
-      harnessCmd += ` '${escaped}'`;
+    if (prompt && typeof prompt === 'string') {
+      harnessCmd += ` ${shellQuote(prompt)}`;
     }
   }
 

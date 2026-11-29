@@ -3,6 +3,7 @@ import { exec, spawn } from 'child_process';
 import { parseProbeOutput } from '@/lib/node-probe';
 import { buildProbeScript } from '@unturf/unfirehose/userland';
 import { probeRemoteWire } from '@unturf/unfirehose/mesh-remote';
+import { isValidHost } from '@/lib/security';
 
 
 /**
@@ -527,7 +528,7 @@ function probeRemote(host: string): Promise<string> {
   // losing every section after the cut. The route answers off the event loop,
   // so a slow probe delays only its own card, not the server.
   return run(
-    `ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o BatchMode=yes ${host} sh << 'PROBE_EOF'\n${PROBE_SCRIPT}\nPROBE_EOF`,
+    `ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -- ${host} sh << 'PROBE_EOF'\n${PROBE_SCRIPT}\nPROBE_EOF`,
     { timeout: 45000, shell: '/bin/bash' },
   );
 }
@@ -551,8 +552,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Missing host parameter' }, { status: 400 });
   }
 
-  // Sanitize host to prevent command injection
-  if (!/^[a-zA-Z0-9._-]+$/.test(host)) {
+  // Sanitize host to prevent command and option injection
+  if (!isValidHost(host)) {
     return NextResponse.json({ error: 'Invalid host' }, { status: 400 });
   }
 

@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { stat, writeFile, unlink } from 'fs/promises';
+import { mkdir, stat, writeFile, unlink } from 'fs/promises';
 import path from 'path';
 import { tmpdir } from 'os';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { execAsync } from '@unturf/unfirehose/git-exec';
 import { OPEN_TODO_SQL } from '@unturf/unfirehose/db/session-facts';
+import { clampInt, shellQuote } from '@/lib/security';
+
+const PROMPT_DIR = path.join(tmpdir(), `unfirehose-prompts-${process.getuid?.() ?? 'user'}`);
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -40,14 +43,15 @@ async function spawnAgent(tmuxName: string, projectPath: string, prompt: string)
     'bash', '-l',
   ], { timeout: 5000 });
 
-  // Step 2: Write prompt and system prompt to temp files
-  const promptFile = path.join(tmpdir(), `claude-prompt-${tmuxName}.txt`);
-  const sysFile = path.join(tmpdir(), `claude-sys-${tmuxName}.txt`);
-  await writeFile(promptFile, prompt, 'utf-8');
-  await writeFile(sysFile, AGENT_SYSTEM_PROMPT, 'utf-8');
+  // Step 2: Write prompt and system prompt to private temp files
+  await mkdir(PROMPT_DIR, { recursive: true, mode: 0o700 });
+  const promptFile = path.join(PROMPT_DIR, `claude-prompt-${tmuxName}.txt`);
+  const sysFile = path.join(PROMPT_DIR, `claude-sys-${tmuxName}.txt`);
+  await writeFile(promptFile, prompt, { encoding: 'utf-8', mode: 0o600 });
+  await writeFile(sysFile, AGENT_SYSTEM_PROMPT, { encoding: 'utf-8', mode: 0o600 });
 
   // Step 3: Send claude command via send-keys (unset CLAUDECODE to allow nesting)
-  const cmd = `unset CLAUDECODE && claude --dangerously-skip-permissions --append-system-prompt "$(cat ${sysFile})" "$(cat ${promptFile})"`;
+  const cmd = `unset CLAUDECODE && claude --dangerously-skip-permissions --append-system-prompt "$(cat ${shellQuote(sysFile)})" "$(cat ${shellQuote(promptFile)})"`;
   await execAsync('tmux', [
     'send-keys', '-t', tmuxName,
     cmd,
@@ -55,17 +59,18 @@ async function spawnAgent(tmuxName: string, projectPath: string, prompt: string)
   ], { timeout: 5000 });
 
   // Clean up temp files after claude reads them
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     unlink(promptFile).catch(() => {});
     unlink(sysFile).catch(() => {});
   }, 15000);
+  timer.unref?.();
 }
 
 // POST: Spawn one agent per project with active todos
 export async function POST(request: NextRequest) {
   const db = getDb();
   const body = await request.json().catch(() => ({}));
-  const maxAgents = body.maxAgents ?? 10;
+  const maxAgents = clampInt(body.maxAgents, 10, 1, 50);
 
   // Get projects with active todos + filesystem path
   const projects = db.prepare(`

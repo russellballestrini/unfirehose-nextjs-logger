@@ -110,10 +110,12 @@ describe('GET', () => {
 });
 
 describe('POST', () => {
-  it('refuses an action it does not have', async () => {
-    const res = await post({ action: 'rm -rf' });
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toBe('Unknown action');
+  it('refuses an action it does not have, including Object.prototype keys', async () => {
+    for (const action of ['rm -rf', 'toString', 'constructor', '__proto__', 'valueOf']) {
+      const res = await post({ action });
+      expect(res.status, action).toBe(400);
+      expect((await res.json()).error).toBe('Unknown action');
+    }
     expect(sent).toEqual([]);
   });
 
@@ -182,6 +184,19 @@ describe('every action', () => {
       expect(sent, action).toEqual([]);
     }
     expect((await call({ action: 'session-exec', sessionId: 's1' })).status).toBe(400);
+  });
+
+  it('rejects path-traversal or malformed sessionId and serviceId values', async () => {
+    for (const bad of ['../keys/self', 'a/b', 'a?b=1', 'a b']) {
+      expect((await call({ action: 'kill-session', sessionId: bad })).status, bad).toBe(400);
+      expect((await call({ action: 'session-exec', sessionId: bad, command: 'ls' })).status, bad).toBe(400);
+      expect((await call({ action: 'destroy-service', serviceId: bad })).status, bad).toBe(400);
+      expect((await call({ action: 'service-info', serviceId: bad })).status, bad).toBe(400);
+      expect((await call({ action: 'service-logs', serviceId: bad })).status, bad).toBe(400);
+      expect((await call({ action: 'service-wake', serviceId: bad })).status, bad).toBe(400);
+      expect((await call({ action: 'service-redeploy', serviceId: bad })).status, bad).toBe(400);
+    }
+    expect(sent).toEqual([]);
   });
 
   it('runs one-shot code through /execute', async () => {

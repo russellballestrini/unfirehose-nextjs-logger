@@ -5,6 +5,7 @@ import { readEnergyAttribution } from '@unturf/unfirehose/energy-attribution';
 import { Timing } from '@/lib/timing';
 import { hasAny } from '@/lib/ever';
 import { rollupTimeline, decimatePeaks, distinctHostnames } from '@/lib/mesh-history';
+import { clampInt } from '@/lib/security';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -18,7 +19,7 @@ import { rollupTimeline, decimatePeaks, distinctHostnames } from '@/lib/mesh-his
 
 export async function GET(req: NextRequest) {
   const t = new Timing();
-  const hours = parseInt(req.nextUrl.searchParams.get('hours') ?? '24');
+  const hours = clampInt(req.nextUrl.searchParams.get('hours'), 24, 1, 24 * 365 * 5);
   const hostname = req.nextUrl.searchParams.get('hostname') ?? 'all';
   const db = getDb();
   t.mark('db_open');
@@ -83,8 +84,7 @@ export async function GET(req: NextRequest) {
   // says it does not need it. Downsampling alone takes 24h from 7.97 MB to
   // 892 KB; asking for one hostname takes it further.
   const wantNodes = req.nextUrl.searchParams.get('nodes') !== '0';
-  const points = Math.max(50, Math.min(5000,
-    parseInt(req.nextUrl.searchParams.get('points') ?? '600', 10) || 600));
+  const points = clampInt(req.nextUrl.searchParams.get('points'), 600, 50, 5000);
 
   let series = decimatePeaks(timeline, points);
   if (!wantNodes) {

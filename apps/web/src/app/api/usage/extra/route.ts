@@ -2,14 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { setSetting, getSetting } from '@unturf/unfirehose/db/ingest';
 import { resolveExtraUsage } from '@/lib/extra-usage';
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-};
-
 export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: CORS });
+  return new NextResponse(null, { status: 204 });
 }
 
 export async function GET() {
@@ -21,7 +15,7 @@ export async function GET() {
     extraBalance:   getSetting('extra_usage_balance')   ?? null,
     extraResetDate: getSetting('extra_usage_reset_date') ?? null,
     extraUpdatedAt: getSetting('extra_usage_updated_at') ?? null,
-  }), { headers: CORS });
+  }));
 }
 
 export async function POST(req: NextRequest) {
@@ -34,5 +28,5 @@ export async function POST(req: NextRequest) {
   if (resetDate !== undefined) setSetting('extra_usage_reset_date', String(resetDate));
   setSetting('extra_usage_updated_at', new Date().toISOString());
 
-  return NextResponse.json({ ok: true }, { headers: CORS });
+  return NextResponse.json({ ok: true });
 }

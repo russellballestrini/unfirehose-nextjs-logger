@@ -18,13 +18,25 @@ vi.mock('@unturf/unfirehose/db/ingest', () => ({ getSetting: (k: string) => sett
 /** What the route sent down the socket, in order. */
 let frames: Array<string | Buffer>;
 let readyState: number;
+let sockets: FakeSocket[] = [];
 
 class FakeSocket {
   static OPEN = 1; static CONNECTING = 0; static CLOSED = 3;
   readyState = readyState;
+  closed = false;
+  handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  constructor() { sockets.push(this); }
   send(data: string | Buffer) { frames.push(data); }
   once(ev: string, cb: (e?: unknown) => void) { if (ev === 'open' && this.readyState === 1) cb(); }
-  on() {} close() {} removeAllListeners() {}
+  on(ev: string, cb: (...args: unknown[]) => void) {
+    if (!this.handlers.has(ev)) this.handlers.set(ev, []);
+    this.handlers.get(ev)!.push(cb);
+  }
+  emit(ev: string, ...args: unknown[]) {
+    for (const cb of this.handlers.get(ev) ?? []) cb(...args);
+  }
+  close() { this.closed = true; this.readyState = FakeSocket.CLOSED; }
+  removeAllListeners() {}
 }
 vi.mock('ws', () => ({ default: Object.assign(FakeSocket, { OPEN: 1, CONNECTING: 0, CLOSED: 3 }) }));
 
@@ -34,7 +46,7 @@ let fetched: string[];
 let sessions: unknown[];
 
 beforeEach(() => {
-  frames = []; fetched = []; readyState = 1;
+  frames = []; fetched = []; readyState = 1; sockets = [];
   sessions = [];
   for (const k of Object.keys(settings)) delete settings[k];
   settings.unsandbox_public_key = 'pk_test';
@@ -225,5 +237,31 @@ describe('GET /api/unsandbox/shell', () => {
     const res = await get('session_id=sess-plain');
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/event-stream');
+    await (res.body as ReadableStream<Uint8Array>).cancel();
+  });
+
+  it('keeps other viewers alive when one cancels, and closes the idle socket when the last viewer leaves', async () => {
+    const res1 = await get('session_id=sess-shared');
+    const res2 = await get('session_id=sess-shared');
+    const r1 = (res1.body as ReadableStream<Uint8Array>).getReader();
+    const r2 = (res2.body as ReadableStream<Uint8Array>).getReader();
+
+    // Wait a tick for async start() to attach listeners and open the socket
+    await new Promise((r) => setTimeout(r, 10));
+    const ws = sockets.at(-1)!;
+    expect(ws.closed).toBe(false);
+
+    // Cancelling viewer 1 must NOT wipe viewer 2 or close the socket
+    await r1.cancel();
+    expect(ws.closed).toBe(false);
+
+    // Viewer 2 still receives messages from the shared socket
+    ws.emit('message', Buffer.from('hello'), true);
+    const chunk = await r2.read();
+    expect(new TextDecoder().decode(chunk.value)).toContain(Buffer.from('hello').toString('base64'));
+
+    // Cancelling the last viewer closes the idle socket
+    await r2.cancel();
+    expect(ws.closed).toBe(true);
   });
 });

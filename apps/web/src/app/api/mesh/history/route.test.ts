@@ -163,4 +163,14 @@ describe('GET /api/mesh/history', () => {
     const body = await (await get('hours=24')).json();
     expect(body.hostnames).toEqual(['neoblanka']);
   });
+
+  it('clamps invalid or overflowing hours without throwing RangeError', async () => {
+    for (const q of ['hours=abc', 'hours=NaN', 'hours=999999999999999', 'hours=-100', 'hours=1e30']) {
+      const res = await get(q);
+      expect(res.status, q).toBe(200);
+      const body = await res.json();
+      expect(body.hours).toBeGreaterThanOrEqual(1);
+      expect(body.hours).toBeLessThanOrEqual(24 * 365 * 5);
+    }
+  });
 });

@@ -153,6 +153,15 @@ describe('POST /api/lan', () => {
       method: 'POST', body: JSON.stringify({ lan: true, understood: true }), headers: { origin: 'http://evil.example', host: 'localhost:3000' },
     }));
     expect(oldBrowser.status).toBe(403);
+    const rebound = await POST(new Request('http://localhost:3000/api/lan', {
+      method: 'POST', body: JSON.stringify({ lan: true, understood: true }),
+      headers: { origin: 'http://evil.example:3000', host: 'evil.example:3000', 'sec-fetch-site': 'same-origin' },
+    }));
+    expect(rebound.status).toBe(403);
+    const badHost = await POST(new Request('http://localhost:3000/api/lan', {
+      method: 'POST', body: JSON.stringify({ lan: false }), headers: { host: 'localhost/bad' },
+    }));
+    expect(badHost.status).toBe(403);
     expect(fs.existsSync(path.join(dataDir, 'web-bind.json'))).toBe(false);
   });
 

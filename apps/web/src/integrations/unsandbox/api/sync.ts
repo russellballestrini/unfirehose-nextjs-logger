@@ -1,16 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { writeFile, mkdir, unlink, readdir, stat } from 'fs/promises';
+import { writeFile, mkdir, unlink } from 'fs/promises';
+import { randomBytes } from 'crypto';
 import path from 'path';
 import { homedir } from 'os';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { getSetting, setSetting } from '@unturf/unfirehose/db/ingest';
+import { isSafeId } from '@/lib/security';
 import { authHeaders } from '../auth';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 const API_BASE = 'https://api.unsandbox.com';
-
-
 
 /**
  * Build a delta-aware sync script.
@@ -112,28 +112,76 @@ async function execOnService(
   return { ok: false, error: `Job ${jobId} timed out` };
 }
 
+function isAllowedTarEntry(entry: string): boolean {
+  if (!entry || entry.startsWith('/') || entry.startsWith('\\') || entry.startsWith('-') || entry.includes('\0')) {
+    return false;
+  }
+  const parts = entry.replace(/\/+$/, '').split('/');
+  if (parts.some((p) => p === '..' || p === '.' || p === '')) return false;
+  if (entry.endsWith('/')) return true;
+  return entry.endsWith('.jsonl') || /(?:^|\/)sessions-index\.json$/.test(entry);
+}
+
 /**
- * Extract a tar artifact into the local claude projects directory.
+ * Validate tar contents before extraction to block Tar Slip, symlinks,
+ * hardlinks, absolute paths, and non-transcript files.
+ */
+function validateTarArchive(tmpTar: string): number {
+  const verbose = execFileSync('tar', ['-tvzf', tmpTar], { encoding: 'utf-8', timeout: 15000 });
+  for (const line of verbose.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const typeChar = trimmed[0];
+    if (typeChar !== '-' && typeChar !== 'd') {
+      throw new Error(`Unsafe tar entry type: ${typeChar}`);
+    }
+  }
+
+  const listing = execFileSync('tar', ['-tzf', tmpTar], { encoding: 'utf-8', timeout: 15000 });
+  let fileCount = 0;
+  for (const rawLine of listing.split('\n')) {
+    const entry = rawLine.trim();
+    if (!entry) continue;
+    if (!isAllowedTarEntry(entry)) {
+      throw new Error(`Disallowed tar entry: ${entry}`);
+    }
+    if (!entry.endsWith('/')) fileCount++;
+  }
+  return fileCount;
+}
+
+/**
+ * Extract a validated tar artifact into the local claude projects directory.
  */
 async function extractArtifact(serviceId: string, tarB64: string): Promise<{ files: number; bytes: number }> {
+  if (!isSafeId(serviceId)) throw new Error('Invalid serviceId');
   const tarBuffer = Buffer.from(tarB64, 'base64');
   const destDir = path.join(homedir(), '.claude', 'projects');
-  const tmpTar = path.join(homedir(), '.unfirehose', `unsandbox-sync-${serviceId}.tar.gz`);
+  const tmpDir = path.join(homedir(), '.unfirehose');
+  const tmpTar = path.join(tmpDir, `unsandbox-sync-${serviceId}-${randomBytes(4).toString('hex')}.tar.gz`);
 
-  await mkdir(path.dirname(tmpTar), { recursive: true });
+  await mkdir(tmpDir, { recursive: true, mode: 0o700 });
   await mkdir(destDir, { recursive: true });
   await writeFile(tmpTar, tarBuffer, { mode: 0o600 });
 
-  // Extract — tar preserves the projects/ structure
-  execSync(`tar xzf "${tmpTar}" -C "${destDir}" --strip-components=1 2>/dev/null || true`, {
-    timeout: 30000,
-  });
-
-  // Cleanup — zero then remove
-  await writeFile(tmpTar, '', { mode: 0o600 });
-  await unlink(tmpTar).catch(() => {});
-
-  return { files: 0, bytes: tarBuffer.length };
+  try {
+    const files = validateTarArchive(tmpTar);
+    execFileSync(
+      'tar',
+      [
+        '-xzf', tmpTar,
+        '-C', destDir,
+        '--strip-components=1',
+        '--no-same-owner',
+        '--no-same-permissions',
+      ],
+      { timeout: 30000 },
+    );
+    return { files, bytes: tarBuffer.length };
+  } finally {
+    await writeFile(tmpTar, '', { mode: 0o600 }).catch(() => {});
+    await unlink(tmpTar).catch(() => {});
+  }
 }
 
 /**
@@ -157,7 +205,10 @@ export async function POST(request: NextRequest) {
   // Determine which services to sync
   let serviceIds: string[] = [];
 
-  if (body.serviceId) {
+  if (body.serviceId !== undefined) {
+    if (!isSafeId(body.serviceId)) {
+      return NextResponse.json({ error: 'Invalid serviceId' }, { status: 400 });
+    }
     serviceIds = [body.serviceId];
   } else if (body.all) {
     // Fetch all running services
@@ -167,7 +218,7 @@ export async function POST(request: NextRequest) {
       const res = await fetch(`${API_BASE}${svcPath}`, { headers: h, signal: AbortSignal.timeout(10000) });
       const data = await res.json();
       serviceIds = (data.services ?? data ?? [])
-        .filter((svc: any) => svc.status === 'running')
+        .filter((svc: any) => svc.status === 'running' && isSafeId(svc.id))
         .map((svc: any) => svc.id);
     } catch (err) {
       return NextResponse.json({ error: `Failed to list services: ${err}` }, { status: 500 });
@@ -209,7 +260,7 @@ export async function POST(request: NextRequest) {
     // Extract artifact if present
     const artifacts: any[] = result.artifacts ?? [];
     const tarArtifact = artifacts.find((a: any) =>
-      a.filename === 'claude-sessions.tar.gz' || artifacts.length === 1
+      a.filename === 'claude-sessions.tar.gz' || artifacts.length === 1,
     );
 
     if (tarArtifact?.data) {

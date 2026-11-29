@@ -4,6 +4,7 @@ import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 import { createInterface } from 'readline';
 import { extractText, extractTools, extractToolResults, extractReasoningInfo, entryRole } from '@unturf/unfirehose/stream-blocks';
+import { clampInt, isValidHost, shellQuote } from '@/lib/security';
 
 /**
  * The tail of one harness session's JSONL, as readable lines.
@@ -32,9 +33,14 @@ import { extractText, extractTools, extractToolResults, extractReasoningInfo, en
  * ~/.<harness>/unfirehose/<slug>/), which is exactly the shape the probe
  * emits. This keeps the endpoint from being turned into read-any-file.
  */
+const SAFE_SESSION_PATH_CHARS_RE = /^[A-Za-z0-9_./:-]+$/;
+const HARNESS_SESSION_PATH_RE =
+  /^\/(?:[A-Za-z0-9_.-]+\/)*\.[A-Za-z0-9_-]+\/(?:projects|unfirehose)\/[A-Za-z0-9_.:-]+\/[A-Za-z0-9_.:-]+\.jsonl$/;
+
 function isSessionPath(p: string): boolean {
-  if (!p.endsWith('.jsonl') || p.includes('..') || p.includes('\0')) return false;
-  return /\/\.[^/]+\/(?:projects|unfirehose)\/[^/]+\/[^/]+\.jsonl$/.test(p);
+  if (!p.startsWith('/') || !p.endsWith('.jsonl') || p.includes('..') || p.includes('\0')) return false;
+  if (!SAFE_SESSION_PATH_CHARS_RE.test(p)) return false;
+  return HARNESS_SESSION_PATH_RE.test(p);
 }
 
 /** One JSONL entry as a compact, readable line — role, then its text/tools. */
@@ -88,7 +94,14 @@ function tailRemote(host: string, filePath: string, lines: number): Promise<stri
   return new Promise((resolve) => {
     execFile(
       'ssh',
-      ['-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no', '-o', 'BatchMode=yes', host, 'tail', '-n', String(lines * 2), '--', filePath],
+      [
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-o', 'BatchMode=yes',
+        '--',
+        host,
+        `tail -n ${lines * 2} -- ${shellQuote(filePath)}`,
+      ],
       { timeout: 10000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf-8' },
       (_err, stdout) => {
         const rendered: string[] = [];
@@ -119,12 +132,12 @@ async function snapshot(host: string | undefined, filePath: string, lines: numbe
 export async function GET(request: NextRequest) {
   const filePath = request.nextUrl.searchParams.get('path');
   const host = request.nextUrl.searchParams.get('host') ?? undefined;
-  const lines = Math.min(200, Math.max(5, parseInt(request.nextUrl.searchParams.get('lines') ?? '40') || 40));
+  const lines = clampInt(request.nextUrl.searchParams.get('lines'), 40, 5, 200);
 
   if (!filePath || !isSessionPath(filePath)) {
     return new Response('Invalid session path', { status: 400 });
   }
-  if (host && !/^[a-zA-Z0-9._-]+$/.test(host)) {
+  if (host && host !== 'localhost' && !isValidHost(host)) {
     return new Response('Invalid host', { status: 400 });
   }
 

@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
 import WebSocket from 'ws';
+import { clampInt, isSafeId } from '@/lib/security';
 import { authHeaders } from '../auth';
 
 const API_BASE = 'https://api.unsandbox.com';
@@ -9,9 +10,7 @@ const WSS_BASE = 'wss://api.unsandbox.com';
 // Service IDs start with 'unsb-service-'
 const IS_SERVICE_RE = /^unsb-service-/;
 
-
-
-// Global map: session_id → WebSocket  (lives for the lifetime of the Node process)
+// Global map: session_id → WebSocket (lives while listeners are attached)
 const shells = new Map<string, WebSocket>();
 // Listeners registered by SSE connections
 const listeners = new Map<string, Set<(data: string) => void>>();
@@ -21,9 +20,30 @@ function getListeners(sessionId: string): Set<(data: string) => void> {
   return listeners.get(sessionId)!;
 }
 
+function closeIdleShell(sessionId: string): void {
+  const remaining = listeners.get(sessionId);
+  if (remaining && remaining.size > 0) return;
+  const ws = shells.get(sessionId);
+  if (!ws) return;
+  shells.delete(sessionId);
+  try {
+    ws.close();
+  } catch { /* already closed */ }
+}
+
+function detachListener(sessionId: string, fn: (data: string) => void): void {
+  const set = listeners.get(sessionId);
+  if (!set) return;
+  set.delete(fn);
+  if (set.size === 0) {
+    listeners.delete(sessionId);
+    closeIdleShell(sessionId);
+  }
+}
+
 // Check service state before connecting — returns error string or null if OK
 async function checkServiceState(sessionId: string, publicKey: string, secretKey: string): Promise<{ error: string; state: string } | null> {
-  if (!IS_SERVICE_RE.test(sessionId)) return null; // not a service, skip check
+  if (!IS_SERVICE_RE.test(sessionId)) return null;
 
   try {
     const hdrs = authHeaders(publicKey, secretKey, 'GET', `/services/${sessionId}`);
@@ -32,7 +52,7 @@ async function checkServiceState(sessionId: string, publicKey: string, secretKey
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svc: any = await res.json();
     const state = svc.state ?? svc.status ?? 'unknown';
-    if (state === 'running') return null; // all good
+    if (state === 'running') return null;
     if (state === 'frozen' || state === 'sleeping') {
       return { error: `Service is ${state}. Wake it first.`, state };
     }
@@ -41,24 +61,20 @@ async function checkServiceState(sessionId: string, publicKey: string, secretKey
     }
     return { error: `Service state: ${state}`, state };
   } catch {
-    return null; // can't check, proceed anyway
+    return null;
   }
 }
 
-// Find the session ID for a service — the portal uses service ID directly as session ID,
-// but also checks svc: prefix and service_id field (matching portal's connectToService logic)
+// Find the session ID for a service
 async function resolveSessionId(serviceId: string, publicKey: string, secretKey: string): Promise<string> {
-  if (!IS_SERVICE_RE.test(serviceId)) return serviceId; // already a session ID
+  if (!IS_SERVICE_RE.test(serviceId)) return serviceId;
 
-  // Portal pattern: session ID = service ID
-  // Verify by checking sessions list
   try {
     const hdrs = authHeaders(publicKey, secretKey, 'GET', '/sessions');
     const res = await fetch(`${API_BASE}/sessions`, { headers: hdrs, signal: AbortSignal.timeout(10000) });
     if (res.ok) {
       const data = await res.json();
       const sessions = data.sessions ?? data;
-      // Match portal's connectToService logic
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const match = sessions.find((s: any) => {
         const sid = s.session_id || s.id;
@@ -68,53 +84,46 @@ async function resolveSessionId(serviceId: string, publicKey: string, secretKey:
     }
   } catch { /* fall through */ }
 
-  // Default: use service ID as session ID (portal convention)
   return serviceId;
 }
 
 function connectShell(sessionId: string, publicKey: string, secretKey: string): WebSocket {
   const existing = shells.get(sessionId);
-  if (existing && existing.readyState === WebSocket.OPEN) return existing;
-  if (existing && existing.readyState === WebSocket.CONNECTING) return existing;
+  if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+    return existing;
+  }
 
-  const path = `/sessions/${sessionId}/shell`;
-  const hdrs = authHeaders(publicKey, secretKey, 'GET', path);
-
-  const ws = new WebSocket(`${WSS_BASE}${path}`, {
-    headers: hdrs,
-  });
+  const wsPath = `/sessions/${sessionId}/shell`;
+  const hdrs = authHeaders(publicKey, secretKey, 'GET', wsPath);
+  const ws = new WebSocket(`${WSS_BASE}${wsPath}`, { headers: hdrs });
 
   shells.set(sessionId, ws);
 
   ws.on('message', (data: Buffer | string, isBinary: boolean) => {
-    const set = getListeners(sessionId);
-    if (!set.size) return;
-    let out: string;
-    if (isBinary) {
-      // Raw terminal output — base64-encode for SSE transport
-      out = JSON.stringify({ type: 'output', data: (data as Buffer).toString('base64') });
-    } else {
-      // Control message (resize ack, exit, detached)
-      out = JSON.stringify({ type: 'control', data: data.toString() });
-    }
-    set.forEach(fn => fn(out));
+    const set = listeners.get(sessionId);
+    if (!set?.size) return;
+    const out = isBinary
+      ? JSON.stringify({ type: 'output', data: (data as Buffer).toString('base64') })
+      : JSON.stringify({ type: 'control', data: data.toString() });
+    set.forEach((fn) => fn(out));
   });
 
   ws.on('close', () => {
-    shells.delete(sessionId);
-    const set = getListeners(sessionId);
+    if (shells.get(sessionId) === ws) shells.delete(sessionId);
+    const set = listeners.get(sessionId);
+    if (!set?.size) return;
     const msg = JSON.stringify({ type: 'close' });
-    set.forEach(fn => fn(msg));
+    set.forEach((fn) => fn(msg));
   });
 
   ws.on('error', (err: Error) => {
-    shells.delete(sessionId);
-    const set = getListeners(sessionId);
+    if (shells.get(sessionId) === ws) shells.delete(sessionId);
+    const set = listeners.get(sessionId);
+    if (!set?.size) return;
     const msg = JSON.stringify({ type: 'error', data: err.message });
-    set.forEach(fn => fn(msg));
+    set.forEach((fn) => fn(msg));
   });
 
-  // Send initial resize on fresh connect
   ws.on('open', () => {
     ws.send(JSON.stringify({ type: 'resize', cols: 220, rows: 50 }));
   });
@@ -122,10 +131,10 @@ function connectShell(sessionId: string, publicKey: string, secretKey: string): 
   return ws;
 }
 
-// GET /api/unsandbox/shell?session_id=xxx  — SSE stream of shell output
+// GET /api/unsandbox/shell?session_id=xxx — SSE stream of shell output
 export async function GET(request: NextRequest) {
   const sessionId = request.nextUrl.searchParams.get('session_id');
-  if (!sessionId || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+  if (!isSafeId(sessionId)) {
     return Response.json({ error: 'session_id required' }, { status: 400 });
   }
 
@@ -137,113 +146,112 @@ export async function GET(request: NextRequest) {
 
   const encoder = new TextEncoder();
   let alive = true;
+  let cleaned = false;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let recheckTimer: ReturnType<typeof setInterval> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let attachedSend: ((data: string) => void) | null = null;
+  let attachedResolvedId: string | null = null;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
 
-  const stream = new ReadableStream({
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    alive = false;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (recheckTimer) { clearInterval(recheckTimer); recheckTimer = null; }
+    if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+    if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
+    if (attachedSend) {
+      const fn = attachedSend;
+      attachedSend = null;
+      detachListener(sessionId, fn);
+      if (attachedResolvedId && attachedResolvedId !== sessionId) {
+        detachListener(attachedResolvedId, fn);
+      }
+    }
+    if (streamController) {
+      const ctrl = streamController;
+      streamController = null;
+      try { ctrl.close(); } catch { /* already closed */ }
+    }
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      streamController = controller;
+      request.signal?.addEventListener('abort', cleanup, { once: true });
+
       const send = (data: string) => {
         if (!alive) return;
         try {
           controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-        } catch { alive = false; }
+        } catch {
+          cleanup();
+        }
       };
 
-      // For services: check state before connecting WebSocket
       const stateErr = await checkServiceState(sessionId, publicKey, secretKey);
+      if (!alive) return;
       if (stateErr) {
         send(JSON.stringify({ type: 'service_state', data: stateErr.error, state: stateErr.state }));
-        // Don't close — let the client decide (it may poll for state changes)
-        // Keep alive with pings so client can reconnect when service wakes
-        const pingTimer = setInterval(() => {
-          if (!alive) { clearInterval(pingTimer); return; }
-          try { controller.enqueue(encoder.encode(': ping\n\n')); } catch { alive = false; clearInterval(pingTimer); }
+        pingTimer = setInterval(() => {
+          if (!alive) { cleanup(); return; }
+          try { controller.enqueue(encoder.encode(': ping\n\n')); } catch { cleanup(); }
         }, 5000);
-        // Re-check state every 10s — auto-connect when service comes up
-        const recheckTimer = setInterval(async () => {
-          if (!alive) { clearInterval(recheckTimer); clearInterval(pingTimer); return; }
+        recheckTimer = setInterval(async () => {
+          if (!alive) { cleanup(); return; }
           const recheck = await checkServiceState(sessionId, publicKey, secretKey);
-          if (!recheck) {
-            // Service is now running — notify client to reconnect
-            clearInterval(recheckTimer);
-            clearInterval(pingTimer);
+          if (!recheck && alive) {
             send(JSON.stringify({ type: 'service_state', data: 'Service is now running', state: 'running' }));
-            try { controller.close(); } catch {}
+            cleanup();
           }
         }, 10000);
-        request.signal.addEventListener('abort', () => {
-          alive = false;
-          clearInterval(pingTimer);
-          clearInterval(recheckTimer);
-          try { controller.close(); } catch {};
-        });
         return;
       }
 
-      // Resolve the actual session ID for this service
       const resolvedId = await resolveSessionId(sessionId, publicKey, secretKey);
+      if (!alive) return;
 
-      // Register listener under the original ID (what the client knows)
-      const set = getListeners(sessionId);
-      set.add(send);
+      attachedSend = send;
+      attachedResolvedId = resolvedId;
 
-      // Connect (or reuse existing) WS — use the resolved session ID
+      getListeners(sessionId).add(send);
+      if (resolvedId !== sessionId) {
+        getListeners(resolvedId).add(send);
+      }
+
       let ws: WebSocket;
       try {
         ws = connectShell(resolvedId, publicKey, secretKey);
       } catch (err) {
         send(JSON.stringify({ type: 'error', data: String(err) }));
-        controller.close();
+        cleanup();
         return;
       }
 
-      // If resolved ID differs from sessionId, also listen on resolved ID
-      if (resolvedId !== sessionId) {
-        const resolvedSet = getListeners(resolvedId);
-        resolvedSet.add(send);
-      }
-
-      // Wake the shell prompt every time a viewer connects (handles both fresh WS
-      // and reused WS where ws.on('open') never fires again)
       const wakePrompt = () => {
+        if (!alive) return;
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(Buffer.from('\r'));
         } else {
-          ws.once('open', () => setTimeout(() => ws.send(Buffer.from('\r')), 150));
+          ws.once('open', () => {
+            if (alive) setTimeout(() => { if (alive && ws.readyState === WebSocket.OPEN) ws.send(Buffer.from('\r')); }, 150);
+          });
         }
       };
-      // Delay slightly so xterm has time to initialize before output arrives
-      setTimeout(wakePrompt, 300);
+      wakeTimer = setTimeout(wakePrompt, 300);
 
-      // Keepalive ping every 15s
-      const pingTimer = setInterval(() => {
-        if (!alive) { clearInterval(pingTimer); return; }
-        try { controller.enqueue(encoder.encode(': ping\n\n')); } catch { alive = false; clearInterval(pingTimer); }
+      pingTimer = setInterval(() => {
+        if (!alive) { cleanup(); return; }
+        try { controller.enqueue(encoder.encode(': ping\n\n')); } catch { cleanup(); }
       }, 15000);
 
-      // Max 30 min session
-      const maxTimer = setTimeout(() => {
-        alive = false;
-        clearInterval(pingTimer);
-        set.delete(send);
-        try { controller.close(); } catch {}
-      }, 30 * 60 * 1000);
-
-      // Cleanup on cancel
-      request.signal.addEventListener('abort', () => {
-        alive = false;
-        clearInterval(pingTimer);
-        clearTimeout(maxTimer);
-        set.delete(send);
-        if (resolvedId !== sessionId) {
-          const resolvedSet = listeners.get(resolvedId);
-          if (resolvedSet) resolvedSet.delete(send);
-        }
-        try { controller.close(); } catch {}
-      });
+      maxTimer = setTimeout(cleanup, 30 * 60 * 1000);
     },
     cancel() {
-      alive = false;
-      const set = listeners.get(sessionId);
-      if (set) set.clear();
+      cleanup();
     },
   });
 
@@ -256,6 +264,15 @@ export async function GET(request: NextRequest) {
   });
 }
 
+const SPECIAL_MAP: Record<string, string> = {
+  Enter: '\r', Escape: '\x1b', Tab: '\t', BSpace: '\x7f', DC: '\x1b[3~',
+  Up: '\x1b[A', Down: '\x1b[B', Left: '\x1b[D', Right: '\x1b[C',
+  Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
+  'C-c': '\x03', 'C-d': '\x04', 'C-z': '\x1a', 'C-l': '\x0c', 'C-a': '\x01',
+  'C-e': '\x05', 'C-k': '\x0b', 'C-u': '\x15', 'C-w': '\x17', 'C-r': '\x12',
+  'C-p': '\x10', 'C-n': '\x0e', 'C-b': '\x02', 'C-f': '\x06',
+};
+
 // POST /api/unsandbox/shell — send keys or resize
 export async function POST(request: NextRequest) {
   const publicKey = getSetting('unsandbox_public_key');
@@ -267,11 +284,10 @@ export async function POST(request: NextRequest) {
   const body = await request.json();
   const { session_id, keys, special, action, cols, rows } = body;
 
-  if (!session_id || typeof session_id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(session_id)) {
+  if (!isSafeId(session_id)) {
     return Response.json({ error: 'session_id required' }, { status: 400 });
   }
 
-  // Resolve service ID → session ID if needed
   const resolvedId = IS_SERVICE_RE.test(session_id)
     ? await resolveSessionId(session_id, publicKey, secretKey)
     : session_id;
@@ -298,26 +314,22 @@ export async function POST(request: NextRequest) {
   }
 
   if (action === 'resize') {
-    if (typeof cols !== 'number' || typeof rows !== 'number') {
+    if (typeof cols !== 'number' || typeof rows !== 'number' || !Number.isFinite(cols) || !Number.isFinite(rows)) {
       return Response.json({ error: 'cols and rows required' }, { status: 400 });
     }
-    ws.send(JSON.stringify({ type: 'resize', cols: Math.min(Math.max(cols, 40), 500), rows: Math.min(Math.max(rows, 10), 200) }));
+    ws.send(JSON.stringify({
+      type: 'resize',
+      cols: clampInt(cols, 80, 40, 500),
+      rows: clampInt(rows, 24, 10, 200),
+    }));
     return Response.json({ ok: true });
   }
 
-  const SPECIAL_MAP: Record<string, string> = {
-    Enter: '\r', Escape: '\x1b', Tab: '\t', BSpace: '\x7f', DC: '\x1b[3~',
-    Up: '\x1b[A', Down: '\x1b[B', Left: '\x1b[D', Right: '\x1b[C',
-    Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
-    'C-c': '\x03', 'C-d': '\x04', 'C-z': '\x1a', 'C-l': '\x0c', 'C-a': '\x01',
-    'C-e': '\x05', 'C-k': '\x0b', 'C-u': '\x15', 'C-w': '\x17', 'C-r': '\x12',
-    'C-p': '\x10', 'C-n': '\x0e', 'C-b': '\x02', 'C-f': '\x06',
-  };
-
   if (special && typeof special === 'string') {
-    const seq = SPECIAL_MAP[special];
-    if (!seq) return Response.json({ error: 'key not allowed' }, { status: 400 });
-    ws.send(Buffer.from(seq, 'binary'));
+    if (!Object.hasOwn(SPECIAL_MAP, special)) {
+      return Response.json({ error: 'key not allowed' }, { status: 400 });
+    }
+    ws.send(Buffer.from(SPECIAL_MAP[special], 'binary'));
   } else if (keys && typeof keys === 'string') {
     if (keys.length > 4096) return Response.json({ error: 'input too long' }, { status: 400 });
     ws.send(Buffer.from(keys, 'utf-8'));
@@ -328,7 +340,6 @@ export async function POST(request: NextRequest) {
   return Response.json({ ok: true });
 }
 
-// GET /api/unsandbox/shell/sessions — list active unsandbox sessions
 export async function HEAD(request: NextRequest) {
   void request;
   return Response.json({ ok: true });

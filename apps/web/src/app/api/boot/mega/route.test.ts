@@ -42,7 +42,7 @@ vi.mock('fs/promises', () => ({
     if (!dirs.has(String(p))) throw new Error('ENOENT');
     return { isDirectory: () => true };
   },
-  writeFile: async () => {}, unlink: async () => {},
+  mkdir: async () => {}, writeFile: async () => {}, unlink: async () => {},
 }));
 
 const { POST, GET, DELETE } = await import('./route');
@@ -123,8 +123,11 @@ describe('POST — launching', () => {
     expect(body.launched).toBe(2);
   });
 
-  it('honours a cap on how many agents to start at once', async () => {
+  it('honours a cap on how many agents to start at once and clamps extreme values', async () => {
     expect((await (await post({ maxAgents: 1 })).json()).total).toBe(1);
+    expect((await (await post({ maxAgents: -5 })).json()).total).toBe(1);
+    expect((await (await post({ maxAgents: 9999 })).json()).total).toBe(2);
+    expect((await (await post({ maxAgents: 'not-a-number' })).json()).total).toBe(2);
   });
 
   it('tells the agent which todos are its own, by id', async () => {

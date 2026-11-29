@@ -7,6 +7,7 @@ import {
   supportsModelSelection,
   type HarnessModel,
 } from '@unturf/unfirehose/harness-models';
+import { isValidHost } from '@/lib/security';
 
 export const dynamic = 'force-dynamic';
 
@@ -63,8 +64,9 @@ async function listRemote(harness: string, host: string): Promise<HarnessModel[]
     'ssh',
     [
       '-o', 'ConnectTimeout=5',
-      '-o', 'StrictHostKeyChecking=no',
+      '-o', 'StrictHostKeyChecking=accept-new',
       '-o', 'BatchMode=yes',
+      '--',
       host,
       `export PATH="$HOME/.local/bin:$PATH"; ${script}`,
     ],
@@ -87,6 +89,9 @@ export async function GET(req: NextRequest) {
 
   if (!harness) {
     return NextResponse.json({ error: 'harness required' }, { status: 400 });
+  }
+  if (host && !isLocalHost(host) && !isValidHost(host)) {
+    return NextResponse.json({ error: 'Invalid host' }, { status: 400 });
   }
 
   // Harnesses we cannot enumerate still report whether they take a model, so

@@ -30,8 +30,12 @@ const db = {
 };
 vi.mock('@unturf/unfirehose/db/schema', () => ({ getDb: () => db }));
 
-// No git, no network: every remote check finds nothing.
-vi.mock('child_process', () => ({ exec: (_c: string, _o: unknown, cb: (e: unknown, r: { stdout: string }) => void) => cb(null, { stdout: '' }) }));
+// Mock git remote -v via execFile; HTTP checks use fetch.
+let gitRemotesStdout = '';
+vi.mock('child_process', () => ({
+  execFile: (_c: string, _a: string[], _o: unknown, cb: (e: unknown, r: { stdout: string }) => void) =>
+    cb(null, { stdout: gitRemotesStdout }),
+}));
 
 const { GET } = await import('./route');
 const get = async () => (await GET()).json();
@@ -43,9 +47,10 @@ const folded = (name: string, over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(() => {
-  projectList = null; visRows = []; upserts.length = 0;
+  projectList = null; visRows = []; upserts.length = 0; gitRemotesStdout = '';
   // The route caches for five minutes; each test wants a fresh build.
   vi.resetModules();
+  vi.unstubAllGlobals();
 });
 
 describe('what the preview lists', () => {
@@ -111,5 +116,21 @@ describe('remote detection', () => {
     await GET();
     expect(upserts).toHaveLength(1);
     expect(upserts[0]).toEqual([1, 'private', 'no_remotes']);
+  });
+
+  it('uses native fetch instead of curl to detect public forge remotes', async () => {
+    gitRemotesStdout = 'origin\thttps://github.com/fox/alpha.git (fetch)\n';
+    const fetched: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      fetched.push(url);
+      return { status: 200 };
+    });
+    projectList = [folded('-home-fox-git-alpha')];
+    visRows = [{ id: 1, name: '-home-fox-git-alpha', path: '/home/fox/git/alpha', visibility: 'private', auto_detected: null, vis_updated_at: null }];
+    const { GET } = await import('./route');
+    const body = await (await GET()).json();
+    expect(fetched).toEqual(['https://api.github.com/repos/fox/alpha']);
+    expect(body.projects[0].visibility).toBe('public');
+    expect(upserts[0]).toEqual([1, 'private', 'public_repo:https://github.com/fox/alpha']);
   });
 });

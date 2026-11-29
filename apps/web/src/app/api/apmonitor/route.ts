@@ -5,6 +5,13 @@ import {
 } from '@unturf/unfirehose/apmonitor-adapter';
 import { discoverNodes } from '@unturf/unfirehose/mesh';
 import { getDb } from '@unturf/unfirehose/db/schema';
+import { isValidHost } from '@/lib/security';
+
+const SAFE_STATEFILE_PATH_RE = /^\/var\/tmp\/[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+
+function isAllowedStatefilePath(p: string): boolean {
+  return !p.includes('..') && SAFE_STATEFILE_PATH_RE.test(p);
+}
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -20,6 +27,19 @@ export async function GET(request: NextRequest) {
   const url = request.nextUrl;
   const hostParam = url.searchParams.get('host');
   const pathParam = url.searchParams.get('path') ?? undefined;
+
+  if (pathParam !== undefined && !isAllowedStatefilePath(pathParam)) {
+    return NextResponse.json({ error: 'Invalid statefile path' }, { status: 400 });
+  }
+
+  if (hostParam && hostParam !== 'localhost') {
+    if (!isValidHost(hostParam)) {
+      return NextResponse.json({ error: 'Invalid host' }, { status: 400 });
+    }
+    if (!discoverNodes().includes(hostParam)) {
+      return NextResponse.json({ error: `Unknown host: ${hostParam}` }, { status: 400 });
+    }
+  }
 
   // Check if user has configured a custom statefile path in settings
   let configuredPath = pathParam;

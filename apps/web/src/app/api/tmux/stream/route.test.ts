@@ -118,16 +118,44 @@ describe('GET — listing', () => {
     expect(body).toEqual({ windows: [], error: 'session not found' });
   });
 
-  it('reaches a remote host over ssh', async () => {
+  it('reaches a remote host over ssh with -- and quoted remote command', async () => {
     await get('host=cammy');
-    expect(ran[0]).toContain('ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no cammy tmux list-sessions');
+    expect(ran[0]).toContain("ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -- cammy tmux 'list-sessions'");
   });
 
   it('refuses a hostname that is not one', async () => {
-    // It goes onto a command line. A semicolon in it is a second command.
-    const body = await (await get('host=cammy;%20rm%20-rf%20/')).json();
-    expect(body.sessions).toEqual([]);
+    // It goes onto a command line. A semicolon or leading dash is not a hostname.
+    for (const h of ['cammy;%20rm%20-rf%20/', '-oProxyCommand=id']) {
+      const res = await get(`host=${h}`);
+      expect(res.status, h).toBe(400);
+      const body = await res.json();
+      expect(body.sessions).toEqual([]);
+    }
     expect(ran).toEqual([]);
+  });
+
+  it('refuses invalid session and window names on GET', async () => {
+    expect((await get('session=-bad&windows=1')).status).toBe(400);
+    expect((await get('session=demo;id&windows=1')).status).toBe(400);
+    expect((await get('session=demo&window=1;id')).status).toBe(400);
+    expect(ran).toEqual([]);
+  });
+
+  it('cleans up polling timers cleanly on cancel and abort', async () => {
+    vi.useFakeTimers();
+    const ac = new AbortController();
+    const res = await GET({
+      nextUrl: { searchParams: new URLSearchParams('session=demo') },
+      signal: ac.signal,
+    } as never);
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    const callsBefore = ran.length;
+    ac.abort();
+    await reader.cancel();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ran.length).toBe(callsBefore);
   });
 });
 
@@ -137,11 +165,19 @@ describe('POST — typing', () => {
     expect(ran).toEqual([]);
   });
 
-  it('refuses a session name that is not one', async () => {
-    for (const session of ['a b', '../etc', 'a;b', 'a:b']) {
-      expect((await post({ session, keys: 'ls' })).status).toBe(400);
+  it('refuses a session, window, or host name that is not valid', async () => {
+    for (const session of ['a b', '../etc', 'a;b', 'a:b', '-t']) {
+      expect((await post({ session, keys: 'ls' })).status, session).toBe(400);
     }
+    expect((await post({ session: 'demo', window: '1;id', keys: 'ls' })).status).toBe(400);
+    expect((await post({ session: 'demo', host: '-oProxyCommand=id', keys: 'ls' })).status).toBe(400);
     expect(ran).toEqual([]);
+  });
+
+  it('single-quotes remote send-keys arguments over ssh', async () => {
+    await post({ session: 'demo', host: 'cammy', keys: "echo 'hi'; $(id)" });
+    expect(ran[0]).toContain("ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -- cammy tmux 'send-keys'");
+    expect(ran[0]).toContain("'echo '\\''hi'\\''; $(id)'");
   });
 
   it('types into a session and hands back what the pane looks like after', async () => {

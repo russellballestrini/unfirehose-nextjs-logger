@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
+import { isSafeId, shellQuote } from '@/lib/security';
 import { authHeaders, UNSANDBOX_API_BASE } from './auth';
 
 /**
@@ -39,6 +40,12 @@ async function injectIntoUnsandbox(sessionId: string, safeName: string, buf: Buf
   if (!publicKey || !secretKey) throw new Error('No unsandbox keys configured');
 
   const targetPath = `/tmp/input/${safeName}`;
+  const qTarget = shellQuote(targetPath);
+
+  if (buf.length === 0) {
+    await unsandboxExec(publicKey, secretKey, sessionId, `mkdir -p /tmp/input && : > ${qTarget}`, 120000);
+    return targetPath;
+  }
 
   // Split into chunks (multiples of 3 bytes so base64 blocks are self-contained)
   const chunks: Buffer[] = [];
@@ -52,8 +59,8 @@ async function injectIntoUnsandbox(sessionId: string, safeName: string, buf: Buf
     // Heredoc: b64 content goes into request body (JSON), not a shell argument —
     // no shell argument length limit. base64 -d reads from heredoc stdin.
     const cmd = i === 0
-      ? `mkdir -p /tmp/input\nbase64 -d << 'UNSB_EOF' ${redirect} '${targetPath}'\n${b64}\nUNSB_EOF`
-      : `base64 -d << 'UNSB_EOF' ${redirect} '${targetPath}'\n${b64}\nUNSB_EOF`;
+      ? `mkdir -p /tmp/input\nbase64 -d << 'UNSB_EOF' ${redirect} ${qTarget}\n${b64}\nUNSB_EOF`
+      : `base64 -d << 'UNSB_EOF' ${redirect} ${qTarget}\n${b64}\nUNSB_EOF`;
     await unsandboxExec(publicKey, secretKey, sessionId, cmd, 120000);
   }
 
@@ -61,6 +68,9 @@ async function injectIntoUnsandbox(sessionId: string, safeName: string, buf: Buf
 }
 
 export async function uploadToUnsandbox(session: string, safeName: string, buf: Buffer): Promise<Response> {
+  if (!isSafeId(session)) {
+    return NextResponse.json({ error: 'Invalid session' }, { status: 400 });
+  }
   if (buf.byteLength > MAX_UNSANDBOX_BYTES) {
     return NextResponse.json({ error: 'file too large for unsandbox (max 50 MB)' }, { status: 413 });
   }

@@ -1,20 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { execFile } from 'child_process';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdtemp, writeFile, rm } from 'fs/promises';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { promisify } from 'util';
 import { hostIntegration, integrationOff } from '@/integrations/server';
+import { isSafeId, isValidHost } from '@/lib/security';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_BYTES = 50 * 1024 * 1024; // 50 MB
+const SSH_OPTS = ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10'];
 
-function sanitizeName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128) || 'file';
-}
-
-function validateHost(host: string): void {
-  if (!/^[a-zA-Z0-9._-]+$/.test(host)) throw new Error('Invalid hostname');
+function sanitizeName(rawName: string): string | null {
+  if (!rawName || rawName === '.' || rawName === '..' || rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) {
+    return null;
+  }
+  const safe = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128);
+  if (!safe || safe === '.' || safe === '..') return null;
+  return safe;
 }
 
 export async function POST(request: NextRequest) {
@@ -25,18 +29,29 @@ export async function POST(request: NextRequest) {
     const host = (formData.get('host') as string | null) || undefined;
 
     if (!file) return NextResponse.json({ error: 'file required' }, { status: 400 });
-    // session may be a tmux name (alphanumeric) or a container's session id (UUID-like with hyphens)
-    if (!session || !/^[a-zA-Z0-9_-]+$/.test(session)) {
+    if (file.size > MAX_BYTES) {
+      return NextResponse.json({ error: 'file too large (max 50 MB)' }, { status: 413 });
+    }
+    if (!session || !isSafeId(session) || session.startsWith('-')) {
       return NextResponse.json({ error: 'valid session required' }, { status: 400 });
     }
+
+    const safeName = sanitizeName(file.name);
+    if (!safeName) {
+      return NextResponse.json({ error: 'invalid filename' }, { status: 400 });
+    }
+
     const hosted = hostIntegration(host);
     if (hosted && !hosted.enabled) return integrationOff(hosted.id);
-    if (host && host !== 'localhost' && !hosted) validateHost(host);
+    if (host && host !== 'localhost' && !hosted && !isValidHost(host)) {
+      return NextResponse.json({ error: 'invalid host' }, { status: 400 });
+    }
 
     const bytes = await file.arrayBuffer();
     const buf = Buffer.from(bytes);
-
-    const safeName = sanitizeName(file.name);
+    if (buf.byteLength > MAX_BYTES) {
+      return NextResponse.json({ error: 'file too large (max 50 MB)' }, { status: 413 });
+    }
 
     // ── A container an integration owns: it writes the file in ───────────
     if (hosted?.server.upload) {
@@ -44,32 +59,24 @@ export async function POST(request: NextRequest) {
     }
 
     // ── tmux (local / SSH) ─────────────────────────────────────────────────
-    if (buf.byteLength > MAX_BYTES) {
-      return NextResponse.json({ error: 'file too large (max 50 MB)' }, { status: 413 });
+    const isRemote = Boolean(host && host !== 'localhost');
+    const stageDir = await mkdtemp(join(tmpdir(), 'unfirehose-upload-'));
+    const stagedPath = join(stageDir, safeName);
+    await writeFile(stagedPath, buf, { mode: 0o600 });
+
+    if (!isRemote) {
+      return NextResponse.json({ ok: true, path: stagedPath, name: safeName });
     }
 
-    const isRemote = host && host !== 'localhost';
-    const inputDir = '/tmp/input';
-    mkdirSync(inputDir, { recursive: true });
-    const localPath = join(inputDir, safeName);
-    writeFileSync(localPath, buf);
-
-    let targetPath = localPath;
-
-    if (isRemote) {
-      await execFileAsync('ssh', [
-        '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10',
-        host!, `mkdir -p ${inputDir}`,
-      ]);
-      const remotePath = `${inputDir}/${safeName}`;
-      await execFileAsync('scp', [
-        '-o', 'StrictHostKeyChecking=no',
-        localPath, `${host}:${remotePath}`,
-      ]);
-      targetPath = remotePath;
+    try {
+      const remoteDir = '/tmp/input';
+      const remotePath = `${remoteDir}/${safeName}`;
+      await execFileAsync('ssh', [...SSH_OPTS, '--', host!, `umask 077 && mkdir -p ${remoteDir}`]);
+      await execFileAsync('scp', [...SSH_OPTS, '--', stagedPath, `${host}:${remotePath}`]);
+      return NextResponse.json({ ok: true, path: remotePath, name: safeName });
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     }
-
-    return NextResponse.json({ ok: true, path: targetPath, name: safeName });
   } catch (err: unknown) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

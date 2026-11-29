@@ -82,5 +82,19 @@ describe('forges we cannot ask', () => {
     // `github.com.evil.test` is not GitHub. Matching it would send a
     // request naming our repo to somebody else's server.
     expect(parseRemoteForCheck('https://github.com.evil.test/a/b.git')).toBeNull();
+    expect(parseRemoteForCheck('https://evilgithub.com/a/b.git')).toBeNull();
+  });
+
+  it('rejects owner/repo segments with shell metachars, quotes, spaces, or traversal', () => {
+    for (const url of [
+      "https://github.com/fox/repo'$(id).git",
+      'https://github.com/fox/repo;id',
+      'https://github.com/fox/repo?foo=bar',
+      'https://github.com/../etc',
+      'https://git.unturf.com/group/../secret.git',
+      'https://codeberg.org/fox/my repo',
+    ]) {
+      expect(parseRemoteForCheck(url), url).toBeNull();
+    }
   });
 });

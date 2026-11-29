@@ -110,13 +110,51 @@ describe('POST', () => {
   });
 
   it('refuses names that are wildcards, paths, or missing', async () => {
-    for (const name of ['*', 'a/b', '..', '', 42]) {
-      expect((await POST(req('POST', { name }))).status).toBe(400);
+    for (const name of ['*', 'a/b', '..', '', 42, '-bad', 'a\nProxyCommand id']) {
+      expect((await POST(req('POST', { name }))).status, String(name)).toBe(400);
     }
     const res = await POST(req('POST', { name: 'ok', originalName: '../etc' }));
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/original/i);
     expect(readFileSync(configPath, 'utf8')).toBe(CONFIG);
+  });
+
+  it('rejects directive injection, whitespace, bad ports, and bad forwardAgent', async () => {
+    const badPayloads = [
+      { name: 'gamma', hostname: '10.0.0.3\nProxyCommand sh -c id' },
+      { name: 'gamma', user: 'fox\r\nPermitLocalCommand yes' },
+      { name: 'gamma', port: '99999' },
+      { name: 'gamma', port: '0' },
+      { name: 'gamma', port: '22 abc' },
+      { name: 'gamma', forwardAgent: 'maybe' },
+      { name: 'gamma', identityFile: '../../etc/passwd' },
+    ];
+    for (const p of badPayloads) {
+      expect((await POST(req('POST', p))).status, JSON.stringify(p)).toBe(400);
+    }
+    expect(readFileSync(configPath, 'utf8')).toBe(CONFIG);
+  });
+
+  it('preserves unrecognized directives when editing an existing block', async () => {
+    writeFileSync(
+      configPath,
+      'Host jump\n    HostName 10.0.0.9\n    ProxyJump bastion\n    LocalForward 8080 127.0.0.1:80\n',
+    );
+    const res = await POST(req('POST', { name: 'jump', hostname: '10.0.0.10', port: '2222' }));
+    expect(res.status).toBe(200);
+    const text = readFileSync(configPath, 'utf8');
+    expect(text).toContain('HostName 10.0.0.10');
+    expect(text).toContain('Port 2222');
+    expect(text).toContain('ProxyJump bastion');
+    expect(text).toContain('LocalForward 8080 127.0.0.1:80');
+  });
+
+  it('creates ~/.ssh with 0700 permissions when writing on a clean home', async () => {
+    rmSync(sshDir, { recursive: true, force: true });
+    const res = await POST(req('POST', { name: 'fresh', hostname: '10.0.0.5' }));
+    expect(res.status).toBe(200);
+    expect(statSync(sshDir).mode & 0o777).toBe(0o700);
+    expect(statSync(configPath).mode & 0o777).toBe(0o600);
   });
 
   it('answers 409 with the current hosts when the file changed since it was loaded', async () => {

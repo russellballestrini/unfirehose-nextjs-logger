@@ -53,6 +53,14 @@ describe('what the route refuses', () => {
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('harness required');
   });
+
+  it('rejects invalid or option-injection hostnames', async () => {
+    for (const bad of ['-oProxyCommand=id', 'cammy;id', 'a b']) {
+      const res = await GET(req(`?harness=ollama&host=${encodeURIComponent(bad)}`));
+      expect(res.status, bad).toBe(400);
+    }
+    expect(execFile).not.toHaveBeenCalled();
+  });
 });
 
 describe('harnesses we do not enumerate', () => {
@@ -116,7 +124,10 @@ describe('listing over ssh', () => {
     const body = await (await GET(req(`?harness=ollama&host=${h}&refresh=1`))).json();
     expect(body).toMatchObject({ host: h, source: 'ssh' });
     expect(execFile.mock.calls[0][0]).toBe('ssh');
-    expect(execFile.mock.calls[0][1]).toContain(h);
+    const args = execFile.mock.calls[0][1] as string[];
+    const sep = args.indexOf('--');
+    expect(sep).toBeGreaterThan(-1);
+    expect(args[sep + 1]).toBe(h);
   });
 
   it('gives ssh a deadline and refuses to prompt for anything', async () => {

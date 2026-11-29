@@ -85,6 +85,15 @@ describe('POST /api/boot — refusals', () => {
     expect((await res.json()).error).toMatch(/Invalid session ID/);
   });
 
+  it('rejects invalid parentSessionUuid, harness, model, repoUrl, and host', async () => {
+    expect((await post({ projectPath: '/home/fox/git/demo', parentSessionUuid: 'bad;id' })).status).toBe(400);
+    expect((await post({ projectPath: '/home/fox/git/demo', harness: 'bash -c id' })).status).toBe(400);
+    expect((await post({ projectPath: '/home/fox/git/demo', model: 'opus; rm -rf /' })).status).toBe(400);
+    expect((await post({ projectPath: '/home/fox/git/demo', repoUrl: 'file:///etc/passwd' })).status).toBe(400);
+    expect((await post({ projectPath: '/home/fox/git/demo', repoUrl: "https://example.com/a'b" })).status).toBe(400);
+    expect((await post({ projectPath: '/home/fox/git/demo', host: '-oProxyCommand=id' })).status).toBe(400);
+  });
+
   it('refuses a local path that is not a directory', async () => {
     statResult = { isDirectory: () => false };
     const res = await post({ projectPath: '/etc/hosts' });
@@ -147,10 +156,11 @@ describe('POST /api/boot — local tmux', () => {
   it('unsets CLAUDECODE and passes the parent session down', async () => {
     // A nested harness that inherits CLAUDECODE reports its turns against
     // the parent, which merges two agents into one session in our logs.
-    await post({ projectPath: '/home/fox/git/demo', parentSessionUuid: 'abcd-1234' });
+    const parentUuid = '11111111-2222-3333-4444-555555555555';
+    await post({ projectPath: '/home/fox/git/demo', parentSessionUuid: parentUuid });
     const sent = ran.at(-1)!.args.join(' ');
     expect(sent).toContain('unset CLAUDECODE');
-    expect(sent).toContain('export UNFIREHOSE_PARENT_SESSION=abcd-1234');
+    expect(sent).toContain(`export UNFIREHOSE_PARENT_SESSION='${parentUuid}'`);
   });
 
   it('expands ~ before anything looks at the path', async () => {
@@ -186,11 +196,21 @@ describe('POST /api/boot — local tmux', () => {
 });
 
 describe('POST /api/boot — remote', () => {
-  it('boots over ssh on a known node', async () => {
+  it('boots over ssh on a known node without -A and with -- and accept-new', async () => {
     const res = await post({ projectPath: '/home/fox/git/demo', host: 'cammy' });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ host: 'cammy' });
     expect(ran.every(r => r.cmd === 'ssh' || r.cmd === 'scp')).toBe(true);
+    const sshCalls = ran.filter(r => r.cmd === 'ssh');
+    expect(sshCalls.length).toBeGreaterThan(0);
+    for (const c of sshCalls) {
+      expect(c.args).not.toContain('-A');
+      expect(c.args).toContain('StrictHostKeyChecking=accept-new');
+      expect(c.args).not.toContain('StrictHostKeyChecking=no');
+      const sep = c.args.indexOf('--');
+      expect(sep).toBeGreaterThan(-1);
+      expect(c.args[sep + 1]).toBe('cammy');
+    }
   });
 
   it('does not stat a remote path against our own filesystem', async () => {

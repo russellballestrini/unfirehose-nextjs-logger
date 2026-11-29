@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { execFile } from 'child_process';
-import { withModelArg, withPromptArg, HARNESS_INVOCATION } from '@unturf/unfirehose/harness-models';
-import { stat } from 'fs/promises';
-import { writeFile, unlink } from 'fs/promises';
+import { HARNESSES, withModelArg, withPromptArg, HARNESS_INVOCATION } from '@unturf/unfirehose/harness-models';
+import { mkdir, stat, writeFile, unlink } from 'fs/promises';
 import path from 'path';
 import { tmpdir, platform, homedir } from 'os';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
@@ -10,9 +9,18 @@ import { getDb } from '@unturf/unfirehose/db/schema';
 import { discoverNodes } from '@unturf/unfirehose/mesh';
 import { execAsync as exec } from '@unturf/unfirehose/git-exec';
 import { hostIntegration, integrationOff } from '@/integrations/server';
+import { isSafeRepoUrl, isValidHost, isValidModelName, psSingleQuote, shellQuote } from '@/lib/security';
 
 const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const IS_WINDOWS = platform() === 'win32';
+const SSH_OPTS = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new'];
+const PROMPT_DIR = path.join(tmpdir(), `unfirehose-prompts-${process.getuid?.() ?? 'user'}`);
+
+const ALLOWED_HARNESSES = new Set<string>([
+  ...HARNESSES.map((h) => h.cmd).filter(Boolean),
+  ...HARNESSES.map((h) => h.value).filter((v) => v && v !== 'custom'),
+  'uncloseai-cli',
+]);
 
 const AGENT_SYSTEM_PROMPT = `You are a deployed agent. Follow these rules:
 - Work through your assigned task. Read the codebase before making changes.
@@ -44,9 +52,40 @@ export function resolveBootHost(requestedHost?: string): string {
   return defaultHost;
 }
 
+function validateBootFields(body: Record<string, unknown>): string | null {
+  const { sessionId, parentSessionUuid, harness, harnessKey, model, repoUrl } = body;
+  if (sessionId && (typeof sessionId !== 'string' || !UUID_RE.test(sessionId))) {
+    return 'Invalid session ID format';
+  }
+  if (parentSessionUuid && (typeof parentSessionUuid !== 'string' || !UUID_RE.test(parentSessionUuid))) {
+    return 'Invalid parentSessionUuid format';
+  }
+  if (harness !== undefined && harness !== null && harness !== '') {
+    if (typeof harness !== 'string' || !ALLOWED_HARNESSES.has(harness)) {
+      return 'Unsupported harness';
+    }
+  }
+  if (harnessKey !== undefined && harnessKey !== null && harnessKey !== '') {
+    if (typeof harnessKey !== 'string' || !ALLOWED_HARNESSES.has(harnessKey)) {
+      return 'Unsupported harnessKey';
+    }
+  }
+  if (model !== undefined && model !== null && model !== '') {
+    if (!isValidModelName(model)) return 'Invalid model name';
+  }
+  if (repoUrl !== undefined && repoUrl !== null && repoUrl !== '') {
+    if (!isSafeRepoUrl(repoUrl)) return 'Invalid repoUrl';
+  }
+  return null;
+}
+
 export async function POST(request: NextRequest) {
   const body = await request.json();
-  const { projectPath: rawProjectPath, sessionId, yolo, prompt, parentSessionUuid, host: requestedHost, todoIds, projectName, harness, harnessKey, model, preferMultiplexer, bootstrap, sudoPassword, repoUrl } = body;
+  const {
+    projectPath: rawProjectPath, sessionId, yolo, prompt, parentSessionUuid,
+    host: requestedHost, todoIds, projectName, harness, harnessKey, model,
+    preferMultiplexer, bootstrap, sudoPassword, repoUrl,
+  } = body;
 
   // Resolve projectPath — support ~ expansion and bootstrap mode
   const homePath = homedir();
@@ -55,14 +94,13 @@ export async function POST(request: NextRequest) {
     projectPath = path.join(homePath, projectPath.slice(2));
   }
 
-  // Validate projectPath
-  if (!projectPath || typeof projectPath !== 'string') {
+  if (!projectPath || typeof projectPath !== 'string' || projectPath.includes('\0')) {
     return NextResponse.json({ error: 'Missing projectPath' }, { status: 400 });
   }
 
-  // Validate sessionId if provided
-  if (sessionId && !UUID_RE.test(sessionId)) {
-    return NextResponse.json({ error: 'Invalid session ID format' }, { status: 400 });
+  const fieldError = validateBootFields(body);
+  if (fieldError) {
+    return NextResponse.json({ error: fieldError }, { status: 400 });
   }
 
   const host = resolveBootHost(requestedHost);
@@ -78,16 +116,24 @@ export async function POST(request: NextRequest) {
   }
   const isRemote = host !== 'localhost';
 
-  // Validate path exists (local only — remote paths are trusted)
-  // In bootstrap mode, create the directory if it doesn't exist
-  if (!isRemote) {
+  if (isRemote) {
+    if (!isValidHost(host)) {
+      return NextResponse.json({ error: `Invalid host: ${host}` }, { status: 400 });
+    }
+    const knownNodes = discoverNodes();
+    if (!knownNodes.includes(host)) {
+      return NextResponse.json({
+        error: `Unknown host: ${host}`,
+        detail: `Known nodes: ${knownNodes.join(', ')}. Add this host to ~/.ssh/config.`,
+      }, { status: 400 });
+    }
+  } else {
     try {
       const s = await stat(projectPath);
       if (!s.isDirectory()) throw new Error('Not a directory');
     } catch {
       if (bootstrap) {
         try {
-          const { mkdir } = await import('fs/promises');
           await mkdir(projectPath, { recursive: true });
         } catch (mkdirErr) {
           return NextResponse.json({ error: `Failed to create directory: ${projectPath}`, detail: String(mkdirErr) }, { status: 500 });
@@ -98,19 +144,8 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // Validate remote host is a known mesh node
-  if (isRemote) {
-    const knownNodes = discoverNodes();
-    if (!knownNodes.includes(host)) {
-      return NextResponse.json({
-        error: `Unknown host: ${host}`,
-        detail: `Known nodes: ${knownNodes.join(', ')}. Add this host to ~/.ssh/config.`,
-      }, { status: 400 });
-    }
-  }
-
-  // tmux session = one per project, windows = one per claude instance
-  const repoName = path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '-') || 'claude';
+  // tmux session = one per project, windows = one per harness instance
+  const repoName = path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+/, '') || 'claude';
   const sessionName = repoName;
   const now = new Date();
   const ts = [
@@ -119,10 +154,13 @@ export async function POST(request: NextRequest) {
     String(now.getSeconds()).padStart(2, '0'),
   ].join('');
   const windowName = prompt
-    ? prompt.slice(0, 40).replace(/[^a-zA-Z0-9 _-]/g, '').trim().replace(/\s+/g, '-') || ts
+    ? prompt.slice(0, 40).replace(/[^a-zA-Z0-9 _-]/g, '').trim().replace(/\s+/g, '-').replace(/^-+/, '') || ts
     : ts;
 
-  const opts: BootOpts = { projectPath, sessionId, yolo, prompt, sessionName, windowName, parentSessionUuid, harness: harness || 'claude', harnessKey, model };
+  const opts: BootOpts = {
+    projectPath, sessionId, yolo, prompt, sessionName, windowName,
+    parentSessionUuid, harness: harness || 'claude', harnessKey, model,
+  };
 
   try {
     let response: NextResponse;
@@ -132,45 +170,11 @@ export async function POST(request: NextRequest) {
     } else if (IS_WINDOWS) {
       response = await bootWindows(opts);
     } else {
-      // Default to tmux — only use screen if explicitly requested
       const mux = preferMultiplexer === 'screen' ? 'screen' : 'tmux' as const;
-      if (mux === 'tmux') {
-        response = await bootTmux(opts);
-      } else if (mux === 'screen') {
-        response = await bootScreen(opts);
-      } else {
-        return NextResponse.json({
-          error: 'No terminal multiplexer found',
-          detail: 'Install tmux or screen. On Windows, sessions open in a new terminal window automatically.',
-        }, { status: 500 });
-      }
+      response = mux === 'tmux' ? await bootTmux(opts) : await bootScreen(opts);
     }
 
-    // Register every deployment so UNEOF cull can find it
-    // Also derive projectName from projectPath if not provided
-    const resolvedProjectName = projectName || path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '-');
-    if (resolvedProjectName || todoIds?.length) {
-      try {
-        const db = getDb();
-        // Try exact match, then path-encoded match, then path-based match
-        let proj = db.prepare('SELECT id FROM projects WHERE name = ?').get(resolvedProjectName) as { id: number } | undefined;
-        if (!proj) {
-          // Try matching by path encoding (e.g. /home/fox/git/unhomeschool.com → -home-fox-git-unhomeschool-com)
-          const encodedName = projectPath.replace(/^\//, '').replace(/[/.]/g, '-');
-          proj = db.prepare('SELECT id FROM projects WHERE name = ?').get('-' + encodedName) as { id: number } | undefined;
-        }
-        if (!proj) {
-          proj = db.prepare('SELECT id FROM projects WHERE path = ?').get(projectPath) as { id: number } | undefined;
-        }
-        if (proj) {
-          db.prepare(`
-            INSERT INTO agent_deployments (tmux_session, tmux_window, project_id, todo_ids, status, started_at)
-            VALUES (?, ?, ?, ?, 'running', datetime('now'))
-          `).run(sessionName, windowName, proj.id, JSON.stringify(todoIds ?? []));
-        }
-      } catch { /* non-fatal */ }
-    }
-
+    registerDeployment(projectPath, projectName, sessionName, windowName, todoIds);
     return response;
   } catch (err: unknown) {
     const detail = (err as { stderr?: string }).stderr || String(err);
@@ -180,6 +184,34 @@ export async function POST(request: NextRequest) {
       host,
     }, { status: 500 });
   }
+}
+
+function registerDeployment(
+  projectPath: string,
+  projectName: string | undefined,
+  sessionName: string,
+  windowName: string,
+  todoIds: unknown[] | undefined,
+) {
+  const resolvedProjectName = projectName || path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '-');
+  if (!resolvedProjectName && !todoIds?.length) return;
+  try {
+    const db = getDb();
+    let proj = db.prepare('SELECT id FROM projects WHERE name = ?').get(resolvedProjectName) as { id: number } | undefined;
+    if (!proj) {
+      const encodedName = projectPath.replace(/^\//, '').replace(/[/.]/g, '-');
+      proj = db.prepare('SELECT id FROM projects WHERE name = ?').get('-' + encodedName) as { id: number } | undefined;
+    }
+    if (!proj) {
+      proj = db.prepare('SELECT id FROM projects WHERE path = ?').get(projectPath) as { id: number } | undefined;
+    }
+    if (proj) {
+      db.prepare(`
+        INSERT INTO agent_deployments (tmux_session, tmux_window, project_id, todo_ids, status, started_at)
+        VALUES (?, ?, ?, ?, 'running', datetime('now'))
+      `).run(sessionName, windowName, proj.id, JSON.stringify(todoIds ?? []));
+    }
+  } catch { /* non-fatal */ }
 }
 
 // --- Helpers ---
@@ -192,109 +224,91 @@ interface BootOpts {
   sessionName: string;   // tmux session (per-project)
   windowName: string;    // tmux window (per-claude instance)
   parentSessionUuid?: string;
-  harness: string;       // 'claude' or custom command string
+  harness: string;       // allowlisted harness command
   harnessKey?: string;   // stable key ('uncloseai', 'claude', ...) for model flag lookup
   model?: string;        // model id to pin, when the harness accepts one
 }
 
+interface PromptFileSpec {
+  filePath: string;
+  content: string;
+}
 
 export function buildClaudeCmd(opts: BootOpts): string {
   if (opts.harness !== 'claude') {
     const key = opts.harnessKey ?? opts.harness;
     const withModel = withModelArg([opts.harness], key, opts.model);
     const promptFile = opts.prompt && HARNESS_INVOCATION[key]?.promptFileFlag
-      ? path.join(tmpdir(), `${key}-prompt-${opts.sessionName}.txt`)
+      ? path.join(PROMPT_DIR, `${key}-prompt-${opts.sessionName}.txt`)
       : null;
     return withPromptArg(withModel, key, promptFile).join(' ');
   }
 
   const parts = ['claude'];
-
-  if (opts.sessionId) {
-    parts.push('--resume', opts.sessionId);
-  }
-  if (opts.model) {
-    parts.push('--model', opts.model);
-  }
-  if (opts.yolo) {
-    parts.push('--dangerously-skip-permissions');
-  }
+  if (opts.sessionId) parts.push('--resume', opts.sessionId);
+  if (opts.model) parts.push('--model', opts.model);
+  if (opts.yolo) parts.push('--dangerously-skip-permissions');
 
   return parts.join(' ');
 }
 
-export function buildClaudeArgs(opts: BootOpts): { parts: string[]; cleanupFiles: string[] } {
+export function buildClaudeArgs(
+  opts: BootOpts,
+): { parts: string[]; cleanupFiles: string[]; filesToWrite: PromptFileSpec[] } {
   const cleanupFiles: string[] = [];
+  const filesToWrite: PromptFileSpec[] = [];
 
   if (opts.harness !== 'claude') {
-    // A harness that takes a model runs whatever default it holds unless we
-    // pass one. uncloseai-cli reaches 469 models; dispatching without saying
-    // which is how work silently lands on the wrong tier.
     const key = opts.harnessKey ?? opts.harness;
     let parts = withModelArg([opts.harness], key, opts.model);
-    // And it needs the task. Until now the prompt was dropped for every
-    // non-claude harness, so booting uncloseai from a project built
-    // `unclose --model X`, which prints help and exits 1.
     let promptFile: string | null = null;
     if (opts.prompt && typeof opts.prompt === 'string' && HARNESS_INVOCATION[key]?.promptFileFlag) {
-      promptFile = path.join(tmpdir(), `${key}-prompt-${opts.sessionName}.txt`);
+      promptFile = path.join(PROMPT_DIR, `${key}-prompt-${opts.sessionName}.txt`);
       cleanupFiles.push(promptFile);
+      filesToWrite.push({ filePath: promptFile, content: opts.prompt });
     }
-    parts = withPromptArg(parts, key, promptFile);
-    return { parts, cleanupFiles };
+    parts = withPromptArg(parts, key, promptFile ? shellQuote(promptFile) : null);
+    return { parts, cleanupFiles, filesToWrite };
   }
 
   const parts = ['claude'];
-
-  if (opts.sessionId) {
-    parts.push('--resume', opts.sessionId);
-  }
-  if (opts.model) {
-    parts.push('--model', opts.model);
-  }
+  if (opts.sessionId) parts.push('--resume', opts.sessionId);
+  if (opts.model) parts.push('--model', opts.model);
+  if (opts.yolo) parts.push('--dangerously-skip-permissions');
   if (opts.yolo) {
-    parts.push('--dangerously-skip-permissions');
-  }
-  if (opts.yolo) {
-    const sysFile = path.join(tmpdir(), `claude-sys-${opts.sessionName}.txt`);
-    parts.push(`--append-system-prompt "$(cat ${sysFile})"`);
+    const sysFile = path.join(PROMPT_DIR, `claude-sys-${opts.sessionName}.txt`);
+    parts.push(`--append-system-prompt "$(cat ${shellQuote(sysFile)})"`);
     cleanupFiles.push(sysFile);
+    filesToWrite.push({ filePath: sysFile, content: AGENT_SYSTEM_PROMPT });
   }
   if (opts.prompt && typeof opts.prompt === 'string') {
-    const promptFile = path.join(tmpdir(), `claude-prompt-${opts.sessionName}.txt`);
-    parts.push(`"$(cat ${promptFile})"`);
+    const promptFile = path.join(PROMPT_DIR, `claude-prompt-${opts.sessionName}.txt`);
+    parts.push(`"$(cat ${shellQuote(promptFile)})"`);
     cleanupFiles.push(promptFile);
+    filesToWrite.push({ filePath: promptFile, content: opts.prompt });
   }
 
-  return { parts, cleanupFiles };
+  return { parts, cleanupFiles, filesToWrite };
 }
 
-async function writePromptFiles(opts: BootOpts, cleanupFiles: string[]) {
-  // Non-claude harnesses read their task from a file we name after them.
-  const key = opts.harnessKey ?? opts.harness;
-  if (opts.harness !== 'claude' && opts.prompt && HARNESS_INVOCATION[key]?.promptFileFlag) {
-    await writeFile(path.join(tmpdir(), `${key}-prompt-${opts.sessionName}.txt`), opts.prompt, 'utf-8');
-  }
-  if (opts.yolo) {
-    const sysFile = path.join(tmpdir(), `claude-sys-${opts.sessionName}.txt`);
-    await writeFile(sysFile, AGENT_SYSTEM_PROMPT, 'utf-8');
-  }
-  if (opts.prompt && typeof opts.prompt === 'string') {
-    const promptFile = path.join(tmpdir(), `claude-prompt-${opts.sessionName}.txt`);
-    await writeFile(promptFile, opts.prompt, 'utf-8');
+async function writePromptFiles(filesToWrite: PromptFileSpec[], cleanupFiles: string[]) {
+  if (filesToWrite.length === 0) return;
+  await mkdir(PROMPT_DIR, { recursive: true, mode: 0o700 });
+  for (const { filePath, content } of filesToWrite) {
+    await writeFile(filePath, content, { encoding: 'utf-8', mode: 0o600 });
   }
   if (cleanupFiles.length) {
-    setTimeout(() => cleanupFiles.forEach(f => unlink(f).catch(() => {})), 15000);
+    const timer = setTimeout(() => cleanupFiles.forEach((f) => unlink(f).catch(() => {})), 15000);
+    timer.unref?.();
   }
 }
 
 async function bootTmux(opts: BootOpts) {
-  const { parts, cleanupFiles } = buildClaudeArgs(opts);
-  await writePromptFiles(opts, cleanupFiles);
+  const { parts, cleanupFiles, filesToWrite } = buildClaudeArgs(opts);
+  await writePromptFiles(filesToWrite, cleanupFiles);
 
   const target = `${opts.sessionName}:${opts.windowName}`;
 
-  // Create session if it doesn't exist, otherwise add a new window
   let sessionExists = false;
   try {
     await exec('tmux', ['has-session', '-t', opts.sessionName], { timeout: 3000 });
@@ -319,15 +333,15 @@ async function bootTmux(opts: BootOpts) {
   }
 
   // Wait for bash to initialize
-  await new Promise(resolve => setTimeout(resolve, 1500));
+  await new Promise((resolve) => setTimeout(resolve, 1500));
 
   const envVars = [
     'unset CLAUDECODE',
-    `export UNFIREHOSE_TMUX_SESSION=${opts.sessionName}`,
-    `export UNFIREHOSE_TMUX_WINDOW=${opts.windowName}`,
+    `export UNFIREHOSE_TMUX_SESSION=${shellQuote(opts.sessionName)}`,
+    `export UNFIREHOSE_TMUX_WINDOW=${shellQuote(opts.windowName)}`,
   ];
   if (opts.parentSessionUuid) {
-    envVars.push(`export UNFIREHOSE_PARENT_SESSION=${opts.parentSessionUuid}`);
+    envVars.push(`export UNFIREHOSE_PARENT_SESSION=${shellQuote(opts.parentSessionUuid)}`);
   }
   await exec('tmux', [
     'send-keys', '-t', target,
@@ -346,13 +360,13 @@ async function bootTmux(opts: BootOpts) {
 }
 
 async function bootScreen(opts: BootOpts) {
-  const { parts, cleanupFiles } = buildClaudeArgs(opts);
-  await writePromptFiles(opts, cleanupFiles);
+  const { parts, cleanupFiles, filesToWrite } = buildClaudeArgs(opts);
+  await writePromptFiles(filesToWrite, cleanupFiles);
 
   const envPrefix = opts.parentSessionUuid
-    ? `export UNFIREHOSE_PARENT_SESSION=${opts.parentSessionUuid} && `
+    ? `export UNFIREHOSE_PARENT_SESSION=${shellQuote(opts.parentSessionUuid)} && `
     : '';
-  const shellCmd = `cd ${JSON.stringify(opts.projectPath)} && unset CLAUDECODE && ${envPrefix}${parts.join(' ')}`;
+  const shellCmd = `cd ${shellQuote(opts.projectPath)} && unset CLAUDECODE && ${envPrefix}${parts.join(' ')}`;
 
   await exec('screen', [
     '-dmS', opts.sessionName,
@@ -372,10 +386,9 @@ async function bootScreen(opts: BootOpts) {
 async function getLocalGitRemote(projectPath: string): Promise<string | null> {
   try {
     const { stdout } = await exec('git', ['-C', projectPath, 'remote', '-v'], { timeout: 5000 });
-    // Prefer origin fetch, fallback to any fetch remote
     const lines = stdout.trim().split('\n').filter(Boolean);
-    const originFetch = lines.find(l => l.startsWith('origin\t') && l.includes('(fetch)'));
-    const anyFetch = lines.find(l => l.includes('(fetch)'));
+    const originFetch = lines.find((l) => l.startsWith('origin\t') && l.includes('(fetch)'));
+    const anyFetch = lines.find((l) => l.includes('(fetch)'));
     const line = originFetch || anyFetch;
     if (!line) return null;
     const match = line.match(/\t(\S+)\s+\(fetch\)/);
@@ -400,32 +413,29 @@ async function ensureRemoteRepo(sshBase: string[], projectPath: string) {
   const sshCmd = sshBase[0];
   const sshArgs = sshBase.slice(1);
 
-  // Check if project dir exists on remote
   try {
-    await exec(sshCmd, [...sshArgs, `test -d '${projectPath}'`], { timeout: 10000 });
-    return; // exists, nothing to do
+    await exec(sshCmd, [...sshArgs, `test -d ${shellQuote(projectPath)}`], { timeout: 10000 });
+    return;
   } catch {
     // doesn't exist — need to clone
   }
 
-  // Get git remote URL from local project
   const remoteUrl = await getLocalGitRemote(projectPath);
-  if (!remoteUrl) {
-    // No git remote — just create the directory so the harness can start
-    await exec(sshCmd, [...sshArgs, `mkdir -p '${projectPath}'`], { timeout: 10000 });
+  if (!remoteUrl || !isSafeRepoUrl(remoteUrl)) {
+    await exec(sshCmd, [...sshArgs, `mkdir -p ${shellQuote(projectPath)}`], { timeout: 10000 });
     return;
   }
 
   const defaultBranch = await getLocalDefaultBranch(projectPath);
   const parentDir = path.dirname(projectPath);
+  const baseDir = path.basename(projectPath);
 
-  // Clone the repo on remote (SSH agent forwarding passes keys)
   const cloneCmd = [
-    `mkdir -p '${parentDir}'`,
-    `cd '${parentDir}'`,
-    `git clone '${remoteUrl}' '${path.basename(projectPath)}'`,
-    `cd '${path.basename(projectPath)}'`,
-    `git checkout '${defaultBranch}' 2>/dev/null || true`,
+    `mkdir -p ${shellQuote(parentDir)}`,
+    `cd ${shellQuote(parentDir)}`,
+    `git clone -- ${shellQuote(remoteUrl)} ${shellQuote(baseDir)}`,
+    `cd ${shellQuote(baseDir)}`,
+    `git checkout ${shellQuote(defaultBranch)} 2>/dev/null || true`,
   ].join(' && ');
 
   await exec(sshCmd, [...sshArgs, cloneCmd], { timeout: 120000 });
@@ -435,14 +445,12 @@ async function ensureRemoteRepo(sshBase: string[], projectPath: string) {
 function execRemoteSudo(sshBase: string[], cmd: string, sudoPassword: string, timeout = 120000): Promise<{ stdout: string; stderr: string }> {
   const sshCmd = sshBase[0];
   const sshArgs = sshBase.slice(1);
-  // Replace bare "sudo " with "sudo -S " so it reads password from stdin
   const sudoCmd = cmd.replace(/\bsudo\b/g, 'sudo -S');
   return new Promise((resolve, reject) => {
     const child = execFile(sshCmd, [...sshArgs, sudoCmd], { timeout }, (err, stdout, stderr) => {
       if (err) reject(Object.assign(err, { stderr }));
       else resolve({ stdout, stderr });
     });
-    // Pipe password to stdin for sudo -S
     child.stdin?.write(sudoPassword + '\n');
     child.stdin?.end();
   });
@@ -454,17 +462,14 @@ async function ensureRemoteTools(sshBase: string[], host: string, sudoPassword?:
   const sshArgs = sshBase.slice(1);
   const bootstrapped: string[] = [];
 
-  // Helper: run with sudo password if provided, otherwise plain exec
   const sudoExec = (cmd: string, timeout = 120000) =>
     sudoPassword
       ? execRemoteSudo(sshBase, cmd, sudoPassword, timeout)
       : exec(sshCmd, [...sshArgs, cmd], { timeout });
 
-  // Check and install tmux
   try {
     await exec(sshCmd, [...sshArgs, 'which tmux'], { timeout: 10000 });
   } catch {
-    // Try apt first (Debian/Ubuntu), fall back to yum/dnf
     const installCmd = [
       'sudo apt-get update -qq && sudo apt-get install -y -qq tmux',
       '|| sudo yum install -y tmux 2>/dev/null',
@@ -474,14 +479,11 @@ async function ensureRemoteTools(sshBase: string[], host: string, sudoPassword?:
     bootstrapped.push('tmux');
   }
 
-  // Helper to source nvm before running commands (bashrc guards against non-interactive)
   const nvmPrefix = 'export NVM_DIR="$HOME/.nvm" && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; ';
 
-  // Check and install node/npm if missing (needed for claude)
   try {
     await exec(sshCmd, [...sshArgs, `${nvmPrefix}which node`], { timeout: 10000 });
   } catch {
-    // Install node via nvm
     const installCmd = [
       'export NVM_DIR="$HOME/.nvm"',
       '&& ([ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" || true)',
@@ -495,22 +497,19 @@ async function ensureRemoteTools(sshBase: string[], host: string, sudoPassword?:
     bootstrapped.push('node');
   }
 
-  // Check and install claude CLI
   try {
     await exec(sshCmd, [...sshArgs, `${nvmPrefix}which claude`], { timeout: 15000 });
   } catch {
-    await exec(sshCmd, [...sshArgs, 'sudo snap install claude-code --classic'], { timeout: 180000 });
+    await sudoExec('sudo snap install claude-code --classic', 180000);
     bootstrapped.push('claude');
   }
 
-  // Verify claude is now available
   try {
     await exec(sshCmd, [...sshArgs, `${nvmPrefix}which claude`], { timeout: 15000 });
   } catch {
     throw new Error(`Failed to bootstrap claude on ${host}. Check that npm install succeeded and claude is in PATH.`);
   }
 
-  // Make RAPL energy counters readable for power monitoring (needs sudo)
   if (sudoPassword) {
     try {
       await sudoExec('sudo chmod +r /sys/class/powercap/intel-rapl/intel-rapl:*/energy_uj 2>/dev/null; true', 10000);
@@ -531,33 +530,26 @@ async function syncClaudeCredentials(host: string): Promise<boolean> {
   try {
     await stat(credFile);
   } catch {
-    return false; // no local credentials to sync
+    return false;
   }
 
-  const sshOpts = ['-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no'];
+  await exec('ssh', [...SSH_OPTS, '--', host, 'umask 077 && mkdir -p ~/.claude'], { timeout: 10000 });
+  await exec('scp', [...SSH_OPTS, '-p', '--', credFile, `${host}:~/.claude/.credentials.json`], { timeout: 15000 });
 
-  // Create ~/.claude with restricted permissions from the start — never world-readable
-  await exec('ssh', [...sshOpts, host, 'umask 077 && mkdir -p ~/.claude'], { timeout: 10000 });
-
-  // scp credentials — -p preserves local file permissions (should be 600)
-  await exec('scp', [...sshOpts, '-p', credFile, `${host}:~/.claude/.credentials.json`], { timeout: 15000 });
-
-  // Sync ~/.claude.json (onboarding state, oauth account) — non-fatal
   try {
     await stat(claudeJson);
-    await exec('scp', [...sshOpts, '-p', claudeJson, `${host}:~/.claude.json`], { timeout: 10000 });
+    await exec('scp', [...SSH_OPTS, '-p', '--', claudeJson, `${host}:~/.claude.json`], { timeout: 10000 });
   } catch { /* non-fatal */ }
 
-  // Also sync settings if they exist (non-fatal)
   for (const f of [settingsFile, settingsLocalFile]) {
     try {
       await stat(f);
-      await exec('scp', [...sshOpts, '-p', f, `${host}:~/.claude/${path.basename(f)}`], { timeout: 10000 });
+      await exec('scp', [...SSH_OPTS, '-p', '--', f, `${host}:~/.claude/${path.basename(f)}`], { timeout: 10000 });
     } catch { /* non-fatal */ }
   }
 
-  // Belt-and-suspenders: lock down regardless of what scp set
-  await exec('ssh', [...sshOpts, host,
+  await exec('ssh', [
+    ...SSH_OPTS, '--', host,
     'chmod 700 ~/.claude && chmod 600 ~/.claude/.credentials.json ~/.claude/settings.json ~/.claude/settings.local.json ~/.claude.json 2>/dev/null || true',
   ], { timeout: 10000 });
 
@@ -565,61 +557,42 @@ async function syncClaudeCredentials(host: string): Promise<boolean> {
 }
 
 async function bootRemote(host: string, opts: BootOpts, sudoPassword?: string) {
-  // -A enables agent forwarding so git on remote can use local SSH keys
-  const sshBase = ['ssh', '-A', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no', host];
+  const sshBase = ['ssh', ...SSH_OPTS, '--', host];
 
-  // Bootstrap: install tmux, node, and claude if missing
   const { bootstrapped } = await ensureRemoteTools(sshBase, host, sudoPassword);
-
-  // Sync Claude credentials to remote
   await syncClaudeCredentials(host);
-
-  // Ensure project repo exists on remote — clone if missing
   await ensureRemoteRepo(sshBase, opts.projectPath);
 
-  // Build the claude command for remote execution
   const claudeCmd = buildClaudeCmd(opts);
   const envVars = [
     'export NVM_DIR="$HOME/.nvm"',
     '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"',
     'unset CLAUDECODE',
-    `export UNFIREHOSE_TMUX_SESSION=${opts.sessionName}`,
-    `export UNFIREHOSE_TMUX_WINDOW=${opts.windowName}`,
+    `export UNFIREHOSE_TMUX_SESSION=${shellQuote(opts.sessionName)}`,
+    `export UNFIREHOSE_TMUX_WINDOW=${shellQuote(opts.windowName)}`,
   ];
   if (opts.parentSessionUuid) {
-    envVars.push(`export UNFIREHOSE_PARENT_SESSION=${opts.parentSessionUuid}`);
+    envVars.push(`export UNFIREHOSE_PARENT_SESSION=${shellQuote(opts.parentSessionUuid)}`);
   }
 
-  // Build system prompt append if yolo
-  let sysPromptArg = '';
-  if (opts.yolo) {
-    // Escape single quotes in the system prompt for remote shell
-    const escaped = AGENT_SYSTEM_PROMPT.replace(/'/g, "'\\''");
-    sysPromptArg = ` --append-system-prompt '${escaped}'`;
-  }
-
-  // Build prompt arg
-  let promptArg = '';
-  if (opts.prompt && typeof opts.prompt === 'string') {
-    const escaped = opts.prompt.replace(/'/g, "'\\''");
-    promptArg = ` '${escaped}'`;
-  }
+  const sysPromptArg = opts.yolo ? ` --append-system-prompt ${shellQuote(AGENT_SYSTEM_PROMPT)}` : '';
+  const promptArg = opts.prompt && typeof opts.prompt === 'string' ? ` ${shellQuote(opts.prompt)}` : '';
 
   const fullCmd = `${envVars.join(' && ')} && ${claudeCmd}${sysPromptArg}${promptArg}`;
   const target = `${opts.sessionName}:${opts.windowName}`;
 
-  // Create session if it doesn't exist, otherwise add a new window
-  const hasSession = `tmux has-session -t '${opts.sessionName}' 2>/dev/null`;
-  const newWindow = `tmux new-window -t '${opts.sessionName}' -n '${opts.windowName}' -c '${opts.projectPath}' bash -l`;
-  const newSession = `tmux new-session -d -s '${opts.sessionName}' -n '${opts.windowName}' -c '${opts.projectPath}' bash -l`;
+  const qSession = shellQuote(opts.sessionName);
+  const qWindow = shellQuote(opts.windowName);
+  const qPath = shellQuote(opts.projectPath);
+  const hasSession = `tmux has-session -t ${qSession} 2>/dev/null`;
+  const newWindow = `tmux new-window -t ${qSession} -n ${qWindow} -c ${qPath} bash -l`;
+  const newSession = `tmux new-session -d -s ${qSession} -n ${qWindow} -c ${qPath} bash -l`;
   const createCmd = `${hasSession} && ${newWindow} || ${newSession}`;
   await exec(sshBase[0], [...sshBase.slice(1), createCmd], { timeout: 15000 });
 
-  // Wait for bash to initialize in the remote tmux session
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  await new Promise((resolve) => setTimeout(resolve, 2000));
 
-  // Send the claude command to the specific window
-  const tmuxSend = `tmux send-keys -t '${target.replace(/'/g, "'\\''")}' '${fullCmd.replace(/'/g, "'\\''")}' Enter`;
+  const tmuxSend = `tmux send-keys -t ${shellQuote(target)} ${shellQuote(fullCmd)} Enter`;
   await exec(sshBase[0], [...sshBase.slice(1), tmuxSend], { timeout: 15000 });
 
   return NextResponse.json({
@@ -634,41 +607,37 @@ async function bootRemote(host: string, opts: BootOpts, sudoPassword?: string) {
 }
 
 async function bootWindows(opts: BootOpts) {
-  // Windows: open a new cmd window with title, cd to project, run claude
-  const claudeArgs: string[] = ['claude'];
-  if (opts.sessionId) claudeArgs.push('--resume', opts.sessionId);
-  if (opts.yolo) claudeArgs.push('--dangerously-skip-permissions');
+  const claudeArgs: string[] = [opts.harness === 'claude' ? 'claude' : opts.harness];
+  if (opts.sessionId) claudeArgs.push('--resume', psSingleQuote(opts.sessionId));
+  if (opts.model) claudeArgs.push('--model', psSingleQuote(opts.model));
+  if (opts.yolo && opts.harness === 'claude') claudeArgs.push('--dangerously-skip-permissions');
 
-  // Write prompt to temp file, use powershell Get-Content for substitution
   const cleanupFiles: string[] = [];
-  if (opts.yolo) {
-    const sysFile = path.join(tmpdir(), `claude-sys-${opts.sessionName}.txt`);
-    await writeFile(sysFile, AGENT_SYSTEM_PROMPT, 'utf-8');
-    claudeArgs.push('--append-system-prompt', `"$(Get-Content '${sysFile}')"`);
+  const filesToWrite: PromptFileSpec[] = [];
+  if (opts.yolo && opts.harness === 'claude') {
+    const sysFile = path.join(PROMPT_DIR, `claude-sys-${opts.sessionName}.txt`);
+    filesToWrite.push({ filePath: sysFile, content: AGENT_SYSTEM_PROMPT });
     cleanupFiles.push(sysFile);
-  }
-  if (opts.prompt) {
-    const promptFile = path.join(tmpdir(), `claude-prompt-${opts.sessionName}.txt`);
-    await writeFile(promptFile, opts.prompt, 'utf-8');
-    cleanupFiles.push(promptFile);
+    claudeArgs.push('--append-system-prompt', `$(Get-Content -Raw ${psSingleQuote(sysFile)})`);
   }
 
-  // Use cmd start to open a new window with a title
-  // The prompt file is read by powershell inline
-  const promptArg = opts.prompt
-    ? ` "$(Get-Content '${path.join(tmpdir(), `claude-prompt-${opts.sessionName}.txt`)}')"`
-    : '';
-  const psCommand = `Set-Location '${opts.projectPath}'; ${claudeArgs.join(' ')}${promptArg}`;
+  let promptArg = '';
+  if (opts.prompt && typeof opts.prompt === 'string') {
+    const promptFile = path.join(PROMPT_DIR, `claude-prompt-${opts.sessionName}.txt`);
+    filesToWrite.push({ filePath: promptFile, content: opts.prompt });
+    cleanupFiles.push(promptFile);
+    promptArg = ` $(Get-Content -Raw ${psSingleQuote(promptFile)})`;
+  }
+
+  await writePromptFiles(filesToWrite, cleanupFiles);
+
+  const psCommand = `Set-Location -LiteralPath ${psSingleQuote(opts.projectPath)}; ${claudeArgs.join(' ')}${promptArg}`;
 
   await exec('cmd', [
     '/c', 'start',
     `"${opts.sessionName}"`,
     'powershell', '-NoExit', '-Command', psCommand,
   ], { timeout: 5000 });
-
-  if (cleanupFiles.length) {
-    setTimeout(() => cleanupFiles.forEach(f => unlink(f).catch(() => {})), 15000);
-  }
 
   return NextResponse.json({
     success: true,

@@ -3,10 +3,10 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { readProjectList } from '@unturf/unfirehose/projects-list';
 import { TtlCache } from '@/lib/ttl-cache';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -21,7 +21,7 @@ async function detectPublicRemotes(projectPath: string | null): Promise<{ isPubl
   if (!projectPath) return { isPublic: false, remotes: [], publicRepo: null };
 
   try {
-    const { stdout: output } = await execAsync('git remote -v', {
+    const { stdout: output } = await execFileAsync('git', ['remote', '-v'], {
       cwd: projectPath,
       encoding: 'utf-8',
       timeout: 3000,
@@ -44,16 +44,13 @@ async function detectPublicRemotes(projectPath: string | null): Promise<{ isPubl
 
     const results = await Promise.allSettled(
       checks.map(async (check) => {
-        const { stdout } = await execAsync(
-          `curl -s -o /dev/null -w '%{http_code}' --max-time 2 '${check.apiUrl}'`,
-          { encoding: 'utf-8', timeout: 3000 }
-        );
-        return { code: stdout.trim(), webUrl: check.webUrl };
+        const res = await fetch(check.apiUrl, { signal: AbortSignal.timeout(2000) });
+        return { status: res.status, webUrl: check.webUrl };
       })
     );
 
     for (const r of results) {
-      if (r.status === 'fulfilled' && r.value.code === '200') {
+      if (r.status === 'fulfilled' && r.value.status === 200) {
         return { isPublic: true, remotes, publicRepo: r.value.webUrl };
       }
     }
