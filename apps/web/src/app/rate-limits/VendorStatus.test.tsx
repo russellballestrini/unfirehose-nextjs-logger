@@ -13,8 +13,24 @@ import { render, cleanup } from '@testing-library/react';
  */
 
 let status: Record<string, unknown> | undefined;
+let statusError: unknown;
+let statusLoading = false;
+let historyByTarget: Record<string, Array<{ timestamp: string; indicator: string }>> = {};
+
 vi.mock('swr', () => ({
-  default: () => ({ data: status, error: undefined, isLoading: false, mutate: vi.fn() }),
+  default: (key: string) => {
+    const match = String(key).match(/history=([^&]+)/);
+    if (match) {
+      const target = decodeURIComponent(match[1]);
+      return {
+        data: { history: historyByTarget[target] ?? [] },
+        error: undefined,
+        isLoading: false,
+        mutate: vi.fn(),
+      };
+    }
+    return { data: status, error: statusError, isLoading: statusLoading, mutate: vi.fn() };
+  },
   useSWRConfig: () => ({ mutate: vi.fn() }),
 }));
 
@@ -30,6 +46,9 @@ beforeAll(() => {
   window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as never;
 });
 beforeEach(() => {
+  statusError = undefined;
+  statusLoading = false;
+  historyByTarget = {};
   status = { current: [
     { id: 'anthropic', name: 'Anthropic', url: 'https://status.anthropic.com', kind: 'statuspage',
       poll: { indicator: 'none', incidents: [] }, since: null },
@@ -140,5 +159,93 @@ describe('VendorStatusTab', () => {
     status = undefined;
     const { container } = render(<VendorStatusTab />);
     expect(container.textContent).toContain('incident feed');
+  });
+
+  it('shows error and loading states on VendorStatusTab', () => {
+    status = undefined;
+    statusError = new Error('network down');
+    statusLoading = true;
+    const { container } = render(<VendorStatusTab />);
+    expect(container.textContent).toContain('Failed to load: Error: network down');
+    expect(container.textContent).toContain('Loading');
+  });
+
+  it('renders HistoryStrip for partial history with worst-light precedence across 15-min slots', () => {
+    const base = new Date('2026-11-29T12:00:00Z').getTime();
+    historyByTarget.anthropic = [
+      // Older than 24h from newest poll -> ignored by slot loop (i < 0)
+      { timestamp: new Date(base - 30 * 3600_000).toISOString(), indicator: 'major' },
+      // 3 hours before newest -> partial history (firstSlot > 0)
+      { timestamp: new Date(base - 3 * 3600_000).toISOString(), indicator: 'none' },
+      // Same slot: none then minor then major -> major wins, followed by lower rank none which does not overwrite
+      { timestamp: new Date(base - 30 * 60_000).toISOString(), indicator: 'none' },
+      { timestamp: new Date(base - 29 * 60_000).toISOString(), indicator: 'minor' },
+      { timestamp: new Date(base - 28 * 60_000).toISOString(), indicator: 'major' },
+      { timestamp: new Date(base - 27 * 60_000).toISOString(), indicator: 'unknown' },
+      // Unreachable in its own slot (46 min before newest) + operational in latest slot
+      { timestamp: new Date(base - 46 * 60_000).toISOString(), indicator: 'unreachable' },
+      { timestamp: new Date(base).toISOString(), indicator: 'none' },
+    ];
+    const { container } = render(<VendorStatusTab />);
+    expect(container.textContent).toContain('15-min slots, worst light');
+    expect(container.textContent).toContain('last 24h');
+    const bars = container.querySelectorAll('.h-2 span');
+    expect(bars.length).toBe(96);
+    const bgs = [...bars].map((b) => (b as HTMLElement).style.background);
+    expect(bgs.some((bg) => bg.includes('239, 68, 68') || bg === '#ef4444')).toBe(true);
+    expect(bgs.some((bg) => bg.includes('168, 85, 247') || bg === '#a855f7')).toBe(true);
+    expect(bgs.some((bg) => bg.includes('34, 197, 94') || bg === '#22c55e')).toBe(true);
+  });
+
+  it('renders partial HistoryStrip coverage label when all polls are within a few hours', () => {
+    const base = new Date('2026-11-29T12:00:00Z').getTime();
+    historyByTarget.anthropic = [
+      { timestamp: new Date(base - 2 * 3600_000).toISOString(), indicator: 'minor' },
+      { timestamp: new Date(base).toISOString(), indicator: 'none' },
+    ];
+    const { container } = render(<VendorStatusTab />);
+    expect(container.textContent).toContain('history since');
+    expect(container.textContent).toContain('of 24h');
+    const bars = container.querySelectorAll('.h-2 span');
+    expect((bars[0] as HTMLElement).style.background).toBe('transparent');
+  });
+
+  it('renders unpolled vendor, degraded duration, latency/HTTP metadata, and linked incidents', () => {
+    const nowIso = new Date().toISOString();
+    status = { current: [
+      {
+        id: 'pending-v', name: 'Pending Vendor', url: 'https://pending.example', kind: 'statuspage',
+        note: 'brand new vendor', poll: null, since: null,
+      },
+      {
+        id: 'degraded-v', name: 'Degraded Vendor', url: 'https://degraded.example', kind: 'statuspage',
+        note: 'partial outage note', since: nowIso,
+        poll: {
+          indicator: 'minor', description: 'Slow responses', timestamp: nowIso,
+          latencyMs: 145, httpStatus: 200,
+          incidents: [
+            { open: true, title: 'API latency', status: 'identified', link: 'https://degraded.example/inc/1', updatedAt: nowIso },
+          ],
+        },
+      },
+    ] };
+    const { container } = render(<VendorStatusTab />);
+    expect(container.textContent).toContain('not polled yet');
+    expect(container.textContent).toContain('145ms');
+    expect(container.textContent).toContain('HTTP 200');
+    expect(container.textContent).toContain('degraded since');
+    expect(container.querySelector('a[href="https://degraded.example/inc/1"]')).not.toBeNull();
+  });
+
+  it('renders degraded vendors footer and timestamp in NowBanner', () => {
+    const nowIso = new Date().toISOString();
+    status = { current: [
+      { id: 'openai', name: 'OpenAI', url: 'https://status.openai.com', since: nowIso,
+        poll: { indicator: 'minor', description: 'Degraded API', incidents: [] } },
+    ] };
+    const { container } = render(<NowBanner rows={[row({ http_status: null, m15: 0, m60: 1 })] as never} at={nowIso} />);
+    expect(container.textContent).toContain('Vendors reporting trouble:');
+    expect(container.textContent).toContain('openai');
+    expect(container.textContent).toContain('as of');
   });
 });

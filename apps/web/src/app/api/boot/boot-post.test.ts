@@ -220,4 +220,70 @@ describe('POST /api/boot — remote', () => {
     const res = await post({ projectPath: '/srv/work/demo', host: 'cammy' });
     expect(res.status).toBe(200);
   });
+
+  it('boots with GNU screen when preferMultiplexer is screen', async () => {
+    const parentUuid = '11111111-2222-3333-4444-555555555555';
+    const res = await post({
+      projectPath: '/home/fox/git/demo',
+      preferMultiplexer: 'screen',
+      parentSessionUuid: parentUuid,
+      yolo: true,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      success: true,
+      multiplexer: 'screen',
+      command: 'screen -r demo',
+    });
+    expect(ran[0].cmd).toBe('screen');
+    expect(ran[0].args[0]).toBe('-dmS');
+    expect(ran[0].args[4]).toContain(`export UNFIREHOSE_PARENT_SESSION='${parentUuid}'`);
+  });
+
+  it('clones the repo on remote when missing and a safe local git remote exists', async () => {
+    execImpl = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (cmd === 'ssh' && joined.includes('test -d')) throw new Error('missing dir');
+      if (cmd === 'git' && args.includes('remote')) {
+        return { stdout: 'origin\thttps://github.com/example/demo.git (fetch)\n', stderr: '' };
+      }
+      if (cmd === 'git' && args.includes('rev-parse')) {
+        return { stdout: 'main\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const res = await post({ projectPath: '/srv/work/demo', host: 'cammy' });
+    expect(res.status).toBe(200);
+    expect(ran.some((r) => r.cmd === 'ssh' && r.args.join(' ').includes('git clone --'))).toBe(true);
+  });
+
+  it('falls back to mkdir -p on remote when no safe local git remote exists', async () => {
+    execImpl = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (cmd === 'ssh' && joined.includes('test -d')) throw new Error('missing dir');
+      if (cmd === 'git') throw new Error('not a git repo');
+      return { stdout: '', stderr: '' };
+    };
+    const res = await post({ projectPath: '/srv/work/demo', host: 'cammy' });
+    expect(res.status).toBe(200);
+    expect(ran.some((r) => r.cmd === 'ssh' && r.args.join(' ').includes('mkdir -p'))).toBe(true);
+  });
+
+  it('bootstraps missing tmux, node, and claude on remote host', async () => {
+    let claudeChecks = 0;
+    execImpl = async (cmd, args) => {
+      const joined = args.join(' ');
+      if (cmd === 'ssh' && joined.includes('which tmux')) throw new Error('no tmux');
+      if (cmd === 'ssh' && joined.includes('which node')) throw new Error('no node');
+      if (cmd === 'ssh' && joined.includes('which claude')) {
+        claudeChecks += 1;
+        if (claudeChecks === 1) throw new Error('no claude yet');
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const res = await post({ projectPath: '/srv/work/demo', host: 'cammy', yolo: true, prompt: 'go' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.bootstrapped).toEqual(['tmux', 'node', 'claude']);
+  });
 });

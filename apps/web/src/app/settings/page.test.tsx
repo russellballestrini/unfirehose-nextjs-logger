@@ -30,14 +30,27 @@ vi.mock('swr', () => {
 
 const vaultKeys: Record<string, string> = {};
 const preferred: string[] = [];
+const vaultState = {
+  ready: true,
+  unlocked: true,
+  exists: true,
+  create: vi.fn<(pw: string) => Promise<void>>(async () => {}),
+  unlock: vi.fn<(pw: string) => Promise<boolean>>(async () => true),
+  lock: vi.fn(),
+};
 vi.mock('@unturf/unfirehose-ui/VaultProvider', () => ({
   useVault: () => ({
-    ready: true, unlocked: true, exists: true, data: {},
+    ready: vaultState.ready,
+    unlocked: vaultState.unlocked,
+    exists: vaultState.exists,
+    data: {},
     getKey: (id: string) => vaultKeys[id] ?? '',
     setKey: (id: string, v: string) => { vaultKeys[id] = v; },
     removeKey: (id: string) => { delete vaultKeys[id]; },
     setPreferred: (id: string) => { preferred.push(id); },
-    lock: vi.fn(), unlock: vi.fn(),
+    lock: () => vaultState.lock(),
+    unlock: (pw: string) => vaultState.unlock(pw),
+    create: (pw: string) => vaultState.create(pw),
   }),
   VaultProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
@@ -66,6 +79,12 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  vaultState.ready = true;
+  vaultState.unlocked = true;
+  vaultState.exists = true;
+  vaultState.create = vi.fn<(pw: string) => Promise<void>>(async () => {});
+  vaultState.unlock = vi.fn<(pw: string) => Promise<boolean>>(async () => true);
+  vaultState.lock = vi.fn();
   settings = {
     unfirehose_display_name: 'fox', theme_accent_color: '#d40000',
     llm_commit_endpoint: '', llm_commit_model: '', display_currency: 'USD',
@@ -263,5 +282,49 @@ describe('the connection tab', () => {
     const view = await show();
     await tab('Connection');
     expect(view.container.textContent).not.toContain('undefined');
+  });
+});
+
+describe('VaultUnlockInline', () => {
+  it('validates minimum length, creates a new vault, and surfaces unexpected errors', async () => {
+    vaultState.unlocked = false;
+    vaultState.exists = false;
+    await show();
+    await tab('API Keys');
+
+    const input = screen.getByPlaceholderText('Choose a password (8+ chars)') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'short' } });
+    fireEvent.click(byText('Create Vault')!);
+    expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
+    expect(vaultState.create).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: 'long-secret-password' } });
+    fireEvent.click(byText('Create Vault')!);
+    await waitFor(() => expect(vaultState.create).toHaveBeenCalledWith('long-secret-password'));
+
+    vaultState.create = vi.fn<(pw: string) => Promise<void>>(async () => { throw new Error('crypto error'); });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(screen.getByText('Something went wrong')).toBeInTheDocument());
+  });
+
+  it('requires a password, reports wrong password, and unlocks on valid credentials', async () => {
+    vaultState.unlocked = false;
+    vaultState.exists = true;
+    vaultState.unlock = vi.fn<(pw: string) => Promise<boolean>>(async () => false);
+    await show();
+    await tab('API Keys');
+
+    const input = screen.getByPlaceholderText('Vault password') as HTMLInputElement;
+    fireEvent.click(byText('Unlock')!);
+    expect(screen.getByText('Enter a password')).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: 'wrong-pass' } });
+    fireEvent.click(byText('Unlock')!);
+    await waitFor(() => expect(screen.getByText('Wrong password')).toBeInTheDocument());
+
+    vaultState.unlock = vi.fn<(pw: string) => Promise<boolean>>(async () => true);
+    fireEvent.change(input, { target: { value: 'correct-pass' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(vaultState.unlock).toHaveBeenCalledWith('correct-pass'));
   });
 });

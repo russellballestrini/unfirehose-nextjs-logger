@@ -157,6 +157,91 @@ describe('GET — listing', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(ran.length).toBe(callsBefore);
   });
+
+  it('streams initial content and subsequent changed pane frames on local interval ticks', async () => {
+    vi.useFakeTimers();
+    let frame = '$ frame 1\n';
+    stdout = () => frame;
+    const decoder = new TextDecoder();
+
+    const res = await get('session=demo&window=main');
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream');
+    const reader = res.body!.getReader();
+
+    const first = await reader.read();
+    expect(decoder.decode(first.value)).toBe(`data: ${JSON.stringify('$ frame 1\n')}\n\n`);
+    expect(ran[0]).toContain('capture-pane -p -t demo:main -e');
+
+    // Unchanged frame does not push another chunk.
+    await vi.advanceTimersByTimeAsync(33);
+    expect(ran.length).toBe(2);
+
+    // Changed frame pushes a new SSE chunk.
+    frame = '$ frame 2\n';
+    await vi.advanceTimersByTimeAsync(33);
+    const second = await reader.read();
+    expect(decoder.decode(second.value)).toBe(`data: ${JSON.stringify('$ frame 2\n')}\n\n`);
+
+    await reader.cancel();
+  });
+
+  it('streams remote host pane at 300ms poll interval and closes on poll error', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    stdout = () => {
+      calls += 1;
+      if (calls === 1) return 'remote-initial';
+      if (calls === 2) return 'remote-updated';
+      return new Error('ssh connection dropped');
+    };
+    const decoder = new TextDecoder();
+
+    const res = await get('session=demo&window=0&host=cammy');
+    const reader = res.body!.getReader();
+
+    const first = await reader.read();
+    expect(decoder.decode(first.value)).toBe(`data: ${JSON.stringify('remote-initial')}\n\n`);
+    expect(ran[0]).toContain("ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -- cammy tmux 'capture-pane'");
+
+    // Remote polls at 300ms, so 100ms does not poll yet.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(calls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(200);
+    const second = await reader.read();
+    expect(decoder.decode(second.value)).toBe(`data: ${JSON.stringify('remote-updated')}\n\n`);
+
+    // Third tick fails and sends an Error frame before closing.
+    await vi.advanceTimersByTimeAsync(300);
+    const errChunk = await reader.read();
+    expect(decoder.decode(errChunk.value)).toContain('Error: Error: ssh connection dropped');
+    const end = await reader.read();
+    expect(end.done).toBe(true);
+  });
+
+  it('sends an Error frame and closes immediately when initial capture fails', async () => {
+    stdout = () => new Error('no such pane');
+    const decoder = new TextDecoder();
+
+    const res = await get('session=demo');
+    const reader = res.body!.getReader();
+
+    const first = await reader.read();
+    expect(decoder.decode(first.value)).toContain('Error: Error: no such pane');
+    const end = await reader.read();
+    expect(end.done).toBe(true);
+  });
+
+  it('closes the SSE stream automatically after the 30 minute max lifetime', async () => {
+    vi.useFakeTimers();
+    const res = await get('session=demo&host=cammy');
+    const reader = res.body!.getReader();
+
+    await reader.read();
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+    const end = await reader.read();
+    expect(end.done).toBe(true);
+  });
 });
 
 describe('POST — typing', () => {

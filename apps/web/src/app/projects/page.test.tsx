@@ -60,7 +60,10 @@ const status = (over: Record<string, unknown> = {}) => ({
 let answer: Record<string, unknown>;
 const posts = () => (global.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
   .filter(([, init]) => (init as { method?: string } | undefined)?.method === 'POST')
-  .map(([url, init]) => ({ url: String(url), body: JSON.parse((init as { body: string }).body) }));
+  .map(([url, init]) => {
+    const raw = (init as { body?: string } | undefined)?.body;
+    return { url: String(url), body: raw ? JSON.parse(raw) : null };
+  });
 
 beforeAll(() => {
   window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as never;
@@ -226,5 +229,74 @@ describe('the dirty repositories tab', () => {
     gitStatuses = undefined;
     const { container } = await openDirty();
     expect(container.textContent!.length).toBeGreaterThan(50);
+  });
+
+  it('generates commit messages, commits with push status, and pushes unpushed repos', async () => {
+    global.fetch = vi.fn(async (url: string) => {
+      if (url.includes('/git/suggest')) {
+        return { ok: true, json: async () => ({ message: 'feat: polish batch commit', provider: 'claude' }) };
+      }
+      return { ok: true, json: async () => ({ success: true, commit: 'abc1234', pushed: true }) };
+    }) as never;
+
+    const { container } = await openDirty();
+
+    await act(async () => { button('Generate All Messages').click(); });
+    await waitFor(() => expect((button('Commit All') as HTMLButtonElement).disabled).toBe(false));
+
+    await act(async () => { button('Commit All').click(); });
+    await waitFor(() => expect(posts().some((p) => p.url.endsWith('/-home-fox-git-demo/git') && p.body?.message === 'feat: polish batch commit')).toBe(true));
+
+    await act(async () => { button('Push All').click(); });
+    await waitFor(() => expect(posts().some((p) => p.url.endsWith('/-home-fox-git-other/git') && p.body?.action === 'push')).toBe(true));
+    expect(container.textContent).toContain('Dynamic Commits');
+  });
+
+  it('handles pushError, commit failure response, and fetch exceptions in commitOne and pushOne', async () => {
+    let commitCall = 0;
+    global.fetch = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method !== 'POST') {
+        return { ok: true, json: async () => ({ files: [] }) };
+      }
+      if (url.includes('/git/suggest')) {
+        return { ok: true, json: async () => ({ message: 'fix: edge case' }) };
+      }
+      const parsed = init?.body ? JSON.parse(init.body) : {};
+      if (parsed.action === 'push') {
+        return { ok: true, json: async () => ({ success: false, error: 'non-fast-forward' }) };
+      }
+      commitCall += 1;
+      if (commitCall === 1) {
+        return { ok: true, json: async () => ({ success: true, commit: 'deadbeef', pushed: false, pushError: 'auth failed' }) };
+      }
+      if (commitCall === 2) {
+        return { ok: true, json: async () => ({ success: false, error: 'nothing to commit' }) };
+      }
+      throw new Error('git daemon crashed');
+    }) as never;
+
+    // Give both projects dirty files so commitOne exercises pushError, !success, and catch
+    gitStatuses = {
+      '-home-fox-git-demo': status({ dirty: 2, unpushed: 1 }),
+      '-home-fox-git-other': status({ dirty: 1, unpushed: 1 }),
+    };
+
+    const { container } = await openDirty();
+    await act(async () => { button('Generate All Messages').click(); });
+    await waitFor(() => expect((button('Commit All') as HTMLButtonElement).disabled).toBe(false));
+
+    // Expand all so row status messages are visible
+    const expandBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('Expand All'));
+    if (expandBtn) await act(async () => { expandBtn.click(); });
+
+    await act(async () => { button('Commit All').click(); });
+    await waitFor(() => expect(commitCall).toBe(2));
+
+    // Second Commit All triggers catch branch on the repo that did not succeed
+    await act(async () => { button('Commit All').click(); });
+    await waitFor(() => expect(commitCall).toBe(3));
+
+    await act(async () => { button('Push All').click(); });
+    await waitFor(() => expect(posts().some((p) => p.body?.action === 'push')).toBe(true));
   });
 });

@@ -148,4 +148,50 @@ describe('unsandbox panel', () => {
     settings = {}; status = { connected: false };
     expect((await show()).container.textContent).toContain('unsandbox.com');
   });
+
+  it('toggles enabled state and saves secret key on Enter/blur', async () => {
+    await show();
+    const checkbox = document.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(posts().find(p => p.body?.key === 'unsandbox_enabled')?.body).toEqual({
+      action: 'set', key: 'unsandbox_enabled', value: 'false',
+    }));
+
+    const sk = secretField();
+    fireEvent.keyDown(sk, { key: 'Enter' });
+    fireEvent.blur(sk, { target: { value: '  unsb-sk-new  ' } });
+    await waitFor(() => expect(posts().find(p => p.body?.key === 'unsandbox_secret_key')?.body).toEqual({
+      action: 'set', key: 'unsandbox_secret_key', value: 'unsb-sk-new',
+    }));
+  });
+
+  it('surfaces fetch exceptions for test connection and boot', async () => {
+    global.fetch = vi.fn(async () => { throw new Error('socket hang up'); }) as never;
+    const { container } = await show();
+
+    await act(async () => { button(/test connection/)!.click(); });
+    await waitFor(() => expect(container.textContent).toContain('socket hang up'));
+
+    const prompt = document.querySelector('input[placeholder="initial prompt (optional)"]') as HTMLInputElement;
+    fireEvent.change(prompt, { target: { value: 'run tests' } });
+    fireEvent.keyDown(prompt, { key: 'Enter' });
+    await waitFor(() => expect(container.textContent).toContain('Error: socket hang up'));
+  });
+
+  it('displays disconnected status, single-session pluralization, network badge, and boot domain', async () => {
+    status = { connected: false, error: 'token expired' };
+    const view1 = await show();
+    expect(view1.container.textContent).toContain('token expired');
+    cleanup();
+
+    status = { connected: true, tier: 2, rateLimit: 14, maxSessions: 1, network: 'semitrust' };
+    answer = { sessionId: 'sess-xyz', domain: 'xyz.unsandbox.com' };
+    const view2 = await show();
+    const spans = [...view2.container.querySelectorAll('span')].map((s) => s.textContent);
+    expect(spans).toContain('1 session');
+    expect(spans).not.toContain('1 sessions');
+    expect(spans).toContain('semitrust');
+    await act(async () => { button(/Boot Claude/)!.click(); });
+    await waitFor(() => expect(view2.container.textContent).toContain('xyz.unsandbox.com'));
+  });
 });

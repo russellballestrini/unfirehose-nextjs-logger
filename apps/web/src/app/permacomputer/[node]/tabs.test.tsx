@@ -17,7 +17,14 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/permacomputer/cammy', useSearchParams: () => new URLSearchParams(),
 }));
 
-vi.mock('@/components/UPlotTimeChart', () => ({ UPlotTimeChart: () => null, default: () => null }));
+let lastUPlotProps: { onZoom?: (r: [number, number]) => void; onCursor?: (i: number | null) => void } = {};
+vi.mock('@/components/UPlotTimeChart', () => ({
+  UPlotTimeChart: (p: { onZoom?: (r: [number, number]) => void; onCursor?: (i: number | null) => void }) => {
+    lastUPlotProps = p;
+    return null;
+  },
+  default: () => null,
+}));
 
 beforeAll(() => {
   window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as never;
@@ -268,8 +275,8 @@ describe('node tab controls', () => {
  */
 describe('the node chart controls', () => {
   /** setZoomDomain, behaving like the real setState it stands in for. */
-  const zoomState = () => {
-    let domain: [number, number] | null = null;
+  const zoomState = (initial: [number, number] | null = null) => {
+    let domain: [number, number] | null = initial;
     const setZoomDomain = vi.fn((next: unknown) => {
       domain = typeof next === 'function'
         ? (next as (p: unknown) => [number, number] | null)(domain)
@@ -283,7 +290,8 @@ describe('the node chart controls', () => {
   const click = (el: Element | null) => act(() => { (el as HTMLElement)?.click(); });
 
   const withChart = (over: Record<string, unknown> = {}) => {
-    const z = zoomState();
+    const initial = (over.zoomDomain as [number, number] | null | undefined) ?? null;
+    const z = zoomState(initial);
     // Zooming goes through applyZoom (which refetches at the new range);
     // panning and reset go through setZoomDomain. Both are watched.
     const applyZoom = vi.fn();
@@ -339,7 +347,173 @@ describe('the node chart controls', () => {
   it('pans right the same way', () => {
     const z = withChart({ zoomDomain: [1_757_000_000_000, 1_757_000_030_000] });
     click(byTitle('Pan right ½ screen'));
-    expect(z.setZoomDomain).toHaveBeenCalled();
+    expect(z.get()).toEqual([1_757_000_015_000, 1_757_000_045_000]);
+  });
+
+  it('clamps pan right at liveMax so the view never drifts into future timestamps', () => {
+    const z = withChart({
+      zoomDomain: [1_757_000_040_000, 1_757_000_055_000],
+      liveDataMinMaxRef: ref({ min: 1_757_000_000_000, max: 1_757_000_060_000 }),
+    });
+    click(byTitle('Pan right ½ screen'));
+    expect(z.get()).toEqual([1_757_000_045_000, 1_757_000_060_000]);
+  });
+
+  it('widens range when panning left past liveMin while not on lifetime', () => {
+    const setRange = vi.fn();
+    const zoomDrivenRangeRef = ref(false);
+    const z = withChart({
+      zoomDomain: [1_757_000_005_000, 1_757_000_035_000],
+      range: '1h',
+      rangeRef: ref('1h'),
+      closestRangeForZoom: () => '3h',
+      setRange,
+      zoomDrivenRangeRef,
+      liveDataMinMaxRef: ref({ min: 1_757_000_000_000, max: 1_757_000_060_000 }),
+    });
+    click(byTitle('Pan left ½ screen'));
+    expect(setRange).toHaveBeenCalledWith('3h');
+    expect(zoomDrivenRangeRef.current).toBe(true);
+    expect(z.get()).toEqual([1_757_000_005_000 - 15_000, 1_757_000_035_000 - 15_000]);
+  });
+
+  it('clamps pan left at liveMin when already on lifetime range', () => {
+    const z = withChart({
+      zoomDomain: [1_757_000_005_000, 1_757_000_035_000],
+      range: 'all',
+      rangeRef: ref('all'),
+      liveDataMinMaxRef: ref({ min: 1_757_000_000_000, max: 1_757_000_060_000 }),
+    });
+    click(byTitle('Pan left ½ screen'));
+    expect(z.get()).toEqual([1_757_000_000_000, 1_757_000_030_000]);
+  });
+
+  it('returns null when pan covers the entire live range and preserves degenerate spans', () => {
+    const full = withChart({
+      zoomDomain: [1_757_000_000_000, 1_757_000_060_000],
+      range: 'all',
+      rangeRef: ref('all'),
+      liveDataMinMaxRef: ref({ min: 1_757_000_000_000, max: 1_757_000_060_000 }),
+    });
+    // Zero-span and sub-second zoom domains remain unchanged
+    const zero = zoomState([1_757_000_010_000, 1_757_000_010_000]);
+    cleanup();
+    render(<OverviewTab {...bag({ zoomDomain: [1_757_000_010_000, 1_757_000_010_000], setZoomDomain: zero.setZoomDomain })} />);
+    click(byTitle('Pan right ½ screen'));
+    expect(zero.get()).toEqual([1_757_000_010_000, 1_757_000_010_000]);
+
+    const tiny = zoomState([1_757_000_010_000, 1_757_000_010_500]);
+    cleanup();
+    render(<OverviewTab {...bag({ zoomDomain: [1_757_000_010_000, 1_757_000_010_500], setZoomDomain: tiny.setZoomDomain })} />);
+    click(byTitle('Pan right ½ screen'));
+    expect(tiny.get()).toEqual([1_757_000_010_000, 1_757_000_010_500]);
+
+    // Zoom in below 1000ms does not call applyZoom
+    const applyZoom = vi.fn();
+    cleanup();
+    render(<OverviewTab {...bag({ zoomDomain: [1_757_000_010_000, 1_757_000_011_000], applyZoom })} />);
+    click(byTitle('Zoom in 2×'));
+    expect(applyZoom).not.toHaveBeenCalled();
+
+    // Full-range clamp to null when panning left from [min+2s, max+2s] on 'all'
+    expect(full.get()).toEqual([1_757_000_000_000, 1_757_000_060_000]);
+    const exactFull = zoomState([1_757_000_002_000, 1_757_000_062_000]);
+    cleanup();
+    render(<OverviewTab {...bag({
+      zoomDomain: [1_757_000_002_000, 1_757_000_062_000],
+      range: 'all',
+      rangeRef: ref('all'),
+      setZoomDomain: exactFull.setZoomDomain,
+      liveDataMinMaxRef: ref({ min: 1_757_000_000_000, max: 1_757_000_060_000 }),
+    })} />);
+    click(byTitle('Pan left ½ screen'));
+    expect(exactFull.get()).toBeNull();
+  });
+
+  it('forwards chart drag zoom and debounced cursor hover callbacks', () => {
+    vi.useFakeTimers();
+    const applyZoom = vi.fn();
+    const setHoverInfo = vi.fn();
+    const hoverTimerRef = ref<ReturnType<typeof setTimeout> | null>(null);
+    const chartDataRef = ref<unknown[]>([]);
+    render(<OverviewTab {...bag({ applyZoom, setHoverInfo, hoverTimerRef, chartDataRef })} />);
+
+    act(() => { lastUPlotProps.onZoom?.([1_757_000_010_000, 1_757_000_040_000]); });
+    expect(applyZoom).toHaveBeenCalledWith(1_757_000_010_000, 1_757_000_040_000);
+
+    act(() => { lastUPlotProps.onCursor?.(0); });
+    act(() => { lastUPlotProps.onCursor?.(1); });
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(setHoverInfo).toHaveBeenCalledWith(expect.objectContaining({ watts: 150 }));
+
+    act(() => { lastUPlotProps.onCursor?.(0); });
+    act(() => { lastUPlotProps.onCursor?.(null); });
+    expect(setHoverInfo).toHaveBeenLastCalledWith(null);
+    vi.useRealTimers();
+  });
+
+  it('renders loading, CPU load, dirty/swap memory, network interfaces, disks, hot GPU, and 7+ containers', () => {
+    const loadingView = render(<OverviewTab {...bag({ sys: null, probe: null, probeLoading: true, chartData: [] })} />);
+    expect(loadingView.container.textContent).toContain('Probing...');
+    cleanup();
+
+    const containers = Array.from({ length: 7 }, (_, i) => ({
+      id: `cid-${i}-abcdef123456`,
+      name: `svc-${i}`,
+      runtime: i === 0 ? 'podman' : 'docker',
+      image: i === 0 ? '' : `img:${i}`,
+      rootComm: i === 0 ? 'nginx' : undefined,
+      viaCgroup: i === 0,
+      status: 'Up 1 hour',
+      ports: i === 0 ? '80/tcp' : '',
+      resources: { cpuPct: i === 0 ? '95.2' : '5.0', memUsed: 1048576, tasks: 4 },
+    }));
+
+    const { container } = render(<OverviewTab {...bag({
+      node: { ...bag().node, cpuModel: 'Xeon', cpuTdpWatts: 0 },
+      loadPerCore: 2.5,
+      memPct: 90,
+      mem: { totalGB: 64, usedGB: 58, availableGB: 6, buffersGB: 1, cachedGB: 2, shmemGB: 0.5, dirtyMB: 12, swapTotalGB: 8, swapUsedGB: 2.5 },
+      probe: {
+        ...bag().probe,
+        loadAvg: [80, 70, 60],
+        runnable: '4/300',
+        network: {
+          interfaces: [
+            { name: 'eth0', state: 'UP', addrs: '10.0.0.5/24' },
+            { name: 'lo', state: 'UP', addrs: '127.0.0.1/8' },
+          ],
+        },
+        disk: [
+          { device: '/dev/nvme0n1', mount: '/', used: '95G', size: '100G', usePct: 95 },
+          { device: '/dev/sda1', mount: '/data', used: '80G', size: '100G', usePct: 80 },
+          { device: '/dev/sdb1', mount: '/cold', used: '10G', size: '100G', usePct: 10 },
+          { device: 'tmpfs', mount: '/tmp', used: '1M', size: '1G', usePct: 1 },
+        ],
+        gpu: {
+          hasGpu: true,
+          nvidia: [
+            { name: 'RTX Hot', tempC: 84, fanPct: 90, powerDrawW: 340, powerLimitW: 350, memUsedMB: 23000, memTotalMB: 24576, gpuUtil: 99, memUtil: 95, pstate: 'P0' },
+            { name: 'RTX Warm', tempC: 70, fanPct: 0, powerDrawW: 200, powerLimitW: 350, memUsedMB: 4000, memTotalMB: 24576, gpuUtil: 50, memUtil: 40 },
+          ],
+          nvidiaProcesses: [{ pid: 99, name: '/usr/bin/llama-server', memMB: 16384 }],
+        },
+        containers,
+      },
+    })} />);
+
+    expect(container.textContent).toContain('unknown');
+    expect(container.textContent).toContain('dirty: 12MB');
+    expect(container.textContent).toContain('Swap: 2.5GB / 8GB');
+    expect(container.textContent).toContain('eth0');
+    expect(container.textContent).not.toContain('127.0.0.1/8');
+    expect(container.textContent).toContain('/dev/nvme0n1');
+    expect(container.textContent).not.toContain('tmpfs');
+    expect(container.textContent).toContain('RTX Hot');
+    expect(container.textContent).toContain('llama-server');
+    expect(container.textContent).toContain('podman');
+    expect(container.textContent).toContain('via cgroup');
+    expect(container.textContent).toContain('and 1 more');
   });
 
 });
