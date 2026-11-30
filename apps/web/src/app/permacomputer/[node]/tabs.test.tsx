@@ -903,3 +903,47 @@ describe('the containers tab', () => {
     expect(orderContainers([c, a, d, b]).map((x) => x.name)).toEqual(['b', 'a', 'd', 'c']);
   });
 });
+
+describe('SettingsTab interactions', () => {
+  it('updates cost tunables and SSH form fields in edit mode', () => {
+    const saveSetting = vi.fn();
+    const saveSshHost = vi.fn();
+    const setSshEditing = vi.fn();
+    const setSshForm = vi.fn((updater) => (typeof updater === 'function' ? updater({ name: 'cammy' }) : updater));
+
+    const view = render(<SettingsTab {...bag({ saveSetting, setSshEditing })} />);
+    fireEvent.click(view.getByText('Edit SSH Config'));
+    expect(setSshEditing).toHaveBeenCalledWith(true);
+    cleanup();
+
+    const editView = render(
+      <SettingsTab
+        {...bag({
+          sshEditing: true,
+          sshSaving: false,
+          sshForm: { name: 'cammy', hostname: '', port: '', user: '', identityFile: '', forwardAgent: 'yes' },
+          saveSetting,
+          saveSshHost,
+          setSshEditing,
+          setSshForm,
+        })}
+      />,
+    );
+    for (const input of Array.from(editView.container.querySelectorAll('input[type="number"]'))) {
+      fireEvent.change(input, { target: { value: '42' } });
+    }
+    expect(saveSetting).toHaveBeenCalled();
+
+    for (const input of Array.from(editView.container.querySelectorAll('input[type="text"]'))) {
+      fireEvent.change(input, { target: { value: 'updated' } });
+    }
+    const checkbox = editView.container.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(checkbox);
+    expect(setSshForm).toHaveBeenCalled();
+
+    fireEvent.click(editView.getByText('Save'));
+    expect(saveSshHost).toHaveBeenCalledTimes(1);
+    fireEvent.click(editView.getByText('Cancel'));
+    expect(setSshEditing).toHaveBeenCalledWith(false);
+  });
+});
