@@ -12,8 +12,6 @@ export function HarnessesTab(props: TabProps) {
   const {
     host,
     isLocal,
-    mem,
-    node,
     previewContent,
     previewRef,
     previewSession,

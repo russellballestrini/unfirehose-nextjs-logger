@@ -61,7 +61,6 @@ function Section({ title, children }: { title: string; children: React.ReactNode
  * is also the only documentation of what a tab depends on.
  */
 interface TabProps {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
 }
 
@@ -241,9 +240,7 @@ export function OverviewTab(props: TabProps) {
 /** The Harnesses tab. */
 export function HarnessesTab(props: TabProps) {
   const {
-    status,
     nicknames,
-    probe,
     probeSessionProcesses,
     probingSessions,
     serviceList,
@@ -251,7 +248,6 @@ export function HarnessesTab(props: TabProps) {
     sessionProcs,
   } = props;
       // Combine sessions + services, find claude/harness processes in each
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const entries: { id: string; name: string; type: string; state: string; procs: any[]; subtitle?: string | null; serviceName?: string | null }[] = [];
 
       for (const svc of serviceList) {
@@ -572,7 +568,7 @@ export function SessionsTab(props: TabProps) {
 
 /** The Ephemeral tab. */
 export function EphemeralTab(props: TabProps) {
-  const { cmd, cmdResult, cmdRunning, executeCommand, network, probe, setCmd, setNetwork } = props;
+  const { cmd, cmdResult, cmdRunning, executeCommand, network, setCmd, setNetwork } = props;
   return (
       <div className="space-y-6">
         <div className="flex items-center justify-between">

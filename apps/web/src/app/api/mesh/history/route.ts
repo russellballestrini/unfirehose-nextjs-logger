@@ -88,7 +88,11 @@ export async function GET(req: NextRequest) {
 
   let series = decimatePeaks(timeline, points);
   if (!wantNodes) {
-    series = series.map(({ nodes: _nodes, ...rest }) => rest);
+    series = series.map((point) => {
+      const rest = { ...point };
+      delete rest.nodes;
+      return rest;
+    });
   }
 
   const hostnames = distinctHostnames(rows);
@@ -124,7 +128,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'No nodes provided' }, { status: 400 });
   }
 
-  const written = insertMeshSnapshots(db, nodes);
+  insertMeshSnapshots(db, nodes);
 
   // No prune here — the worker's rollup tick folds 15s rows past the
   // 28-day boundary into mesh_snapshots_15m and deletes the source rows

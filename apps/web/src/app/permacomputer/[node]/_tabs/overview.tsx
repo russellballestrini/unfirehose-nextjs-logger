@@ -321,28 +321,6 @@ export function OverviewTab(props: TabProps) {
 
       {/* Time-Series Charts */}
       {chartData.length > 0 && (() => {
-        const tooltipStyle = { background: '#18181b', border: '1px solid #3f3f46', borderRadius: 4 };
-        // Tooltip pinned at top-left so it never covers the data line.
-        // No magnetic flip: that required a state update mid-mousemove, which
-        // forced a parent re-render of all 8 charts — the source of chop.
-        const tooltipPosition = { x: 60, y: 0 };
-        const fmtLabel = (v: any) => {
-          const n = typeof v === 'number' ? v : Number(v);
-          if (!Number.isFinite(n)) return String(v);
-          return new Date(n).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-        };
-        const xAxisProps = {
-          dataKey: 'tsMs',
-          type: 'number' as const,
-          scale: 'time' as const,
-          domain: (zoomDomain ?? ['dataMin', 'dataMax']) as [number | string, number | string],
-          tick: { fill: '#71717a', fontSize: 12 },
-          tickFormatter: (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
-          allowDataOverflow: true,
-        };
-        // recharts' built-in cursor and ReferenceArea are disabled — we render
-        // our own DOM overlay so neither requires React re-renders during drag.
-
         const last = chartData[chartData.length - 1];
 
         const dataMin: number = chartData[0].tsMs;

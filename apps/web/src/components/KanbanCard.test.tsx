@@ -161,12 +161,6 @@ describe('KanbanCard interactions', () => {
     if (!el) throw new Error('no Deploy button');
     return el;
   };
-  const node = (r: ReturnType<typeof show>, name: string) => {
-    const el = [...r.container.querySelectorAll('button')]
-      .find(b => b.textContent?.trim() === name);
-    if (!el) throw new Error(`no ${name} in the node picker`);
-    return el;
-  };
 
   it('turns the text into an editor when you click it', () => {
     const r = show();

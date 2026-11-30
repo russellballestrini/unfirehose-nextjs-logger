@@ -3,7 +3,6 @@ import { matchPromptsToCommits, type GitContext } from '@/lib/prompt-commits';
 import { NextRequest, NextResponse } from 'next/server';
 import { readProjectList } from '@unturf/unfirehose/projects-list';
 import { rollupTarget } from '@unturf/unfirehose/project-rollup';
-import { execFile } from 'child_process';
 import { getProjectActivity, getProjectModelActivity, getProjectRecentPrompts } from '@unturf/unfirehose/db/ingest';
 import { calcCostBreakdown, isSelfHosted } from '@unturf/unfirehose/pricing';
 import { ensurePricingHydrated } from '@unturf/unfirehose/pricing-sync';

@@ -96,16 +96,6 @@ const show = async () => {
 const button = (re: RegExp) =>
   [...document.querySelectorAll('button')].find(b => re.test(b.textContent ?? ''));
 
-/**
- * The page's visible text.
- *
- * Every page carries a JSON-LD block describing itself for machines, and
- * it names every project — so a plain textContent search finds a project
- * that is not on screen.
- */
-const visible = (c: HTMLElement) =>
-  c.textContent!.replace(/\{"@context[\s\S]*?\}\]?\}/g, '');
-
 describe('the projects list', () => {
   it('lists every project it was given', async () => {
     const { container } = await show();

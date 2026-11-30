@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { readFile } from 'fs/promises';
-import { execFile } from 'child_process';
 import path from 'path';
 import type { ProjectMetadata, GitRemote, GitCommit } from '@unturf/unfirehose/types';
 import { repoPathForProject } from '@unturf/unfirehose/db/repo-path';

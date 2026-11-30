@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, beforeAll, afterEach, vi } from 'vitest';
-import { render, screen, cleanup, act, waitFor } from '@testing-library/react';
+import { render, cleanup, act, waitFor } from '@testing-library/react';
 
 /**
  * What our tokens cost, across four tabs.

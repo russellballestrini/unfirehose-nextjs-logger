@@ -37,9 +37,6 @@ vi.mock('child_process', () => ({
     cb(null, { stdout: gitRemotesStdout }),
 }));
 
-const { GET } = await import('./route');
-const get = async () => (await GET()).json();
-
 const folded = (name: string, over: Record<string, unknown> = {}) => ({
   name, displayName: name.replace(/^-home-fox-git-/, ''), path: `/home/fox/git/${name.split('-').pop()}`,
   sessionCount: 3, totalMessages: 40, latestActivity: '2026-09-04T00:00:00Z', hasMemory: false,

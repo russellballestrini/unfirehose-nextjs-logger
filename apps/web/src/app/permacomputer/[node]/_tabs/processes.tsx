@@ -14,7 +14,10 @@ export function ProcessesTab(props: TabProps) {
   const { probe } = props;
   const [view, setView] = React.useState<ProcessView>('tree');
   const tree: any[] = Array.isArray(probe?.processTree) ? probe.processTree : [];
-  const top: any[] = Array.isArray(probe?.processes) ? probe.processes : [];
+  const top: any[] = React.useMemo(
+    () => (Array.isArray(probe?.processes) ? probe.processes : []),
+    [probe],
+  );
 
   // `ps -ejH` carries no cpu/mem; the CPU-sorted list does, for the top 50.
   // Join by pid so a hot process reads hot in the tree too.

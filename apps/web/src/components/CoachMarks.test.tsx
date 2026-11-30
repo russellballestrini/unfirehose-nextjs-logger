@@ -22,7 +22,7 @@ afterEach(cleanup);
 
 describe('CoachMarks', () => {
   it('shows three numbered hints beside their anchors on a first visit', async () => {
-    const { container } = render(<Page anchors={all} />);
+    render(<Page anchors={all} />);
     await act(async () => {});
     const hints = [...document.querySelectorAll('[data-coach-hint]')];
     expect(hints.map((h) => h.getAttribute('data-coach-hint'))).toEqual(all);
@@ -31,13 +31,13 @@ describe('CoachMarks', () => {
   });
 
   it('skips a hint whose anchor is not on the page', async () => {
-    const { container } = render(<Page anchors={[all[0], all[2]]} />);
+    render(<Page anchors={[all[0], all[2]]} />);
     await act(async () => {});
     expect([...document.querySelectorAll('[data-coach-hint]')].map((h) => h.getAttribute('data-coach-hint'))).toEqual([all[0], all[2]]);
   });
 
   it('stays dismissed under one key, and comes back after a reset', async () => {
-    const first = render(<Page anchors={all} />);
+    render(<Page anchors={all} />);
     await act(async () => {});
     fireEvent.click(document.querySelector('[data-coach-page] button')!);
     expect(document.querySelector('[data-coach-hint]')).toBeNull();
@@ -45,20 +45,20 @@ describe('CoachMarks', () => {
     expect(coachDismissed('dashboard')).toBe(true);
     cleanup();
 
-    const again = render(<Page anchors={all} />);
+    render(<Page anchors={all} />);
     await act(async () => {});
     expect(document.querySelector('[data-coach-hint]')).toBeNull();
     cleanup();
 
     resetCoachMarks();
-    const back = render(<Page anchors={all} />);
+    render(<Page anchors={all} />);
     await act(async () => {});
     expect(document.querySelectorAll('[data-coach-hint]')).toHaveLength(3);
   });
 
   it('survives a broken stored value', async () => {
     localStorage.setItem(COACH_STORAGE_KEY, '{not json');
-    const { container } = render(<Page anchors={all} />);
+    render(<Page anchors={all} />);
     await act(async () => {});
     expect(document.querySelectorAll('[data-coach-hint]')).toHaveLength(3);
   });

@@ -1,7 +1,7 @@
 import { buildWhere, clampInt } from '@/lib/sql-filters';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
-import { OPEN_TODO_SQL, INACTIVE_DAYS_SQL, MESSAGE_COUNT_SQL, OPEN_TODO_COUNT_SQL } from '@unturf/unfirehose/db/session-facts';
+import { INACTIVE_DAYS_SQL, MESSAGE_COUNT_SQL, OPEN_TODO_COUNT_SQL } from '@unturf/unfirehose/db/session-facts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 

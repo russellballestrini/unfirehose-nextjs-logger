@@ -57,7 +57,7 @@ interface DirtyCache {
  */
 export function ProjectRow(props: any) {
   const {
-    project, gitStatuses, getAction, expanded, setExpanded, details,
+    project, gitStatuses, getAction, expanded, details,
     toggleExpand, commitOne, pushOne, suggestOne, updateAction,
     pendingFileAction, requestFileAction,
   } = props;

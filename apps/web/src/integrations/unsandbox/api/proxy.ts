@@ -52,7 +52,6 @@ async function apiPost(publicKey: string, secretKey: string, apiPath: string, pa
   const headers = authHeaders(publicKey, secretKey, 'POST', apiPath, payload);
   const res = await fetch(`${API_BASE}${apiPath}`, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(timeout) });
   const text = await res.text();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let data: any;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}: ${text}`);
@@ -122,7 +121,7 @@ interface ActionContext {
 
 type Action = (ctx: ActionContext) => Promise<NextResponse>;
 
-const test: Action = async ({ publicKey, secretKey, body }) => {
+const test: Action = async ({ publicKey, secretKey }) => {
   // Quick connectivity test — GET /keys/self
   try {
     const path = '/keys/self';
@@ -138,7 +137,7 @@ const test: Action = async ({ publicKey, secretKey, body }) => {
   }
 };
 
-const probe: Action = async ({ publicKey, secretKey, body }) => {
+const probe: Action = async ({ publicKey, secretKey }) => {
   // Run a system probe on unsandbox to get CPU, memory, GPU, etc.
   const probeScript = `#!/bin/bash
 echo "---JSON---"
@@ -299,7 +298,6 @@ const createService: Action = async ({ publicKey, secretKey, body }) => {
 
     // Ports must be an array of integers (matching SDK format)
     const portsArray = (ports || '80').toString().split(',').map((p: string) => parseInt(p.trim())).filter((p: number) => !isNaN(p));
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const svcPayload: any = { name, ports: portsArray };
     if (finalBootstrap) svcPayload.bootstrap = finalBootstrap;
     if (network) svcPayload.network = network;

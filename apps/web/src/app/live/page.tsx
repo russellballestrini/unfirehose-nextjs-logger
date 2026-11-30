@@ -199,8 +199,8 @@ function ToolDetailText({ name, detail, pretty }: { name: string; detail: string
  */
 export function LiveEntry(props: any) {
   const {
-item, i, reasoningOnly, showThinking, expanded, setExpanded,
-    getColorForSession, sessionNames, now, entries, hoveredEntry,
+item, i, reasoningOnly, showThinking,
+    getColorForSession, entries, hoveredEntry,
     mostRecentOutputIdx, onEntryMouseEnter, onEntryMouseLeave, onEntryPointerDown, onEntryTap, chain,
     prettyShell = false,
   } = props;

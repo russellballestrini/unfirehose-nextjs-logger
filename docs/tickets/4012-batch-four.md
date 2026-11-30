@@ -1,6 +1,6 @@
 # 4012: Batch four — what shipping batch three taught us, then reach
 
-**Status:** open, ready for a web session
+**Status:** shipped 2026-11-30 (all 15 items; released in v1.5.0)
 **Project:** unfirehose-nextjs-logger
 **Estimated:** several sessions
 **Owner:** web session; fox reviews
@@ -167,3 +167,18 @@ and a fixture-driven test for the event shape.
 Cursor and OpenCode readers stay off until their formats hold still.
 Monetization direction is unchanged: none. unsandbox remains behind its
 flag; its removal is a separate decision.
+
+## Outcome, items 1–15 (2026-11-30)
+- **1 (rem):** `backfillLedger` periodic tick moved out of `apps/worker/src/main.ts` into `apps/worker/src/payloads.ts` (`createLedgerBackfillTick`, `LEDGER_BACKFILL_TICK_MS`).
+- **2 (rem):** Added editable `EnergyProviderNodes` table in `apps/web/src/app/settings/` wired to `energy_provider_nodes` via `/api/settings`, with known mesh node suggestions and validation.
+- **3:** Split all six high-CRAP functions (`analyzeStatement`, `gitRules`, `writeRules` in `action-ledger.ts`; `splitTopLevel` in `shell-pretty.ts`; `exportTrainingSet` in `training-export.ts`; `buildMonthlyCostReport` in `cost-report.ts`; `extractTodosFromEntry` in `db/ingest-todos.ts`) to CC ≤ 20 with branch unit tests.
+- **4:** Decoupled `scripts/quality/reports.test.ts` from live coverage via a self-contained temp fixture and added staleness warnings in `scripts/quality/report-crap.ts` (`findStaleCoverage`).
+- **5:** Cleared all ESLint warnings in `apps/web` to zero and promoted warnings to errors (`eslint --max-warnings 0`).
+- **6:** Added `scripts/backup.ts` (online SQLite `.backup()`, attachments, manifest, mode `0600` `.tar.gz`), `scripts/restore.ts` (Tar-Slip validation, `PRAGMA quick_check`, atomic swap, `--dry-run`), `make backup` / `make restore` targets, and `checkBackup` in `scripts/doctor-checks.ts`.
+- **7:** Added Fleet view (`apps/web/src/app/fleet/page.tsx` + `GET /api/fleet`) surfacing per-host and per-seat activity, tokens, and costs from `fleet-roots` conventions.
+- **8:** Added zero-dependency `Ctrl-K` / `Cmd-K` `CommandPalette` + unified `GET /api/search` across projects, sessions, nodes, todos, action ledger, and bounded message/thinking snippets, wired into `RootLayout` and `Sidebar`.
+- **9:** Completed accessibility pass (`TabStrip` roving-focus keyboard nav across all page tab strips, `aria-label`s, `aria-current`, chart `role="img"` + `.sr-only` summaries, `Gauge` progressbar semantics, WCAG AA light-theme contrast, global `:focus-visible`, and shared DOM a11y smoke assertions).
+- **10:** Added in-app `/docs` and `/docs/[...slug]` routes (`docs-loader.ts` allowlisted path-confined index over `docs/architecture/*.md`, `packages/schema/SPEC.md`, `packages/schema/docs/**/*.md`, and `llms.txt`) with sidebar search and safe Markdown rendering; `/docs/architecture/node-score` now resolves in-app.
+- **12 & 14:** Extended `vllm-metrics.ts`, `vllm-sample.ts`, and `vllm_cache_samples` migration with `requests_total`, `vllm_version`, `instance_id`, hardware-ceiling delta rejection (`computeVllmDeltas`, `DEFAULT_VLLM_CEILINGS`), daily summaries (`summarizeVllmWindow`), and input/output Wh split (`splitInputOutputWh`).
+- **13:** Added `shared` column on `energy_attribution_15m`, bumped `ENERGY_RULES_VERSION` to `5`, and downgraded `energySource` to `'shared'` when valid vLLM prompt deltas exceed attributed local prompt+cache tokens.
+- **15 (+ 4013 item 5):** Added `proxy` harness (`proxy-adapter.ts`, `proxy-energy.ts`, `proxy_request_energy` table, `packages/schema/docs/harnesses/proxy.md`, schema enum + conformance) with per-request prefill/decode marginal & allocated Wh attribution verified to the millijoule.

@@ -65,8 +65,6 @@ const show = async () => {
   return view;
 };
 
-const byText = (s: string) =>
-  [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === s);
 /** The spawn button names the host it will spawn on. */
 const spawn = () =>
   [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Spawn on'));

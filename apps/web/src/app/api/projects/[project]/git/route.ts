@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { execFile } from 'child_process';
 import { readFile, unlink, appendFile, realpath, lstat } from 'fs/promises';
 import { basename, dirname, join, sep } from 'path';
 import { getSetting } from '@unturf/unfirehose/db/ingest';
@@ -149,7 +148,7 @@ export async function POST(
         if (msg.includes('fetch first') || msg.includes('failed to push') || msg.includes('rejected')) {
           try {
             await gitExec(repoPath, ['pull', '--rebase'], { timeout: 30000 });
-          } catch (rebaseErr: any) {
+          } catch {
             // Conflict — abort so the repo isn't left mid-rebase
             await gitExec(repoPath, ['rebase', '--abort']).catch(() => {});
             return NextResponse.json({ success: false, error: 'Remote has conflicts that need manual resolution' }, { status: 409 });

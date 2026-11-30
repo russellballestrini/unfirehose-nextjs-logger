@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { execFile } from 'child_process';
 import { readdir, readFile, realpath, stat } from 'fs/promises';
 import path from 'path';
 import { Timing } from '@/lib/timing';
@@ -7,8 +6,6 @@ import { repoPathForProject } from '@unturf/unfirehose/db/repo-path';
 import { gitExec } from '@unturf/unfirehose/git-exec';
 
 import { treeCache, treeKey } from '@/lib/project-caches';
-
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/^~@{}-]+$/;
 

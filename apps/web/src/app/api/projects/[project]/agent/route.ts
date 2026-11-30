@@ -1,6 +1,6 @@
 import { readGitState } from '@/lib/git-state';
 import { NextRequest, NextResponse } from 'next/server';
-import { execFile, spawn } from 'child_process';
+import { spawn } from 'child_process';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import { getProjectRecentPrompts } from '@unturf/unfirehose/db/ingest';
 import { uuidv7 } from '@unturf/unfirehose/uuidv7';

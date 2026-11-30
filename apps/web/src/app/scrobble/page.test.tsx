@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, beforeAll, afterEach, vi } from 'vitest';
-import { render, cleanup, act, waitFor, fireEvent } from '@testing-library/react';
+import { render, cleanup, act, fireEvent } from '@testing-library/react';
 
 /**
  * A public profile built out of our own logs.
@@ -77,10 +77,6 @@ const full = (over: Record<string, unknown> = {}) => ({
   sessionStats: { avgDurationMs: 1_800_000 },
   ...over,
 });
-
-const posts = () => (global.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
-  .filter(([, init]) => (init as { method?: string } | undefined)?.method === 'POST')
-  .map(([url, init]) => ({ url: String(url), body: JSON.parse((init as { body: string }).body) }));
 
 beforeAll(() => {
   window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as never;

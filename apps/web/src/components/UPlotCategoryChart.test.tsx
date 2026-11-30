@@ -229,7 +229,7 @@ describe('guide lines and the legend', () => {
       refLines={[{ value: 3, color: '#f00', label: '$3 actual' }]} />);
     const draw = opts().hooks.draw[0];
     const calls: string[] = [];
-    const ctx = new Proxy({}, { get: (_t, k) => (k === 'canvas' ? undefined : (..._a: unknown[]) => { calls.push(String(k)); }) });
+    const ctx = new Proxy({}, { get: (_t, k) => (k === 'canvas' ? undefined : () => { calls.push(String(k)); }) });
     const u = { ctx, bbox: { left: 0, width: 100 }, valToPos: vi.fn(() => 42) };
     draw(u);
     expect(u.valToPos).toHaveBeenCalledWith(3, 'y', true);

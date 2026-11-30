@@ -179,7 +179,7 @@ describe('the cloud node page', () => {
   });
 
   it('will not run an empty command', async () => {
-    const { container } = await show();
+    await show();
     await tab('Ephemeral');
     const run = button(/^run$|execute/i) as HTMLButtonElement | undefined;
     if (run) expect(run.disabled).toBe(true);

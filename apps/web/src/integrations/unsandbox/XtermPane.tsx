@@ -180,7 +180,7 @@ export function XtermPane({
       sendKeysRef.current = null;
       onConnect(false);
     };
-  }, [sessionId, sendKeysRef, onConnect]);
+  }, [sessionId, sendKeysRef, onConnect, onServiceState]);
 
   return <div ref={containerRef} className="h-full w-full" />;
 }

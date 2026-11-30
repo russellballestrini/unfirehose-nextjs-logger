@@ -18,7 +18,6 @@ import { formatBytes } from '@unturf/unfirehose/format';
  * depends on.
  */
 export interface TabProps {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
 }
 

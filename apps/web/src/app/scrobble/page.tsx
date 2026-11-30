@@ -5,10 +5,9 @@ import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
 import { Fragment, useState } from 'react';
 import useSWR from 'swr';
-import { formatTokens, formatCost } from '@unturf/unfirehose/format';
+import { formatTokens } from '@unturf/unfirehose/format';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
-import { StatCard } from '@unturf/unfirehose-ui/StatCard';
 import { StatStrip, Stat, StatDivider, costSub } from '@unturf/unfirehose-ui/StatStrip';
 import { TimeRangeSelect, useTimeRange, getTimeRangeFrom } from '@unturf/unfirehose-ui/TimeRangeSelect';
 import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
@@ -86,14 +85,11 @@ export default function ScrobblePage() {
   // no split — those cards keep their plain-language sub and no price, which
   // is honest; a missing price must never render as $0.
   const cs = lt.costSplit;
-  const priced = (usd: number | undefined, tail: string) =>
-    usd == null ? tail : `${formatCost(usd)} · ${tail}`;
   const { streaks, activity, timeSeries } = view;
   const rangeLabel = range === 'all' ? 'lifetime' : `last ${range.replace('d', ' days')}`;
   // An older payload has no grain: the figures are lifetime whatever the
   // selector says, and the page should say so rather than mislabel them.
   const figuresLabel = view.sliced ? rangeLabel : 'lifetime';
-  const projects = payload.projects ?? [];
   const badges = payload.badges ?? [];
   const earnedBadges = badges.filter((b: any) => b.earned);
   const nextBadges = badges.filter((b: any) => !b.earned && b.progress > 0.3).slice(0, 4);

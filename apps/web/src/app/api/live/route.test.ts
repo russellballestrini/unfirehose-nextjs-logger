@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 const readdirMock = vi.fn().mockResolvedValue([]);
 const statMock = vi.fn().mockRejectedValue(new Error('no file'));
 const watchClose = vi.fn();
-const watchMock = vi.fn((..._args: unknown[]) => ({ close: watchClose }));
+const watchMock = vi.fn<(...args: unknown[]) => { close: typeof watchClose }>(() => ({ close: watchClose }));
 
 vi.mock('fs/promises', () => ({
   readdir: (...args: unknown[]) => readdirMock(...args),

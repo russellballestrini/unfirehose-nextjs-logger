@@ -339,7 +339,9 @@ export function parseCpuTopology(raw: string): CpuTopology | null {
   }
 
   return {
-    cores: cores.map(({ l2: _l2, l3: _l3, ...c }) => c),
+    cores: cores.map(({ coreId, pkg, die, clusterKey, clusterSize, maxKhz, tier, threads }): TopoCore => ({
+      coreId, pkg, die, clusterKey, clusterSize, maxKhz, tier, threads,
+    })),
     hybrid,
     clusterLevel,
     packages: pkgs.size,

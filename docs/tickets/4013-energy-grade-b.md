@@ -1,6 +1,6 @@
 # 4013: Energy audit to grade B — counters and request ids, no new hardware
 
-**Status:** our side shipped 2026-10-26 (items 1 to 4 and 6; item 5 waits for the proxy's events); fox's three node steps open
+**Status:** our side complete 2026-11-30 (items 1–7 shipped, including proxy per-request attribution and monthly report energy grade); remaining node step: apply `energy-counters` + `energy-counters.nvml` on `ryu` (`ai-3060.foxhop.net`)
 **Project:** unfirehose-nextjs-logger
 **Estimated:** two sessions for our side; fox's steps are minutes each
 **Owner:** web session; fox for the node-side steps

@@ -3,7 +3,7 @@
 
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import useSWR from 'swr';
@@ -31,7 +31,7 @@ const DROP_STYLES = `
 function TmuxHeader(props: any) {
   const {
     host, isContainer, terminal, connected, serviceState, interactive, setInteractive,
-    termRef, disconnecting, enqueueKeys, handleDisconnect,
+    disconnecting, enqueueKeys, handleDisconnect,
     nick, sessionId,
   } = props;
   return (
@@ -341,7 +341,10 @@ export default function TmuxViewerPage() {
     fetcher,
     { refreshInterval: 5000 }
   );
-  const windows: { index: string; name: string; active: boolean }[] = windowsData?.windows ?? [];
+  const windows: { index: string; name: string; active: boolean }[] = useMemo(
+    () => windowsData?.windows ?? [],
+    [windowsData?.windows],
+  );
 
   // Auto-switch if active window no longer exists in the windows list
   useEffect(() => {

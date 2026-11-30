@@ -2,7 +2,7 @@
 
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
-import { use, useEffect, useState, useRef, useCallback } from 'react';
+import { use, useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
 
@@ -119,7 +119,7 @@ export default function SessionViewerPage({
     `/api/sessions/${sessionId}?project=${project}&types=user,assistant,system,tool`,
     fetcher,
   );
-  const entries: ViewerEntry[] = sessionData?.entries ?? [];
+  const entries: ViewerEntry[] = useMemo(() => sessionData?.entries ?? [], [sessionData?.entries]);
 
   // Provenance: recomputed from the file on every refresh (live=1), so
   // the badge is the journal AS IT IS, not as ingest last saw it. The

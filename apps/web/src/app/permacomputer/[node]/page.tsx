@@ -28,9 +28,7 @@ type BootStatus = { state: 'idle' } | { state: 'verifying' } | { state: 'success
 const TABS = ['Overview', 'Harnesses', 'Processes', 'Containers', 'Bootstrap', 'Settings'] as const;
 type Tab = (typeof TABS)[number];
 import { OverviewTab, HarnessesTab, ProcessesTab, ContainersTab, BootstrapTab, SettingsTab } from './tabs';
-import { harnessesFor } from '@/lib/harnesses';
-
-const HARNESSES = harnessesFor('node');
+import type { Harness } from '@/lib/harnesses';
 
 export default function NodeDetailPage() {
   const { node: nodeParam } = useParams<{ node: string }>();
@@ -127,7 +125,7 @@ export default function NodeDetailPage() {
   const chartDataRef = useRef<any[]>([]);
   // Hover details — only state update from mouse activity, debounced 200ms.
   // null = mouse not over any chart (hide).
-  const [hoverInfo, setHoverInfo] = useState<any | null>(null);
+  const [, setHoverInfo] = useState<any | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleHover = useCallback((ts: number) => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
@@ -297,7 +295,7 @@ export default function NodeDetailPage() {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('mouseup', onUp);
     };
-  }, [updateCursors, updateDragRects, scheduleHover]);
+  }, [updateCursors, updateDragRects, scheduleHover, applyZoom]);
 
   // Bootstrap harness state
   const [bootStatuses, setBootStatuses] = useState<Record<string, BootStatus>>({});
@@ -410,7 +408,7 @@ export default function NodeDetailPage() {
     setSshSaving(false);
   };
 
-  const bootHarness = useCallback(async (harness: typeof HARNESSES[0]) => {
+  const bootHarness = useCallback(async (harness: Harness) => {
     setBootStatuses(prev => ({ ...prev, [harness.id]: { state: 'verifying' } }));
     try {
       const res = await fetch('/api/harness/verify', {

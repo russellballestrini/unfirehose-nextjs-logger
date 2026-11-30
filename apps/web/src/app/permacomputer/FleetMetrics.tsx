@@ -7,7 +7,6 @@ import { useStickyState } from '@unturf/unfirehose-ui/useStickyState';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
 import { UPlotTimeChart, type UPlotSeries } from '@/components/UPlotTimeChart';
 import { getKwhRate } from '@unturf/unfirehose/pricing';
-import { fmtLocalDateTime } from '@/lib/local-time';
 import { useMeshScore, type MeshScoreInputs } from './useMeshScore';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -120,7 +119,6 @@ export function FleetMetricsChart({ blendedKwhRate }: { blendedKwhRate: number }
     { key: 'gpuVramPct', label: 'VRAM avg', stroke: '#d40000', width: 2.5 },
     ...hostsWithGpu.map(h => ({ key: `gpuVram:${h}`, label: h, stroke: hostColor(h, hostsWithGpu), width: 1 } as UPlotSeries)),
   ];
-  const tipLabel = fmtLocalDateTime;
   const tz = typeof window !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
   const ranges: { label: string; h: number }[] = [
     { label: '6h', h: 6 }, { label: '24h', h: 24 }, { label: '7d', h: 168 },

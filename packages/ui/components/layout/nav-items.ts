@@ -36,12 +36,14 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/rate-limits', label: 'Refusals', icon: '⏳' },
   { href: '/actions', label: 'Actions', icon: '⚑' },
   { href: '/reports', label: 'Reports', icon: '▦' },
+  { href: '/fleet', label: 'Fleet', icon: '◈' },
   { href: '/logs', label: 'All Logs', icon: '≡' },
   // Configure
   { separator: 'configure' },
   { href: '/scrobble', label: 'Scrobble', icon: '♪' },
   { href: '/permacomputer', label: 'Permacomputer', icon: '▣' },
   { href: '/schema', label: 'Schema', icon: '{' },
+  { href: '/docs', label: 'Docs', icon: '§' },
   { href: '/settings', label: 'Settings', icon: '⚙' },
   // Dev — local-only tools, hidden in production builds
   { separator: 'dev' },
