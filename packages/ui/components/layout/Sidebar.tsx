@@ -1,10 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import useSWR from 'swr';
 import { NAV_ITEMS, isLink, visibleNavLinks, type NavLink } from './nav-items';
+
+const OPEN_COMMAND_PALETTE_EVENT = 'unfirehose:open-command-palette';
 
 const fetcher = (url: string) =>
   fetch(url).then(async (r) => {
@@ -33,6 +35,7 @@ function shortName(name: string, displayName?: string): string {
 export function Sidebar() {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
 
   // A link tapped in our drawer lands on a new page; the drawer should not
   // still be covering it.
@@ -40,10 +43,20 @@ export function Sidebar() {
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        menuBtnRef.current?.focus();
+      }
+    };
     globalThis.addEventListener('keydown', onKey);
     return () => globalThis.removeEventListener('keydown', onKey);
   }, [open]);
+
+  const openCommandPalette = () => {
+    setOpen(false);
+    globalThis.dispatchEvent(new Event(OPEN_COMMAND_PALETTE_EVENT));
+  };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const { data: activityData } = useSWR<any[]>('/api/projects/activity?days=7', fetcher, { refreshInterval: 30000 });
@@ -60,13 +73,14 @@ export function Sidebar() {
       <Link
         key={item.href}
         href={item.href}
-        className={`flex items-center gap-3 px-3 py-2 lg:py-1.5 min-h-10 lg:min-h-0 rounded text-base transition-colors ${
+        aria-current={isActive ? 'page' : undefined}
+        className={`flex items-center gap-3 px-3 py-2 lg:py-1.5 min-h-10 lg:min-h-0 rounded text-base transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
           isActive
             ? 'bg-[var(--color-accent)]/15 text-[var(--color-accent)]'
             : 'text-[var(--color-muted)] hover:text-[var(--color-foreground)] hover:bg-[var(--color-accent)]/8'
         }`}
       >
-        <span className={`font-bold w-4 text-center ${isActive ? 'text-[var(--color-accent)]' : 'text-[var(--color-border)]'}`}>
+        <span aria-hidden="true" className={`font-bold w-4 text-center ${isActive ? 'text-[var(--color-accent)]' : 'text-[var(--color-border)]'}`}>
           {item.icon}
         </span>
         {item.label}
@@ -78,46 +92,65 @@ export function Sidebar() {
     <>
     <header
       data-mobile-bar
-      className="lg:hidden shrink-0 grid grid-cols-[auto_1fr] items-center gap-3 px-2 h-14 bg-[var(--color-surface)] border-b border-[var(--color-border)]"
+      className="lg:hidden shrink-0 grid grid-cols-[auto_1fr_auto] items-center gap-3 px-2 h-14 bg-[var(--color-surface)] border-b border-[var(--color-border)]"
     >
       <button
+        ref={menuBtnRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-label={open ? 'Close menu' : 'Open menu'}
         aria-expanded={open}
         aria-controls="site-nav"
-        className="w-11 h-11 grid place-items-center rounded text-2xl leading-none text-[var(--color-foreground)] hover:bg-[var(--color-surface-hover)] cursor-pointer"
+        className="w-11 h-11 grid place-items-center rounded text-2xl leading-none text-[var(--color-foreground)] hover:bg-[var(--color-surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
       >
-        {open ? '\u00d7' : '\u2630'}
+        <span aria-hidden="true">{open ? '\u00d7' : '\u2630'}</span>
       </button>
-      <Link href="/" className="block py-2 font-black leading-none text-2xl whitespace-nowrap" style={{ letterSpacing: '-0.04em' }}>
+      <Link href="/" className="block py-2 font-black leading-none text-2xl whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] rounded" style={{ letterSpacing: '-0.04em' }}>
         <span className="text-[var(--color-foreground)]">un</span><span className="text-[var(--color-accent)]">firehose</span>
       </Link>
+      <button
+        type="button"
+        onClick={openCommandPalette}
+        aria-label="Open command palette"
+        className="px-2.5 h-9 rounded border border-[var(--color-border)] text-xs text-[var(--color-muted)] hover:text-[var(--color-foreground)] hover:bg-[var(--color-surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+      >
+        ⌘K
+      </button>
     </header>
     {open && (
       <div
         data-nav-backdrop
         aria-hidden="true"
-        onClick={() => setOpen(false)}
+        onClick={() => { setOpen(false); menuBtnRef.current?.focus(); }}
         className="lg:hidden fixed inset-0 z-40 bg-black/60"
       />
     )}
     <aside
       id="site-nav"
+      aria-label="Navigation drawer"
       data-open={open ? 'true' : 'false'}
       className={`w-72 max-w-[85vw] shrink-0 bg-[var(--color-surface)] border-r border-[var(--color-border)] flex flex-col h-screen overflow-y-auto
         fixed inset-y-0 left-0 z-50 transition-[translate,visibility] duration-200 ease-out ${open ? 'translate-x-0' : '-translate-x-full invisible lg:visible'}
         lg:sticky lg:top-0 lg:z-auto lg:translate-x-0 lg:max-w-none`}
     >
       <div className="px-6 py-8 border-b border-[var(--color-border)]">
-        <Link href="/" className="block">
+        <Link href="/" className="block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] rounded">
           <h1 className="font-black leading-none whitespace-nowrap" style={{ fontSize: '3.2rem', letterSpacing: '-0.06em', WebkitTextStroke: '0.5px currentColor' }}>
             <span className="text-[var(--color-foreground)]">un</span><span className="text-[var(--color-accent)]">firehose</span>
           </h1>
           <p className="text-base text-[var(--color-muted)] mt-3 tracking-wide uppercase font-bold">nextjs logger</p>
         </Link>
+        <button
+          type="button"
+          onClick={openCommandPalette}
+          aria-label="Search or jump to page (Ctrl+K)"
+          className="mt-4 w-full flex items-center justify-between px-3 py-1.5 rounded border border-[var(--color-border)] bg-[var(--color-background)]/60 text-xs text-[var(--color-muted)] hover:text-[var(--color-foreground)] hover:border-[var(--color-accent)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+        >
+          <span>Search…</span>
+          <kbd className="font-mono opacity-80">Ctrl+K</kbd>
+        </button>
       </div>
-      <nav className="flex-1 p-2">
+      <nav aria-label="Main navigation" className="flex-1 p-2">
         {VISIBLE_NAV_ITEMS.map((item, i) => {
           if (!isLink(item)) {
             return (

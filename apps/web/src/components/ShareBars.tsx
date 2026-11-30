@@ -23,7 +23,7 @@ export interface Share {
 }
 
 export function ShareBars({
-  data, format, topN = 8, className = '', empty,
+  data, format, topN = 8, className = '', empty, label = 'Share breakdown',
 }: {
   data: Share[];
   /** How to print a value: tokens, dollars, counts. */
@@ -34,6 +34,8 @@ export function ShareBars({
   /** What to say when there is nothing to divide; the caller knows which
    *  empty it is — a first run, or a quiet range. */
   empty?: ReactNode;
+  /** Accessible chart title for screen readers. */
+  label?: string;
 }) {
   const sorted = [...data].filter((d) => d.value > 0).sort((a, b) => b.value - a.value);
   const total = sorted.reduce((s, d) => s + d.value, 0);
@@ -45,26 +47,38 @@ export function ShareBars({
     ? [...head, { name: `other (${tail.length})`, fullName: `${tail.length} smaller`, value: tail.reduce((s, d) => s + d.value, 0), color: 'var(--color-muted)' }]
     : head;
   const max = rows[0].value;
+  const summary = `${label} — total ${format(total)}. ${rows.slice(0, 5).map((r) => {
+    const pct = (r.value / total) * 100;
+    return `${r.fullName ?? r.name}: ${format(r.value)} (${pct < 1 ? '<1' : Math.round(pct)}%)`;
+  }).join(', ')}.`;
 
   return (
-    <div className={`space-y-1.5 ${className}`} role="list">
-      {rows.map((r) => {
-        const pct = (r.value / total) * 100;
-        return (
-          <div key={r.name} role="listitem" className="grid grid-cols-[minmax(0,9rem)_1fr_3.5rem_auto] items-center gap-2 text-sm" title={r.fullName ?? r.name}>
-            <span className="truncate flex items-center gap-1.5">
-              <span className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: r.color }} />
-              {r.name}
-            </span>
-            <span className="h-2 rounded bg-[var(--color-surface-hover)] overflow-hidden">
-              {/* Bar length is relative to the largest row, so the head is always full width and the rest read against it. */}
-              <span className="block h-full rounded" style={{ width: `${(r.value / max) * 100}%`, background: r.color }} />
-            </span>
-            <span className="text-right text-[var(--color-muted)] tabular-nums">{pct < 1 ? '<1' : Math.round(pct)}%</span>
-            <span className="text-right tabular-nums">{format(r.value)}</span>
-          </div>
-        );
-      })}
+    <div className={className}>
+      <p className="sr-only">{summary}</p>
+      <div className="space-y-1.5" role="list" aria-label={label}>
+        {rows.map((r) => {
+          const pct = (r.value / total) * 100;
+          const pctLabel = pct < 1 ? '<1' : String(Math.round(pct));
+          return (
+            <div key={r.name} role="listitem" className="grid grid-cols-[minmax(0,9rem)_1fr_3.5rem_auto] items-center gap-2 text-sm" title={r.fullName ?? r.name}>
+              <span className="truncate flex items-center gap-1.5">
+                <span aria-hidden="true" className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: r.color }} />
+                {r.name}
+              </span>
+              <span
+                role="img"
+                aria-label={`${r.fullName ?? r.name}: ${pctLabel}% (${format(r.value)})`}
+                className="h-2 rounded bg-[var(--color-surface-hover)] overflow-hidden"
+              >
+                {/* Bar length is relative to the largest row, so the head is always full width and the rest read against it. */}
+                <span className="block h-full rounded" style={{ width: `${(r.value / max) * 100}%`, background: r.color }} />
+              </span>
+              <span className="text-right text-[var(--color-muted)] tabular-nums">{pctLabel}%</span>
+              <span className="text-right tabular-nums">{format(r.value)}</span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

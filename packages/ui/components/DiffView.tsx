@@ -75,8 +75,9 @@ export function DiffView({ diff, maxLines = 1500, className = '' }: DiffViewProp
       </pre>
       {shown < total && (
         <button
+          type="button"
           onClick={() => setShowAll(true)}
-          className="mt-2 text-xs px-2 py-1 rounded border border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer"
+          className="mt-2 text-xs px-2 py-1 rounded border border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
         >
           Showing {shown.toLocaleString()} of {total.toLocaleString()} lines — show the rest
         </button>

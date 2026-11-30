@@ -68,4 +68,19 @@ describe('Sidebar', () => {
     const projectsLink = screen.getByText('Projects').closest('a');
     expect(projectsLink?.getAttribute('href')).toBe('/projects');
   });
+
+  it('exposes accessible nav landmarks, aria-current, and command palette trigger', () => {
+    const onOpenPalette = vi.fn();
+    window.addEventListener('unfirehose:open-command-palette', onOpenPalette);
+    render(<Sidebar />);
+
+    expect(screen.getByRole('navigation', { name: 'Main navigation' })).toBeTruthy();
+    const dashLink = screen.getByText('Dashboard').closest('a');
+    expect(dashLink?.getAttribute('aria-current')).toBe('page');
+
+    const trigger = screen.getByRole('button', { name: /Search or jump to page/i });
+    fireEvent.click(trigger);
+    expect(onOpenPalette).toHaveBeenCalledTimes(1);
+    window.removeEventListener('unfirehose:open-command-palette', onOpenPalette);
+  });
 });

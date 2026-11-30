@@ -77,4 +77,11 @@ describe('Donut', () => {
     unmount();
     expect(document.querySelector('canvas')).toBeNull();
   });
+
+  it('exposes role="img", aria-label, and screen-reader summary text', () => {
+    const { container } = render(<Donut data={shares(75, 25)} format={fmt} label="Model share" />);
+    const img = screen.getByRole('img', { name: /Model share/i });
+    expect(img.getAttribute('aria-label')).toContain('100t');
+    expect(container.querySelector('.sr-only')?.textContent).toContain('m0: 75t (75%)');
+  });
 });

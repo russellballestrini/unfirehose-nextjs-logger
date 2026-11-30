@@ -47,10 +47,11 @@ export function HarnessPicker({
         {header}
         <input
           type="text"
+          aria-label="Filter harnesses"
           placeholder="Filter..."
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          className="text-xs bg-[var(--color-background)] border border-[var(--color-border)] rounded px-2 py-1 w-32"
+          className="text-xs bg-[var(--color-background)] border border-[var(--color-border)] rounded px-2 py-1 w-32 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
         />
       </div>
 
@@ -88,9 +89,11 @@ export function HarnessPicker({
 
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => onBoot(h)}
                   disabled={status.state === 'verifying'}
-                  className="bg-[var(--color-accent)] text-black px-2.5 py-0.5 rounded text-xs font-bold disabled:opacity-50 cursor-pointer"
+                  aria-busy={status.state === 'verifying'}
+                  className="bg-[var(--color-accent)] text-black px-2.5 py-0.5 rounded text-xs font-bold disabled:opacity-50 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-foreground)]"
                 >
                   {status.state === 'verifying' ? 'Verifying...'
                     : status.state === 'success' ? 'Re-verify'

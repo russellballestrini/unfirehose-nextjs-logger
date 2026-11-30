@@ -68,4 +68,13 @@ describe('ShareBars', () => {
     render(<ShareBars data={[{ name: 'opus-4-6', fullName: 'claude-opus-4-6-20260301', value: 1, color: '#000' }]} format={fmt} />);
     expect(screen.getByRole('listitem').getAttribute('title')).toBe('claude-opus-4-6-20260301');
   });
+
+  it('exposes labeled list, role="img" bars, and screen-reader summary', () => {
+    const { container } = render(<ShareBars data={rows(75, 25)} format={fmt} label="Token share" />);
+    expect(screen.getByRole('list', { name: 'Token share' })).toBeTruthy();
+    const bars = screen.getAllByRole('img');
+    expect(bars).toHaveLength(2);
+    expect(bars[0].getAttribute('aria-label')).toContain('75%');
+    expect(container.querySelector('.sr-only')?.textContent).toContain('Token share');
+  });
 });

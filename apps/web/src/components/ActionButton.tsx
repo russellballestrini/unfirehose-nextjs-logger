@@ -42,10 +42,12 @@ export function ActionButton({
 }) {
   return (
     <button
+      type="button"
       onClick={onClick}
       // A pending action is never clickable twice, whatever else the caller says.
       disabled={disabled || state.kind === 'pending'}
-      className={`cursor-pointer rounded border transition-colors ${STYLES[state.kind]} ${className}`}
+      aria-busy={state.kind === 'pending'}
+      className={`cursor-pointer rounded border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${STYLES[state.kind]} ${className}`}
       // An error's own text is the tooltip, so a truncated label is still readable.
       title={state.kind === 'error' ? state.msg : title}
     >

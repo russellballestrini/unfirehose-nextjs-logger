@@ -49,11 +49,12 @@
   --color-surface: #f4f4f5;
   --color-surface-hover: #e4e4e7;
   --color-border: #d4d4d8;
-  --color-muted: #71717a;
-  --color-thinking: #7c3aed;
-  --color-user: #2563eb;
-  --color-assistant: #059669;
-  --color-tool: #d97706;
+  /* Zinc-600 gives 7.0:1 contrast on #f4f4f5 surface (zinc-500 #71717a was 4.4:1). */
+  --color-muted: #52525b;
+  --color-thinking: #6d28d9;
+  --color-user: #1d4ed8;
+  --color-assistant: #047857;
+  --color-tool: #b45309;
   --color-error: #dc2626;
   /* Light mode tonal scale — slightly warmer */
   --color-red-50: #fff5f5;
@@ -314,6 +315,22 @@ tr:hover td {
 ::selection {
   background: color-mix(in srgb, var(--color-accent) 25%, transparent);
   color: #fafafa;
+}
+:root.light ::selection {
+  color: #09090b;
+}
+
+/* Visible keyboard focus ring across both light and dark themes */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="tab"]:focus-visible,
+[role="option"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 /* Focus ring for inputs */

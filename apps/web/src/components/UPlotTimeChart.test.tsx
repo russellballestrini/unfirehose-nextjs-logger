@@ -195,4 +195,12 @@ describe('UPlotTimeChart', () => {
     cleanup();
     expect(inst.destroyed).toBe(true);
   });
+
+  it('exposes role="img", aria-label, and screen-reader summary text', () => {
+    const { container } = show({ ariaLabel: 'Node power draw', yUnit: 'W' });
+    const img = container.querySelector('[role="img"]');
+    expect(img?.getAttribute('aria-label')).toContain('Node power draw');
+    expect(img?.getAttribute('aria-label')).toContain('watts latest 150W');
+    expect(container.querySelector('.sr-only')?.textContent).toContain('2 samples');
+  });
 });

@@ -11,6 +11,7 @@ import { formatTokens } from '@unturf/unfirehose/format';
 import { humanDelta } from '@unturf/unfirehose/ago';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { describeSecretAlert, isSecretAlert, parseSecretDetails } from '@unturf/unfirehose/secret-alert';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -324,14 +325,17 @@ export default function UsageMonitorPage() {
       })()}
 
       {/* Page-level tabs, as on every other page. The hits stay above them. */}
-      <div className="flex gap-1 border-b border-[var(--color-border)]" role="tablist">
+      <div className="flex gap-1 border-b border-[var(--color-border)]" role="tablist" aria-label="Usage views">
         {TABS.map((tab) => (
           <button
             key={tab}
+            type="button"
             role="tab"
             aria-selected={activeTab === tab}
+            tabIndex={activeTab === tab ? 0 : -1}
             onClick={() => setActiveTab(tab)}
-            className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px border-b-2 ${
+            onKeyDown={(e) => handleTabKeyDown(e, TABS, activeTab, setActiveTab)}
+            className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px border-b-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
               activeTab === tab
                 ? 'border-[var(--color-accent)] text-[var(--color-foreground)]'
                 : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'

@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { formatTimestamp } from '@unturf/unfirehose/format';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 // Dual-shape block extraction lives in core so every viewer reads Claude Code
 // and unfirehose/1.0 the same way. The copies that used to live here handled
 // the Claude shape only, so uncloseai tool calls and results were dropped and
@@ -603,14 +604,17 @@ export default function LivePage() {
         </div>
 
         {/* Tab strip */}
-        <div className="flex items-center gap-1 mt-2 border-b border-[var(--color-border)]/50" role="tablist">
+        <div className="flex items-center gap-1 mt-2 border-b border-[var(--color-border)]/50" role="tablist" aria-label="Live stream views">
           {([['feed', 'Feed'], ['rewrites', 'Rewrites']] as const).map(([id, label]) => (
             <button
               key={id}
+              type="button"
               role="tab"
               aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
               onClick={() => setTab(id)}
-              className={`text-base px-3 py-1 min-h-10 -mb-px border-b-2 cursor-pointer transition-colors ${
+              onKeyDown={(e) => handleTabKeyDown(e, ['feed', 'rewrites'] as const, tab, setTab)}
+              className={`text-base px-3 py-1 min-h-10 -mb-px border-b-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
                 tab === id
                   ? 'border-[var(--color-accent)] text-[var(--color-foreground)]'
                   : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'

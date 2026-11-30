@@ -2,6 +2,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { render, cleanup, act } from '@testing-library/react';
+import { assertAccessibleDom } from '../test/a11y-assert';
 
 /**
  * Every shared component in this package mounts.
@@ -54,6 +55,7 @@ const PROPS = {
   session: { sessionId: 's1', displayName: 'session one', messageCount: 3 },
   entry: { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
   block: { type: 'text', text: 'hi' },
+  tabs: [{ value: 'a', label: 'Tab A' }, { value: 'b', label: 'Tab B' }],
   items: [], rows: [], entries: [], children: null,
   onChange: vi.fn(), onSelect: vi.fn(), onClose: vi.fn(), onSave: vi.fn(),
 } as Record<string, unknown>;
@@ -80,9 +82,10 @@ describe('every published component mounts', () => {
         ([name, v]) => typeof v === 'function' && /^[A-Z]/.test(name),
       );
 
-      for (const [, Component] of components) {
+      for (const [name, Component] of components) {
         const C = Component as React.ComponentType<Record<string, unknown>>;
         const { container, unmount } = render(<C {...PROPS} />);
+        assertAccessibleDom(container, `${path}:${name}`);
         for (const b of container.querySelectorAll('button')) {
           act(() => { (b as HTMLElement).click(); });
         }

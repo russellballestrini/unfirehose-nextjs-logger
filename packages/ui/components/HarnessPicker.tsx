@@ -76,7 +76,7 @@ export function HarnessPicker({
     <>
       <div className={`${wrap} ${className}`}>
         <span className={labelCls}>Harness</span>
-        <select value={harness} onChange={(e) => setHarness(e.target.value)} className={selectCls}>
+        <select aria-label="Harness" value={harness} onChange={(e) => setHarness(e.target.value)} className={`${selectCls} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]`}>
           {HARNESSES.map((h) => (
             <option key={h.value} value={h.value}>{h.label}</option>
           ))}
@@ -87,10 +87,11 @@ export function HarnessPicker({
         <div className={wrap}>
           {stacked && <span className={labelCls}>Command</span>}
           <input
+            aria-label="Custom command"
             value={customCmd ?? ''}
             onChange={(e) => setCustomCmd(e.target.value)}
             placeholder="command to run"
-            className={selectCls}
+            className={`${selectCls} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]`}
           />
         </div>
       )}
@@ -99,6 +100,7 @@ export function HarnessPicker({
         <div className={wrap}>
           <span className={labelCls}>Model</span>
           <select
+            aria-label="Model"
             value={model}
             onChange={(e) => setModel(e.target.value)}
             title={
@@ -106,7 +108,7 @@ export function HarnessPicker({
                 ? `could not list models: ${data.error}`
                 : `${models.length} models on ${data?.host ?? 'localhost'}`
             }
-            className={`${selectCls} ${stacked ? '' : 'max-w-[22rem]'}`}
+            className={`${selectCls} ${stacked ? '' : 'max-w-[22rem]'} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]`}
           >
             <option value="">
               {data?.error

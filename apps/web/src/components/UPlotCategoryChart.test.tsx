@@ -251,5 +251,20 @@ describe('guide lines and the legend', () => {
     render(<UPlotCategoryChart data={rows} labelKey="d" series={[{ key: 'v', label: 'v', color: '#1' }]} height={100} />);
     expect(document.querySelector('[role=list]')).toBeNull();
   });
+
+  it('exposes role="img", aria-label, and screen-reader summary text', () => {
+    const { container } = render(
+      <UPlotCategoryChart
+        data={rows}
+        labelKey="d"
+        series={[{ key: 'v', label: 'Requests', color: '#1' }]}
+        height={100}
+        ariaLabel="Daily requests"
+      />,
+    );
+    const img = container.querySelector('[role="img"]');
+    expect(img?.getAttribute('aria-label')).toContain('Daily requests');
+    expect(container.querySelector('.sr-only')?.textContent).toContain('Requests');
+  });
 });
 

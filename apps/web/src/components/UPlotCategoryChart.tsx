@@ -61,6 +61,8 @@ export interface UPlotCategoryChartProps {
   tick?: (label: string, index: number) => string;
   /** Extra lines for the hover readout, e.g. a second timezone. */
   hover?: (row: Record<string, unknown>, index: number) => string;
+  /** Accessible chart title for screen readers. */
+  ariaLabel?: string;
 }
 
 const AXIS_STROKE = '#a1a1aa';
@@ -69,9 +71,29 @@ const TICKS = { stroke: 'rgba(63, 63, 70, 0.6)', size: 4 };
 const FONT = '11px ui-sans-serif, system-ui, sans-serif';
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const defaultFormat = (v: number) => (Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : String(Math.round(v)));
+
+function summarizeCategoryChart(
+  data: Array<Record<string, unknown>>,
+  labelKey: string,
+  series: CategorySeries[],
+  fmt: (v: number) => string,
+  ariaLabel?: string,
+): string {
+  const title = ariaLabel ?? (series.length > 0 ? `${series.map((s) => s.label).join(', ')} chart` : 'Category chart');
+  if (data.length === 0) return `${title}: no data.`;
+  const firstSeries = series[0];
+  if (!firstSeries) return `${title}: ${data.length} categories.`;
+  const vals = data.map((r) => num(r[firstSeries.key]));
+  const total = vals.reduce((a, b) => a + b, 0);
+  const maxVal = Math.max(...vals);
+  const peakIdx = vals.indexOf(maxVal);
+  const peakLabel = String(data[peakIdx]?.[labelKey] ?? '');
+  return `${title}: ${data.length} entries, ${firstSeries.label} total ${fmt(total)}, peak ${fmt(maxVal)}${peakLabel ? ` (${peakLabel})` : ''}.`;
+}
 
 export function UPlotCategoryChart({
-  data, labelKey, series, kind = 'bars', height, horizontal = false, stacked = false, format, formatRight, tick, hover, refLines, legend = false,
+  data, labelKey, series, kind = 'bars', height, horizontal = false, stacked = false, format, formatRight, tick, hover, refLines, legend = false, ariaLabel,
 }: UPlotCategoryChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const uRef = useRef<uPlot | null>(null);
@@ -237,14 +259,23 @@ export function UPlotCategoryChart({
     // redraw on a range change, not on a live tick.
   }, [data, labelKey, series, kind, height, horizontal, stacked, format, formatRight, tick, hover, refLines]);
 
+  const summary = summarizeCategoryChart(data, labelKey, series, format ?? defaultFormat, ariaLabel);
+
   return (
     <div>
-      <div ref={containerRef} className="relative w-full" style={{ height }} />
+      <div
+        ref={containerRef}
+        role="img"
+        aria-label={summary}
+        className="relative w-full"
+        style={{ height }}
+      />
+      <p className="sr-only">{summary}</p>
       {legend && (
         <div className="flex flex-wrap gap-x-3 gap-y-1 mt-1 text-xs text-[var(--color-muted)]" role="list" aria-label="series">
           {series.map((s) => (
             <span key={s.key} role="listitem" className="inline-flex items-center gap-1">
-              <span className="inline-block w-2 h-2 rounded-sm" style={{ background: Array.isArray(s.color) ? s.color[0] : s.color }} />
+              <span aria-hidden="true" className="inline-block w-2 h-2 rounded-sm" style={{ background: Array.isArray(s.color) ? s.color[0] : s.color }} />
               {s.label}
             </span>
           ))}

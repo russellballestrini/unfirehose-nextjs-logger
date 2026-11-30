@@ -48,6 +48,30 @@ interface UPlotTimeChartProps {
   // the right edge. Defaults to 5% — visual breathing room AND a slot for
   // forecasting overlays. Ignored when a zoom domain is explicitly set.
   futurePadFraction?: number;
+  /** Accessible chart title for screen readers. */
+  ariaLabel?: string;
+}
+
+function summarizeTimeChart(
+  data: UPlotTimeChartProps['data'],
+  series: UPlotSeries[],
+  yUnit?: string,
+  ariaLabel?: string,
+): string {
+  const dataSeries = series.filter((s) => !s.watermark);
+  const title = ariaLabel ?? (dataSeries.length > 0 ? `Time series chart: ${dataSeries.map((s) => s.label).join(', ')}` : 'Time series chart');
+  if (data.length === 0) return `${title}. No samples.`;
+  const unit = yUnit ?? '';
+  const stats = dataSeries.slice(0, 4).map((s) => {
+    const vals = data.map((r) => r[s.key]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    if (vals.length === 0) return `${s.label}: no readings`;
+    const latest = vals[vals.length - 1];
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    const fmt = (n: number) => (Math.abs(n) >= 100 ? n.toFixed(0) : Math.abs(n) >= 10 ? n.toFixed(1) : n.toFixed(2));
+    return `${s.label} latest ${fmt(latest)}${unit} (range ${fmt(min)}–${fmt(max)}${unit})`;
+  });
+  return `${title}. ${data.length} samples${stats.length ? `; ${stats.join(', ')}` : ''}.`;
 }
 
 /**
@@ -79,7 +103,7 @@ export function buildData(rows: UPlotTimeChartProps['data'], series: UPlotSeries
 
 export function UPlotTimeChart({
   data, series, height, syncKey, domain, onZoom, onCursor, yUnit, yMin, yMax,
-  futurePadFraction = 0.05,
+  futurePadFraction = 0.05, ariaLabel,
 }: UPlotTimeChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const uRef = useRef<uPlot | null>(null);
@@ -464,5 +488,17 @@ export function UPlotTimeChart({
     }
   }, [domain, data, futurePadFraction]);
 
-  return <div ref={containerRef} style={{ width: '100%', height }} />;
+  const summary = summarizeTimeChart(data, series, yUnit, ariaLabel);
+
+  return (
+    <>
+      <div
+        ref={containerRef}
+        role="img"
+        aria-label={summary}
+        style={{ width: '100%', height }}
+      />
+      <p className="sr-only">{summary}</p>
+    </>
+  );
 }

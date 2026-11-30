@@ -12,6 +12,7 @@ import { formatRelativeTime, formatTokens } from '@unturf/unfirehose/format';
 import { TokenSplitInline } from '@unturf/unfirehose-ui/TokenSplit';
 import { DiffView } from '@unturf/unfirehose-ui/DiffView';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { CoachMarks } from '@/components/CoachMarks';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -384,16 +385,26 @@ export default function ProjectsPage() {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-[var(--color-border)]">
+      <div role="tablist" aria-label="Projects view" className="flex gap-1 border-b border-[var(--color-border)]">
         <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'projects'}
+          tabIndex={tab === 'projects' ? 0 : -1}
           onClick={() => setTab('projects')}
-          className={`px-4 py-2 min-h-10 text-sm font-medium border-b-2 transition-colors ${tab === 'projects' ? 'border-[var(--color-accent)] text-[var(--color-foreground)]' : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'}`}
+          onKeyDown={(e) => handleTabKeyDown(e, ['projects', 'dirty'] as const, tab, setTab)}
+          className={`px-4 py-2 min-h-10 text-sm font-medium border-b-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${tab === 'projects' ? 'border-[var(--color-accent)] text-[var(--color-foreground)]' : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'}`}
         >
           All Projects
         </button>
         <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'dirty'}
+          tabIndex={tab === 'dirty' ? 0 : -1}
           onClick={() => setTab('dirty')}
-          className={`px-4 py-2 min-h-10 text-sm font-medium border-b-2 transition-colors flex items-center gap-2 ${tab === 'dirty' ? 'border-[var(--color-accent)] text-[var(--color-foreground)]' : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'}`}
+          onKeyDown={(e) => handleTabKeyDown(e, ['projects', 'dirty'] as const, tab, setTab)}
+          className={`px-4 py-2 min-h-10 text-sm font-medium border-b-2 transition-colors flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${tab === 'dirty' ? 'border-[var(--color-accent)] text-[var(--color-foreground)]' : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'}`}
         >
           Dynamic Commits
           {dirtyCount > 0 && (
