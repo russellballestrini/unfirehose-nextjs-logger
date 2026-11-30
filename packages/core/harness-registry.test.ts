@@ -52,7 +52,7 @@ describe('HARNESS_REGISTRY', () => {
 
   it('gives every foreign format a file lister, and reads its sessions back from our database', () => {
     const foreign = ingestedHarnesses().filter((h) => FOREIGN_FORMATS.has(h.format!));
-    expect(foreign.map((h) => h.id).sort()).toEqual(['agy', 'aider', 'codex', 'continue', 'gemini-cli']);
+    expect(foreign.map((h) => h.id).sort()).toEqual(['agy', 'aider', 'codex', 'continue', 'gemini-cli', 'proxy']);
     for (const h of foreign) {
       expect(foreignSessionFiles(h.format!, '/nonexistent'), h.id).toEqual([]);
       expect(harnessFor(`${h.id}:slug`).adapter.stored, h.id).toBe(true);

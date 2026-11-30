@@ -106,12 +106,28 @@ function agyFiles(root: string): string[] {
   return out;
 }
 
+/**
+ * Key-holding proxy request event logs: ~/.uncloseai/proxy/*.jsonl or dated
+ * subdirectories (up to depth 3, e.g. YYYY/MM/DD/events.jsonl).
+ */
+function proxyFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    const l = list(dir);
+    for (const f of l.files) if (f.endsWith('.jsonl')) out.push(path.join(dir, f));
+    if (depth < 3) for (const d of l.dirs) walk(path.join(dir, d), depth + 1);
+  };
+  walk(root, 0);
+  return out;
+}
+
 const LISTERS: Partial<Record<HarnessFormat, (root: string) => string[]>> = {
   'codex-rollout': codexFiles,
   'gemini-chat': geminiFiles,
   'continue-session': continueFiles,
   'aider-history': aiderFiles,
   'agy-transcript': agyFiles,
+  'proxy-events': proxyFiles,
 };
 
 /** Every session file of a foreign format under `root`, or null for a format laid out as `{root}/{slug}/{id}.jsonl`. */

@@ -23,11 +23,12 @@ const PORT_KEY = (host: string) => `vllm_metrics_port_${host}`;
 const LOCAL = new Set(['localhost', '127.0.0.1', '::1']);
 const VALID_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
 
-/** Only the six lines we want, out of an exposition that runs to hundreds of KB. */
+/** Only the lines we want, out of an exposition that runs to hundreds of KB. */
 const METRICS_CMD = (port: number) =>
   `curl -s --max-time 5 http://127.0.0.1:${port}/metrics ` +
-  `| grep -E '^vllm:(prefix_cache_(hits|queries)_total|kv_cache_usage_perc|cache_config_info` +
-  `|prompt_tokens_total|generation_tokens_total|request_success_total|num_requests_(running|waiting))'`;
+  `| grep -E '^(process_start_time_seconds\\b|vllm:(prefix_cache_(hits|queries)_total|kv_cache_usage_perc|cache_config_info` +
+  `|version_info|build_info|prompt_tokens_(total|created)|prefix_cache_queries_created` +
+  `|generation_tokens_total|request_success_total|num_requests_(running|waiting)))'`;
 
 /**
  * Run a shell command on a host — over ssh, or directly when the host is
@@ -96,8 +97,9 @@ export async function sampleVllmCache(
   if (opts.knownOnly) hosts = hosts.filter((h) => rememberedPort(db, h) !== null);
   const insert = db.prepare(`
     INSERT INTO vllm_cache_samples (hostname, model, queries, hits, kv_usage, kv_size_tokens, prefix_caching,
-                                    prompt_tokens, generation_tokens, requests, running, waiting)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    prompt_tokens, generation_tokens, requests, requests_total, running, waiting,
+                                    vllm_version, instance_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   return Promise.all(hosts.map(async (host) => {
     const got = await fetchVllmMetrics(db, host);
@@ -110,9 +112,11 @@ export async function sampleVllmCache(
     const live = parseVllmCacheMetrics(got.body)
       .filter((s) => s.queries > 0 || (s.promptTokens ?? 0) > 0 || (s.requests ?? 0) > 0);
     for (const s of live) {
+      const req = s.requests ?? s.requestsTotal ?? null;
       insert.run(host, s.model, s.queries, s.hits, s.kvUsage ?? null, s.kvCacheSizeTokens ?? null,
         s.prefixCachingEnabled == null ? null : (s.prefixCachingEnabled ? 1 : 0),
-        s.promptTokens ?? null, s.generationTokens ?? null, s.requests ?? null, s.running ?? null, s.waiting ?? null);
+        s.promptTokens ?? null, s.generationTokens ?? null, req, req, s.running ?? null, s.waiting ?? null,
+        s.vllmVersion ?? null, s.instanceId ?? null);
     }
     return { host, port: got.port, sampled: live.length };
   }));

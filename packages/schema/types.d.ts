@@ -101,7 +101,7 @@ export interface Message {
   content: ContentBlock[];
   model?: string;
   stopReason?: "end_turn" | "tool_calls" | "length" | "content_filter" | "error";
-  provider?: "anthropic" | "google" | "openai" | "local";
+  provider?: "anthropic" | "google" | "openai" | "local" | "proxy";
   usage?: Usage;
   subtype?: string;
   durationMs?: number;

@@ -984,8 +984,11 @@ export function migrate(db: Database.Database) {
       prompt_tokens  REAL,                  -- cumulative prompt tokens processed (2026-10-25)
       generation_tokens REAL,               -- cumulative tokens generated: the output side, measured
       requests       REAL,                  -- cumulative requests finished, summed over finished_reason
+      requests_total REAL,                  -- alias column for cumulative requests finished (4012 item 12)
       running        INTEGER,               -- gauge: requests in flight at sample time
-      waiting        INTEGER                -- gauge: requests queued at sample time
+      waiting        INTEGER,               -- gauge: requests queued at sample time
+      vllm_version   TEXT,                  -- engine version reported by /metrics (4012 item 12)
+      instance_id    TEXT                   -- engine instance id / process start marker (4012 item 12)
     );
     CREATE INDEX IF NOT EXISTS idx_vllm_cache_ts    ON vllm_cache_samples(timestamp);
     -- The rewrite watch and the witness pick journals by most-recently
@@ -1002,8 +1005,11 @@ export function migrate(db: Database.Database) {
   addColumn('vllm_cache_samples', 'prompt_tokens', 'REAL');
   addColumn('vllm_cache_samples', 'generation_tokens', 'REAL');
   addColumn('vllm_cache_samples', 'requests', 'REAL');
+  addColumn('vllm_cache_samples', 'requests_total', 'REAL');
   addColumn('vllm_cache_samples', 'running', 'INTEGER');
   addColumn('vllm_cache_samples', 'waiting', 'INTEGER');
+  addColumn('vllm_cache_samples', 'vllm_version', 'TEXT');
+  addColumn('vllm_cache_samples', 'instance_id', 'TEXT');
 
 
   // UUIDv7 unique index — try/catch since it may already exist
@@ -1125,6 +1131,7 @@ export function migrate(db: Database.Database) {
       weight        REAL NOT NULL,     -- estimated GPU-seconds, the split key
       active_wh     REAL NOT NULL,     -- this group's share of the bucket's active draw
       measured      INTEGER NOT NULL,  -- 1 when the node was sampled in this bucket
+      shared        INTEGER NOT NULL DEFAULT 0, -- 1 when vLLM prompt delta exceeded our own tokens (4012 item 13)
       PRIMARY KEY (hostname, bucket, model, project_id, harness)
     );
     CREATE INDEX IF NOT EXISTS idx_energy_attribution_15m_bucket ON energy_attribution_15m(bucket);
@@ -1134,6 +1141,33 @@ export function migrate(db: Database.Database) {
   addColumn('node_energy_15m', 'measured_gpu_wh', 'REAL');
   addColumn('node_energy_15m', 'grade', 'TEXT');
   addColumn('node_energy_15m', 'idle_source', 'TEXT');
+  addColumn('energy_attribution_15m', 'shared', 'INTEGER NOT NULL DEFAULT 0');
+
+  // Key-holding proxy per-request energy attribution (ticket 4012 item 15,
+  // ticket 4013 item 5). Stores raw timing + lane metadata alongside computed
+  // marginal_wh, allocated_wh, and grade (B/C/D).
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS proxy_request_energy (
+      request_id       TEXT PRIMARY KEY,
+      lane             TEXT NOT NULL,          -- owner | keyed | anonymous
+      key_id           TEXT,
+      model            TEXT NOT NULL,
+      node             TEXT NOT NULL,
+      start_ms         INTEGER NOT NULL,
+      first_token_ms   INTEGER,
+      end_ms           INTEGER NOT NULL,
+      prompt_tokens    INTEGER NOT NULL DEFAULT 0,
+      generated_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_hits       INTEGER NOT NULL DEFAULT 0,
+      finish_reason    TEXT,
+      status           INTEGER NOT NULL DEFAULT 200,
+      marginal_wh      REAL,
+      allocated_wh     REAL,
+      grade            TEXT                    -- B | C | D
+    );
+    CREATE INDEX IF NOT EXISTS idx_proxy_request_energy_node_time ON proxy_request_energy(node, start_ms, end_ms);
+    CREATE INDEX IF NOT EXISTS idx_proxy_request_energy_lane ON proxy_request_energy(lane, start_ms);
+  `);
 
   // Alert delivery (ticket 4011 item 7). A rule says which alerts go where;
   // its secrets (Slack/Discord webhook URLs, ntfy tokens, HMAC keys) are NOT

@@ -36,7 +36,9 @@ export type HarnessFormat =
   /** Aider's markdown chat log, <repo root>/.aider.chat.history.md, appended (aider-adapter.ts). */
   | 'aider-history'
   /** Antigravity CLI transcripts: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl, appended (agy-adapter.ts). */
-  | 'agy-transcript';
+  | 'agy-transcript'
+  /** Key-holding inference proxy request events under ~/.uncloseai/proxy/ (.jsonl), appended (proxy-adapter.ts). */
+  | 'proxy-events';
 
 /**
  * Formats that are not `{root}/{slug}/{session}.jsonl` of message lines.
@@ -44,7 +46,7 @@ export type HarnessFormat =
  * viewer reads its sessions back from our database rather than the disk.
  */
 export const FOREIGN_FORMATS: ReadonlySet<HarnessFormat> = new Set<HarnessFormat>([
-  'codex-rollout', 'gemini-chat', 'continue-session', 'aider-history', 'agy-transcript',
+  'codex-rollout', 'gemini-chat', 'continue-session', 'aider-history', 'agy-transcript', 'proxy-events',
 ]);
 
 export interface HarnessDef {
@@ -150,6 +152,7 @@ export const HARNESS_REGISTRY: readonly HarnessDef[] = [
   { id: 'pi-coding-agent', label: 'Pi coding agent', doc: 'harnesses/pi-coding-agent.md' },
   { id: 'llama-cpp', label: 'llama.cpp', doc: 'harnesses/llama-cpp.md' },
   { id: 'vllm', label: 'vLLM', doc: 'harnesses/vllm.md' },
+  { id: 'proxy', label: 'Key-holding Proxy', doc: 'harnesses/proxy.md', format: 'proxy-events' },
   { id: 'open-webui', label: 'Open WebUI', doc: 'harnesses/open-webui.md', nativeDir: '.open-webui' },
   { id: 'text-generation-webui', label: 'text-generation-webui', doc: 'harnesses/text-generation-webui.md' },
 ];

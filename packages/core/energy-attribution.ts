@@ -46,6 +46,7 @@ import { hostname as osHostname } from 'os';
 import { CLOUD_PROVIDERS, ENDPOINT_TO_NODE, MODEL_HARDWARE_HINT, isSelfHosted, selfHostWeight } from './pricing';
 import { findSameBox, sameBox } from './hostname-match';
 import { measuredIntervalWh, parseCpuEnergyJson, gradeFor, type EnergyGrade } from './energy-counters';
+import { computeVllmDeltas } from './vllm-metrics';
 import { kwhRateForHost } from './mesh-econ';
 
 export const ENERGY_BUCKET_MS = 15 * 60_000;
@@ -261,8 +262,69 @@ export function splitActive(activeWh: number, groups: { weight: number; messages
  *      reboot had read as 118 Wh in one bucket; 4013 item 7)
  *   4  add 3060 / LFM hardware hint and ryu.foxhop.net -> ai-3060.foxhop.net
  *      endpoint alias so local LFM builds attribute to ryu's 3060
+ *   5  flag shared-lane buckets when vLLM prompt token deltas exceed our own
+ *      attributed prompt+cache tokens (4012 item 13)
  */
-export const ENERGY_RULES_VERSION = 4;
+export const ENERGY_RULES_VERSION = 5;
+
+/** Relative excess above our own prompt+cache tokens before a bucket is marked shared. */
+export const SHARED_EXCESS_RATIO = 0.15;
+/** Minimum absolute excess tokens so small tokenizer rounding never triggers shared. */
+export const SHARED_EXCESS_MIN_TOKENS = 1000;
+
+export type EnergySourceKind = 'measured' | 'shared' | 'mixed' | 'estimate';
+
+/**
+ * True when vLLM's measured prompt-token delta in a bucket meaningfully exceeds
+ * our own attributed prompt+cache tokens, proving unattributed (e.g. public)
+ * traffic shared the GPU during that quarter hour (ticket 4012 item 13).
+ */
+export function isSharedBucket(vllmPromptDelta: number, attributedPromptTokens: number): boolean {
+  if (!(vllmPromptDelta > 0)) return false;
+  const own = Math.max(0, attributedPromptTokens);
+  const excess = vllmPromptDelta - own;
+  return excess > SHARED_EXCESS_MIN_TOKENS && vllmPromptDelta > own * (1 + SHARED_EXCESS_RATIO);
+}
+
+/** Valid vLLM prompt-token deltas summed per `(host, bucket)` for shared-lane detection. */
+function loadVllmPromptByBucket(
+  db: Database.Database,
+  from: number,
+  to: number,
+  hosts: readonly string[],
+): Map<string, number> {
+  const out = new Map<string, number>();
+  const rows = db.prepare(`
+    SELECT hostname, model, timestamp, queries, hits, prompt_tokens, generation_tokens,
+           COALESCE(requests, requests_total) AS requests, vllm_version, instance_id
+      FROM vllm_cache_samples
+     WHERE timestamp >= ? AND timestamp < ? AND prompt_tokens IS NOT NULL
+  `).all(sqlTime(from - MAX_SAMPLE_GAP_MS), sqlTime(to + MAX_SAMPLE_GAP_MS)) as Array<{
+    hostname: string; model: string; timestamp: string;
+    queries: number; hits: number; prompt_tokens: number; generation_tokens: number | null;
+    requests: number | null; vllm_version: string | null; instance_id: string | null;
+  }>;
+  if (!rows.length) return out;
+  const samples = rows.map((r) => ({
+    ts: parseSqlTime(r.timestamp),
+    hostname: hosts.find((h) => sameBox(h, r.hostname)) ?? r.hostname,
+    model: r.model,
+    queries: r.queries,
+    hits: r.hits,
+    promptTokens: r.prompt_tokens,
+    generationTokens: r.generation_tokens,
+    requests: r.requests,
+    vllmVersion: r.vllm_version,
+    instanceId: r.instance_id,
+  }));
+  for (const d of computeVllmDeltas(samples)) {
+    if (d.reset || d.rejected || d.promptTokens <= 0) continue;
+    if (d.fromTs < from || d.fromTs >= to) continue;
+    const key = `${d.hostname ?? ''}\0${bucketOf(d.fromTs)}`;
+    out.set(key, (out.get(key) ?? 0) + d.promptTokens);
+  }
+  return out;
+}
 
 export interface UsageIdentity {
   endpoint: string | null | undefined;
@@ -538,6 +600,8 @@ export function buildEnergyChunk(
     groupsByNodeBucket.set(k, list);
   }
 
+  const vllmPromptByBucket = loadVllmPromptByBucket(db, from, to, [...nodeBuckets.keys()]);
+
   const delNodes = db.prepare('DELETE FROM node_energy_15m WHERE bucket >= ? AND bucket < ?');
   const delGroups = db.prepare('DELETE FROM energy_attribution_15m WHERE bucket >= ? AND bucket < ?');
   const insNode = db.prepare(`
@@ -547,8 +611,8 @@ export function buildEnergyChunk(
   `);
   const insGroup = db.prepare(`
     INSERT INTO energy_attribution_15m (bucket, hostname, model, project_id, harness, messages,
-      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, weight, active_wh, measured)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, weight, active_wh, measured, shared)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   let written = 0;
@@ -557,13 +621,16 @@ export function buildEnergyChunk(
     delGroups.run(sqlTime(from), sqlTime(to));
     for (const [host, buckets] of nodeBuckets) {
       for (const nb of buckets.values()) {
-        const list = groupsByNodeBucket.get(`${host}\0${nb.bucket}`) ?? [];
+        const key = `${host}\0${nb.bucket}`;
+        const list = groupsByNodeBucket.get(key) ?? [];
         const shares = splitActive(nb.activeWh, list);
+        const ownPrompt = list.reduce((a, g) => a + g.input + g.cacheRead + g.cacheWrite, 0);
+        const shared = list.length > 0 && isSharedBucket(vllmPromptByBucket.get(key) ?? 0, ownPrompt) ? 1 : 0;
         list.forEach((g, i) => insGroup.run(
           sqlTime(g.bucket), host, g.model, g.projectId, g.harness, g.messages,
-          g.input, g.output, g.cacheRead, g.cacheWrite, g.weight, shares[i], 1,
+          g.input, g.output, g.cacheRead, g.cacheWrite, g.weight, shares[i], 1, shared,
         ));
-        groupsByNodeBucket.delete(`${host}\0${nb.bucket}`);
+        groupsByNodeBucket.delete(key);
         insNode.run(
           sqlTime(nb.bucket), host, nb.sampledHours, nb.totalWh, nb.gpuWh, nb.idleWatts,
           nb.idleWh, nb.activeWh, shares.reduce((a, x) => a + x, 0),
@@ -578,7 +645,7 @@ export function buildEnergyChunk(
       for (const g of list) {
         insGroup.run(
           sqlTime(g.bucket), g.hostname, g.model, g.projectId, g.harness, g.messages,
-          g.input, g.output, g.cacheRead, g.cacheWrite, g.weight, 0, 0,
+          g.input, g.output, g.cacheRead, g.cacheWrite, g.weight, 0, 0, 0,
         );
       }
     }
@@ -683,6 +750,10 @@ export interface EnergyHost {
   attributedUSD: number;
   unattributedUSD: number;
   totalUSD: number;
+  /** True when any attributed bucket on this host overlapped unattributed vLLM traffic (4012 item 13). */
+  shared: boolean;
+  /** 'shared' when public/unattributed traffic overlapped on this host; else 'measured'. */
+  energySource: 'measured' | 'shared';
 }
 
 export interface EnergyShare {
@@ -693,6 +764,10 @@ export interface EnergyShare {
   tokens: number;
   /** Tokens in buckets where their node was sampled. The rest have no measurement. */
   measuredTokens: number;
+  /** Tokens in buckets flagged shared with unattributed vLLM traffic. */
+  sharedTokens: number;
+  shared: boolean;
+  energySource: EnergySourceKind;
   hosts: string[];
 }
 
@@ -701,6 +776,7 @@ export interface EnergyGroup {
   /** Display name, and the project row's own name (for folding onto a repo). */
   project: string; projectName: string; harness: string;
   kwh: number; usd: number; messages: number; tokens: number; measuredTokens: number;
+  sharedTokens: number; shared: boolean; energySource: EnergySourceKind;
 }
 
 export interface EnergyAttribution {
@@ -759,6 +835,34 @@ export function readEnergyAttribution(
     return r;
   };
 
+  const groups = db.prepare(`
+    SELECT a.hostname, a.model, a.harness,
+           COALESCE(p.display_name, p.name, '(no project)') AS project,
+           COALESCE(p.name, '(no project)') AS project_name,
+           SUM(a.messages) AS messages,
+           SUM(a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens) AS tokens,
+           SUM(CASE WHEN a.measured = 1 THEN a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens ELSE 0 END) AS measured_tokens,
+           SUM(CASE WHEN a.shared = 1 THEN a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens ELSE 0 END) AS shared_tokens,
+           MAX(a.shared) AS shared,
+           SUM(a.active_wh) AS wh
+      FROM energy_attribution_15m a
+      LEFT JOIN projects p ON p.id = a.project_id
+     WHERE a.bucket >= ? AND a.bucket < ?${opts.hostname ? ' AND a.hostname = ?' : ''}
+     GROUP BY a.hostname, a.model, a.harness, project, project_name
+  `).all(...args) as {
+    hostname: string; model: string; harness: string; project: string; project_name: string;
+    messages: number; tokens: number; measured_tokens: number; shared_tokens: number; shared: number; wh: number;
+  }[];
+
+  const sharedHosts = new Set<string>();
+  for (const g of groups) if (g.shared) sharedHosts.add(g.hostname);
+
+  const sourceFor = (tokens: number, measuredTokens: number, shared: boolean): EnergySourceKind => {
+    if (measuredTokens <= 0) return 'estimate';
+    if (shared) return 'shared';
+    return tokens > 0 && measuredTokens >= tokens * 0.999 ? 'measured' : 'mixed';
+  };
+
   const hosts: EnergyHost[] = nodes.map((n) => {
     const r = rate(n.hostname);
     const latest = newest.get(n.hostname);
@@ -766,6 +870,7 @@ export function readEnergyAttribution(
     const kwh = (wh: number) => (wh ?? 0) / 1000;
     const unattributed = Math.max(0, (n.active ?? 0) - (n.attributed ?? 0));
     const coverage = (n.hours ?? 0) > 0 ? (n.measured_hours ?? 0) / n.hours : 0;
+    const shared = sharedHosts.has(n.hostname);
     return {
       hostname: n.hostname,
       rateKwh: r,
@@ -786,39 +891,36 @@ export function readEnergyAttribution(
       attributedUSD: kwh(n.attributed) * r,
       unattributedUSD: kwh(unattributed) * r,
       totalUSD: kwh(n.total) * r,
+      shared,
+      energySource: shared ? 'shared' : 'measured',
     };
   });
 
-  const groups = db.prepare(`
-    SELECT a.hostname, a.model, a.harness,
-           COALESCE(p.display_name, p.name, '(no project)') AS project,
-           COALESCE(p.name, '(no project)') AS project_name,
-           SUM(a.messages) AS messages,
-           SUM(a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens) AS tokens,
-           SUM(CASE WHEN a.measured = 1 THEN a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens ELSE 0 END) AS measured_tokens,
-           SUM(a.active_wh) AS wh
-      FROM energy_attribution_15m a
-      LEFT JOIN projects p ON p.id = a.project_id
-     WHERE a.bucket >= ? AND a.bucket < ?${opts.hostname ? ' AND a.hostname = ?' : ''}
-     GROUP BY a.hostname, a.model, a.harness, project, project_name
-  `).all(...args) as { hostname: string; model: string; harness: string; project: string; project_name: string; messages: number; tokens: number; measured_tokens: number; wh: number }[];
-
   const fold = (keyOf: (g: (typeof groups)[number]) => string): EnergyShare[] => {
-    const m = new Map<string, EnergyShare & { hostSet: Set<string> }>();
+    const m = new Map<string, Omit<EnergyShare, 'energySource'> & { hostSet: Set<string> }>();
     for (const g of groups) {
       const k = keyOf(g);
-      const s = m.get(k) ?? { key: k, kwh: 0, usd: 0, messages: 0, tokens: 0, measuredTokens: 0, hosts: [], hostSet: new Set<string>() };
+      const s = m.get(k) ?? {
+        key: k, kwh: 0, usd: 0, messages: 0, tokens: 0, measuredTokens: 0, sharedTokens: 0, shared: false,
+        hosts: [], hostSet: new Set<string>(),
+      };
       const kwh = (g.wh ?? 0) / 1000;
       s.kwh += kwh;
       s.usd += kwh * rate(g.hostname);
       s.messages += g.messages ?? 0;
       s.tokens += g.tokens ?? 0;
       s.measuredTokens += g.measured_tokens ?? 0;
+      s.sharedTokens += g.shared_tokens ?? 0;
+      if (g.shared) s.shared = true;
       s.hostSet.add(g.hostname);
       m.set(k, s);
     }
     return [...m.values()]
-      .map(({ hostSet, ...s }) => ({ ...s, hosts: [...hostSet].sort() }))
+      .map(({ hostSet, ...s }) => ({
+        ...s,
+        energySource: sourceFor(s.tokens, s.measuredTokens, s.shared),
+        hosts: [...hostSet].sort(),
+      }))
       .sort((a, b) => b.usd - a.usd || b.tokens - a.tokens);
   };
 
@@ -827,11 +929,19 @@ export function readEnergyAttribution(
     byModel: fold((g) => g.model),
     byProject: fold((g) => g.project),
     byHarness: fold((g) => g.harness),
-    groups: groups.map((g) => ({
-      hostname: g.hostname, model: g.model, project: g.project, projectName: g.project_name, harness: g.harness,
-      kwh: (g.wh ?? 0) / 1000, usd: ((g.wh ?? 0) / 1000) * rate(g.hostname),
-      messages: g.messages ?? 0, tokens: g.tokens ?? 0, measuredTokens: g.measured_tokens ?? 0,
-    })),
+    groups: groups.map((g) => {
+      const tokens = g.tokens ?? 0;
+      const measuredTokens = g.measured_tokens ?? 0;
+      const shared = Boolean(g.shared);
+      return {
+        hostname: g.hostname, model: g.model, project: g.project, projectName: g.project_name, harness: g.harness,
+        kwh: (g.wh ?? 0) / 1000, usd: ((g.wh ?? 0) / 1000) * rate(g.hostname),
+        messages: g.messages ?? 0, tokens, measuredTokens,
+        sharedTokens: g.shared_tokens ?? 0,
+        shared,
+        energySource: sourceFor(tokens, measuredTokens, shared),
+      };
+    }),
     computedAt: readSetting(db, ENERGY_KEYS.at),
   };
 }

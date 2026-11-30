@@ -65,6 +65,8 @@
     "./mesh-econ": "./mesh-econ.ts",
     "./energy-attribution": "./energy-attribution.ts",
     "./energy-counters": "./energy-counters.ts",
+    "./proxy-adapter": "./proxy-adapter.ts",
+    "./proxy-energy": "./proxy-energy.ts",
     "./gpu-sum": "./gpu-sum.ts",
     "./harness-detect": "./harness-detect.ts",
     "./db/project-roots": "./db/project-roots.ts",
