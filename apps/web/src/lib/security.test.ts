@@ -12,88 +12,149 @@ import {
   isAllowedHostHeader,
 } from './security';
 
-describe('security primitives', () => {
-  it('validates hosts, ids, tmux names, model names, and repo urls', () => {
-    expect(isValidHost('4090-ai.foxhop.net')).toBe(true);
-    expect(isValidHost('-bad')).toBe(false);
-    expect(isValidHost('host;rm -rf /')).toBe(false);
-    expect(isValidHost(null)).toBe(false);
-
-    expect(shellQuote("it's safe")).toBe("'it'\\''s safe'");
-    expect(psSingleQuote("it's safe")).toBe("'it''s safe'");
-
-    expect(isSafeId('abc_123-XYZ')).toBe(true);
-    expect(isSafeId('')).toBe(false);
-    expect(isSafeId('../escape')).toBe(false);
-
-    expect(isSafeTmuxName('dev.session_1')).toBe(true);
-    expect(isSafeTmuxName('-flag')).toBe(false);
-    expect(isSafeTmuxName('bad name')).toBe(false);
-
-    expect(isValidModelName('liquid/lfm-3-1.7b:free')).toBe(true);
-    expect(isValidModelName('bad model')).toBe(false);
-
-    expect(isSafeRepoUrl('https://github.com/org/repo.git')).toBe(true);
-    expect(isSafeRepoUrl('git@github.com:org/repo.git')).toBe(true);
-    expect(isSafeRepoUrl('ssh://git.unturf.com:2222/org/repo.git')).toBe(true);
-    expect(isSafeRepoUrl('https://example.com/repo;whoami')).toBe(false);
-    expect(isSafeRepoUrl('file:///etc/passwd')).toBe(false);
-    expect(isSafeRepoUrl('')).toBe(false);
+describe('isValidHost', () => {
+  it('accepts valid hostnames and IPv4 addresses', () => {
+    for (const h of ['localhost', '127.0.0.1', 'cammy', 'cammy.foxhop.net', '4090-ai.foxhop.net', 'node_2']) {
+      expect(isValidHost(h), h).toBe(true);
+    }
   });
 
-  it('clamps finite integers from numbers or strings and falls back safely', () => {
-    expect(clampInt(50, 10, 1, 100)).toBe(50);
-    expect(clampInt(999, 10, 1, 100)).toBe(100);
-    expect(clampInt(-5, 10, 1, 100)).toBe(1);
+  it('rejects leading dashes, whitespace, shell metachars, and overlong names', () => {
+    for (const h of [
+      '', '-oProxyCommand=id', '--help', 'cammy;id', 'cammy && ls', 'a b',
+      "cammy'x", 'cammy$(id)', 'cammy\nid', '../etc', 'a'.repeat(254), null, undefined, 42,
+    ]) {
+      expect(isValidHost(h), String(h)).toBe(false);
+    }
+  });
+});
+
+describe('shellQuote', () => {
+  it('wraps strings in POSIX single quotes and escapes embedded single quotes', () => {
+    expect(shellQuote('hello')).toBe("'hello'");
+    expect(shellQuote("don't")).toBe("'don'\\''t'");
+    expect(shellQuote('$(rm -rf /); `id`')).toBe("'$(rm -rf /); `id`'");
+    expect(shellQuote('')).toBe("''");
+  });
+});
+
+describe('psSingleQuote', () => {
+  it('wraps strings in PowerShell single quotes and doubles embedded single quotes', () => {
+    expect(psSingleQuote('C:\\work\\repo')).toBe("'C:\\work\\repo'");
+    expect(psSingleQuote("it's")).toBe("'it''s'");
+    expect(psSingleQuote('$(calc)')).toBe("'$(calc)'");
+  });
+});
+
+describe('isSafeId', () => {
+  it('accepts alphanumeric, underscore, and hyphen IDs up to 128 chars', () => {
+    expect(isSafeId('svc-1_abc')).toBe(true);
+    expect(isSafeId('a'.repeat(128))).toBe(true);
+  });
+
+  it('rejects empty, overlong, slash, dot, or non-string values', () => {
+    for (const v of ['', 'a'.repeat(129), '../x', 'a/b', 'a.b', 'a b', null, 123]) {
+      expect(isSafeId(v), String(v)).toBe(false);
+    }
+  });
+});
+
+describe('isSafeTmuxName', () => {
+  it('accepts safe tmux session and window names', () => {
+    for (const n of ['0', 'main', 'my-app', 'v1.2_beta', 'a'.repeat(64)]) {
+      expect(isSafeTmuxName(n), n).toBe(true);
+    }
+  });
+
+  it('rejects leading dash, colons, spaces, shell chars, and overlong names', () => {
+    for (const n of ['', '-t', '-foo', 'a:b', 'a b', 'a;b', 'a/b', 'a'.repeat(65), null]) {
+      expect(isSafeTmuxName(n), String(n)).toBe(false);
+    }
+  });
+});
+
+describe('isValidModelName', () => {
+  it('accepts standard model identifiers', () => {
+    for (const m of ['claude-opus-5', 'qwen/qwen3.6-27b', 'llama3:8b', 'org/model@v1']) {
+      expect(isValidModelName(m), m).toBe(true);
+    }
+  });
+
+  it('rejects whitespace, quotes, and shell metachars', () => {
+    for (const m of ['', 'model;id', 'a b', "a'b", '$(id)', 'a'.repeat(129), null]) {
+      expect(isValidModelName(m), String(m)).toBe(false);
+    }
+  });
+});
+
+describe('isSafeRepoUrl', () => {
+  it('accepts https, http, ssh, and scp-style git URLs', () => {
+    for (const u of [
+      'https://github.com/org/repo.git',
+      'http://git.local/org/repo',
+      'ssh://git@git.unturf.com:2222/fox/app.git',
+      'git@github.com:org/repo.git',
+    ]) {
+      expect(isSafeRepoUrl(u), u).toBe(true);
+    }
+  });
+
+  it('rejects unsafe schemes, newlines, whitespace, and shell metachars', () => {
+    for (const u of [
+      '', 'file:///etc/passwd', 'ext::sh -c id', 'https://example.com/a;id',
+      "https://example.com/a'b", 'https://example.com/a\nb', 'https://example.com/a b',
+      'https://example.com/$(id)', null,
+    ]) {
+      expect(isSafeRepoUrl(u), String(u)).toBe(false);
+    }
+  });
+});
+
+describe('clampInt', () => {
+  it('parses numbers and numeric strings and clamps to [min, max]', () => {
+    expect(clampInt(24, 10, 1, 100)).toBe(24);
+    expect(clampInt('24', 10, 1, 100)).toBe(24);
     expect(clampInt(' 42.9 ', 10, 1, 100)).toBe(42);
-    expect(clampInt('', 10, 1, 100)).toBe(10);
-    expect(clampInt('nan', 10, 1, 100)).toBe(10);
-    expect(clampInt(Infinity, 10, 1, 100)).toBe(10);
-    expect(clampInt(null, 10, 1, 100)).toBe(10);
+    expect(clampInt(0, 10, 1, 100)).toBe(1);
+    expect(clampInt(-50, 10, 1, 100)).toBe(1);
+    expect(clampInt(9999999, 10, 1, 100)).toBe(100);
+    expect(clampInt('1e99', 10, 1, 100)).toBe(100);
+  });
+
+  it('returns fallback for NaN, Infinity, non-numeric strings, and nullish values', () => {
+    for (const v of [NaN, Infinity, -Infinity, '', '   ', 'abc', '12px', null, undefined, {}]) {
+      expect(clampInt(v, 24, 1, 100), String(v)).toBe(24);
+    }
   });
 });
 
-describe('parseHostHeader', () => {
-  it('parses hostnames, IPv4, and bracketed IPv6 with optional valid ports', () => {
+describe('parseHostHeader and isAllowedHostHeader', () => {
+  it('parses valid host headers with and without ports', () => {
     expect(parseHostHeader('localhost:3000')).toEqual({ hostname: 'localhost', port: '3000' });
-    expect(parseHostHeader('127.0.0.1:3000')).toEqual({ hostname: '127.0.0.1', port: '3000' });
-    expect(parseHostHeader('NEOBLANKA')).toEqual({ hostname: 'neoblanka', port: undefined });
     expect(parseHostHeader('[::1]:3000')).toEqual({ hostname: '::1', port: '3000' });
-    expect(parseHostHeader('[fe80::1]')).toEqual({ hostname: 'fe80::1', port: undefined });
+    expect(parseHostHeader('127.0.0.1')).toEqual({ hostname: '127.0.0.1', port: undefined });
   });
 
-  it('rejects malformed, oversized, unbracketed IPv6, and invalid-port headers', () => {
-    expect(parseHostHeader(null)).toBeNull();
-    expect(parseHostHeader('')).toBeNull();
-    expect(parseHostHeader('   ')).toBeNull();
-    expect(parseHostHeader('a'.repeat(261))).toBeNull();
-    expect(parseHostHeader('evil.com/path')).toBeNull();
-    expect(parseHostHeader('::1')).toBeNull();
-    expect(parseHostHeader('[notipv6]')).toBeNull();
-    expect(parseHostHeader('[::1]:99999')).toBeNull();
-    expect(parseHostHeader('localhost:0')).toBeNull();
-    expect(parseHostHeader('localhost:abc')).toBeNull();
-    expect(parseHostHeader(':3000')).toBeNull();
-  });
-});
-
-describe('isAllowedHostHeader', () => {
-  it('allows loopback, valid IPv4/IPv6 literals, single-label, LAN FQDNs, and extra configured hosts', () => {
-    expect(isAllowedHostHeader('localhost:3000')).toBe(true);
-    expect(isAllowedHostHeader('[::1]:3000')).toBe(true);
-    expect(isAllowedHostHeader('127.0.0.1:3000')).toBe(true);
-    expect(isAllowedHostHeader('192.168.1.50:3000')).toBe(true);
-    expect(isAllowedHostHeader('[fd00::42]:3000')).toBe(true);
-    expect(isAllowedHostHeader('neoblanka:3000')).toBe(true);
-    expect(isAllowedHostHeader('box.local:3000')).toBe(true);
-    expect(isAllowedHostHeader('node.tail1234.ts.net')).toBe(true);
-    expect(isAllowedHostHeader('dash.foxhop.net:3000', ['dash.foxhop.net'])).toBe(true);
+  it('rejects malformed host headers', () => {
+    for (const h of ['', null, undefined, 'localhost:99999', 'localhost:0', 'a b', 'a@b', '::1', '[::1]:abc', 'localhost/path']) {
+      expect(parseHostHeader(h as string), String(h)).toBeNull();
+    }
   });
 
-  it('blocks public domains and invalid IPv4 octets to prevent DNS rebinding', () => {
-    expect(isAllowedHostHeader('attacker.example.com:3000')).toBe(false);
-    expect(isAllowedHostHeader('999.999.1.1:3000')).toBe(false);
-    expect(isAllowedHostHeader(null)).toBe(false);
-    expect(isAllowedHostHeader('evil.com', ['other.com'])).toBe(false);
+  it('allows loopback, IP literals, single-label/LAN hostnames, and configured hosts', () => {
+    for (const h of [
+      'localhost', 'localhost:3000', '127.0.0.1:3000', '[::1]:3000',
+      '192.168.1.20:3000', '10.0.0.5:3000', '100.64.0.1:3000',
+      'mybox:3000', 'mybox.local:3000', 'mybox.lan', 'box.tail123.ts.net:3000',
+    ]) {
+      expect(isAllowedHostHeader(h), h).toBe(true);
+    }
+    expect(isAllowedHostHeader('cammy.foxhop.net:3000', ['cammy.foxhop.net'])).toBe(true);
+  });
+
+  it('blocks DNS rebinding domains and invalid IPv4 octets', () => {
+    for (const h of ['evil.example:3000', 'rebind.attacker.com', '999.0.0.1:3000', '']) {
+      expect(isAllowedHostHeader(h), h).toBe(false);
+    }
   });
 });
