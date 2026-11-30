@@ -259,8 +259,10 @@ export function splitActive(activeWh: number, groups: { weight: number; messages
  *   3  a backward RAPL step is a reset, not a wrap, when uptime, every
  *      package at once, or the implied watts say so (2026-11-06: neoblanka's
  *      reboot had read as 118 Wh in one bucket; 4013 item 7)
+ *   4  add 3060 / LFM hardware hint and ryu.foxhop.net -> ai-3060.foxhop.net
+ *      endpoint alias so local LFM builds attribute to ryu's 3060
  */
-export const ENERGY_RULES_VERSION = 3;
+export const ENERGY_RULES_VERSION = 4;
 
 export interface UsageIdentity {
   endpoint: string | null | undefined;

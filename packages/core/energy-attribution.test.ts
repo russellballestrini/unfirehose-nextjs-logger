@@ -243,6 +243,11 @@ describe('resolveUsageHost: a message with no endpoint', () => {
   it('falls back to the model hardware hint when one host carries that token', () => {
     expect(resolveUsageHost({ endpoint: null, provider: 'local', model: quant }, hosts)).toBe('4090-ai.lab');
     expect(resolveUsageHost({ endpoint: null, provider: 'hermes', model: 'solidrust/Hermes-3-Llama-3.1-8B-AWQ' }, hosts)).toBe('3090-ai.lab');
+    expect(resolveUsageHost({ endpoint: null, provider: '192', model: 'lfm3-1.7b-q4km' }, [...hosts, 'ai-3060.foxhop.net'])).toBe('ai-3060.foxhop.net');
+  });
+
+  it('maps ryu.foxhop.net endpoints to the ai-3060.foxhop.net mesh node', () => {
+    expect(resolveMeshHost('http://ryu.foxhop.net:8000/v1', ['ai-3060.foxhop.net'])).toBe('ai-3060.foxhop.net');
   });
 
   it('does not guess between two hosts that carry the token', () => {

@@ -291,6 +291,12 @@ describe('prefill and decode are billed at their own rates', () => {
     expect(cost).toBeGreaterThan(0);
     expect(cost).toBeLessThan(100); // old math produced $623.31
   });
+
+  it('estimates RTX 3060 power for local LFM models', () => {
+    const cost = selfHostCostSplit('lfm3-1.7b-q4km', 190_000_000, 1_700_000, 0, 0);
+    expect(cost).toBeGreaterThan(0);
+    expect(cost).toBeLessThan(5);
+  });
 });
 
 describe('market and avoided cost', () => {

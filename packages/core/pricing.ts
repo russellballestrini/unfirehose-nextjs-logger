@@ -698,6 +698,7 @@ export interface SelfHostHardware {
 export const SELF_HOST_HARDWARE: Record<string, SelfHostHardware> = {
   '4090': { watts: 430, tokensPerSecond: 70,  prefillTokensPerSecond: 3000, label: 'RTX 4090' },
   '3090': { watts: 250, tokensPerSecond: 100, prefillTokensPerSecond: 2000, label: 'RTX 3090' },
+  '3060': { watts: 170, tokensPerSecond: 140, prefillTokensPerSecond: 3000, label: 'RTX 3060' },
 };
 
 // A cache-read token skips prefill compute and is served from the KV cache —
@@ -707,8 +708,9 @@ export const CACHE_READ_SPEEDUP = 10;
 // Model-name → hardware key, used for cost ESTIMATION only (watts × throughput).
 // Attribution to a specific node comes from endpoint/provider — see hostForMessage.
 export const MODEL_HARDWARE_HINT: Array<{ pattern: RegExp; hardware: string }> = [
-  { pattern: /qwen/i,   hardware: '4090' },
-  { pattern: /hermes/i, hardware: '3090' },
+  { pattern: /qwen/i,    hardware: '4090' },
+  { pattern: /hermes/i,  hardware: '3090' },
+  { pattern: /\blfm\d/i, hardware: '3060' },
 ];
 
 /**
@@ -769,6 +771,8 @@ export function isSelfHosted(
 export const ENDPOINT_TO_NODE: Record<string, string> = {
   'ai.foxhop.net':       'ai.foxhop.net',
   '3090-ai.foxhop.net':  '3090-ai.foxhop.net',
+  'ryu.foxhop.net':      'ai-3060.foxhop.net',
+  'ai-3060.foxhop.net':  'ai-3060.foxhop.net',
 };
 
 function hardwareForModel(model: string): string | null {
