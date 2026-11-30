@@ -4,6 +4,7 @@ import "./globals.css";
 import { Sidebar } from "@unturf/unfirehose-ui/layout/Sidebar";
 import { ThemeProvider } from "@unturf/unfirehose-ui/ThemeProvider";
 import { VaultShell } from "./VaultShell";
+import { CommandPalette } from "@/components/CommandPalette";
 import { VitalsReporter } from "@/components/VitalsReporter";
 import { ScrollRestorer } from "@/components/ScrollRestorer";
 
@@ -25,12 +26,19 @@ export default function RootLayout({
   return (
     <html lang="en" className="dark">
       <body className={`${geistMono.variable} antialiased h-screen flex flex-col lg:flex-row overflow-hidden`}>
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-1.5 focus:rounded focus:bg-[var(--color-surface)] focus:text-[var(--color-foreground)] focus:border focus:border-[var(--color-accent)]"
+        >
+          Skip to main content
+        </a>
         <VaultShell>
           <ThemeProvider />
           <Sidebar />
-          <main className="flex-1 min-w-0 min-h-0 overflow-auto p-4 sm:p-6 relative">
+          <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 min-h-0 overflow-auto p-4 sm:p-6 relative focus:outline-none">
             {children}
           </main>
+          <CommandPalette />
         </VaultShell>
         <VitalsReporter />
         <ScrollRestorer />
