@@ -8,6 +8,7 @@ import { DatabaseHealth } from './DatabaseHealth';
 import { IntegrationsSettings } from '@/integrations/SettingsSection';
 import { PROVIDERS } from '@/lib/mesh-score';
 import { PhoneAccess } from './PhoneAccess';
+import { EnergyProviderNodes } from './EnergyProviderNodes';
 import { resetCoachMarks } from '@/components/CoachMarks';
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
@@ -356,6 +357,8 @@ export default function SettingsPage() {
 
             <GeoRegionOverrides settings={settings} saveSetting={saveSetting} />
           </div>
+
+          <EnergyProviderNodes settings={settings} onSave={saveSetting} />
         </div>
       )}
 
