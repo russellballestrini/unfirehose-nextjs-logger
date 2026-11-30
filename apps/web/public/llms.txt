@@ -439,6 +439,14 @@ Prefix-cache hit rate vLLM measured on each node and model over a window — wha
 Sample every mesh node's vLLM metrics now.
 → `{ nodes: [...] }`
 
+### GET /api/fleet
+Fleet activity across hosts and seats (local fleet workers, mesh-replicated remote seats, and local host sessions): who ran what, where, when, message/token counts, and estimated/measured cost.
+- `?range=7d` — `24h`, `7d`, `28d`, `90d`, or `all` (default `7d`)
+- `?host=cammy` — filter to one host
+- `?seat=worker_001` — filter to one seat
+- `?limit=50` — recent sessions returned (max 200)
+→ `{ range, localHost, filters, summary, availableHosts, availableSeats, hosts, seats, recentSessions, truncated }`
+
 
 ## Boot & Harness Management
 

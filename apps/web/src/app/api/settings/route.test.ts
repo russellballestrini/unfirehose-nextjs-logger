@@ -138,6 +138,21 @@ describe('POST /api/settings', () => {
     expect(color.value).toBe('#00ff00');
   });
 
+  it('stores and returns energy_provider_nodes JSON map unmasked', async () => {
+    const mapJson = JSON.stringify({ qwen: 'gpu-4090.local', ollama: 'ryu' });
+    const postRes = await POST(req('/api/settings', {
+      method: 'POST',
+      body: { action: 'set', key: 'energy_provider_nodes', value: mapJson },
+    }));
+    const postData = await postRes.json();
+    expect(postData.ok).toBe(true);
+    expect(postData.value).toBe(mapJson);
+
+    const getRes = await GET();
+    const getData = await getRes.json();
+    expect(getData.energy_provider_nodes).toBe(mapJson);
+  });
+
   it('deletes a setting via action', async () => {
     db.prepare("INSERT INTO settings (key, value) VALUES ('to_delete', 'bye')").run();
     await POST(req('/api/settings', {
