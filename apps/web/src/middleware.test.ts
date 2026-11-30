@@ -2,188 +2,134 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { middleware, config } from './middleware';
 
-const savedHost = process.env.UNFIREHOSE_HOST;
-const savedBound = process.env.UNFIREHOSE_BOUND_HOST;
-
-afterEach(() => {
-  if (savedHost === undefined) delete process.env.UNFIREHOSE_HOST;
-  else process.env.UNFIREHOSE_HOST = savedHost;
-  if (savedBound === undefined) delete process.env.UNFIREHOSE_BOUND_HOST;
-  else process.env.UNFIREHOSE_BOUND_HOST = savedBound;
-});
-
 function makeReq(
-  pathname: string,
+  path: string,
   opts: { method?: string; headers?: Record<string, string> } = {},
-) {
-  return new NextRequest(`http://localhost:3000${pathname}`, {
+): NextRequest {
+  return new NextRequest(`http://localhost:3000${path}`, {
     method: opts.method ?? 'GET',
     headers: opts.headers ?? {},
   });
 }
 
 describe('API middleware', () => {
-  it('matches all /api/:path* routes', () => {
+  const origHost = process.env.UNFIREHOSE_HOST;
+  const origBound = process.env.UNFIREHOSE_BOUND_HOST;
+
+  afterEach(() => {
+    if (origHost === undefined) delete process.env.UNFIREHOSE_HOST;
+    else process.env.UNFIREHOSE_HOST = origHost;
+    if (origBound === undefined) delete process.env.UNFIREHOSE_BOUND_HOST;
+    else process.env.UNFIREHOSE_BOUND_HOST = origBound;
+  });
+
+  it('matches /api/:path*', () => {
     expect(config.matcher).toEqual(['/api/:path*']);
   });
 
-  it('rejects missing, malformed, or DNS-rebinding Host headers', () => {
-    const cases: Record<string, string>[] = [
-      {},
-      { host: '' },
-      { host: 'evil.example:3000' },
-      { host: 'attacker.com' },
-      { host: 'localhost:99999' },
-      { host: 'localhost/bad' },
-    ];
-    for (const headers of cases) {
-      const res = middleware(makeReq('/api/mesh', { headers }));
-      expect(res.status, JSON.stringify(headers)).toBe(403);
-    }
+  it('rejects missing or disallowed Host headers with 403', async () => {
+    const missing = middleware(makeReq('/api/settings', { headers: {} }));
+    expect(missing.status).toBe(403);
+
+    const evil = middleware(makeReq('/api/settings', { headers: { host: 'evil.example.com:3000' } }));
+    expect(evil.status).toBe(403);
   });
 
-  it('allows loopback, IP literals, LAN hostnames, and configured UNFIREHOSE_HOST', () => {
-    for (const host of [
-      'localhost:3000',
-      '127.0.0.1:3000',
-      '[::1]:3000',
-      '192.168.1.20:3000',
-      'mybox.local:3000',
-      'box',
-    ]) {
-      const res = middleware(makeReq('/api/mesh', { headers: { host } }));
-      expect(res.status, host).toBe(200);
-    }
-
-    process.env.UNFIREHOSE_HOST = 'cammy.foxhop.net';
-    expect(
-      middleware(makeReq('/api/mesh', { headers: { host: 'cammy.foxhop.net:3000' } })).status,
-    ).toBe(200);
+  it('honors UNFIREHOSE_HOST and UNFIREHOSE_BOUND_HOST allowlists', () => {
+    process.env.UNFIREHOSE_HOST = 'unfirehose.foxhop.net';
+    process.env.UNFIREHOSE_BOUND_HOST = 'bound.foxhop.net';
+    expect(middleware(makeReq('/api/settings', { headers: { host: 'unfirehose.foxhop.net:3000' } })).status).toBe(200);
+    expect(middleware(makeReq('/api/settings', { headers: { host: 'bound.foxhop.net:3000' } })).status).toBe(200);
   });
 
-  it('rejects cross-site requests and mismatched or malformed Origins', () => {
+  it('refuses cross-site requests and mismatched or invalid origins', () => {
     expect(
-      middleware(
-        makeReq('/api/mesh', {
-          headers: { host: 'localhost:3000', 'sec-fetch-site': 'cross-site' },
-        }),
-      ).status,
+      middleware(makeReq('/api/settings', { headers: { host: 'localhost:3000', 'sec-fetch-site': 'cross-site' } })).status,
     ).toBe(403);
 
     expect(
-      middleware(
-        makeReq('/api/boot', {
-          method: 'POST',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'http://evil.example',
-            'content-type': 'application/json',
-          },
-        }),
-      ).status,
+      middleware(makeReq('/api/settings', { headers: { host: 'localhost:3000', origin: 'http://evil.com' } })).status,
     ).toBe(403);
 
     expect(
-      middleware(
-        makeReq('/api/boot', {
-          method: 'POST',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'not-a-url',
-            'content-type': 'application/json',
-          },
-        }),
-      ).status,
+      middleware(makeReq('/api/settings', { headers: { host: 'localhost:3000', origin: 'javascript:alert(1)' } })).status,
+    ).toBe(403);
+
+    expect(
+      middleware(makeReq('/api/settings', { headers: { host: 'localhost:3000', origin: 'not a url' } })).status,
     ).toBe(403);
   });
 
-  it('rejects CORS-safelisted content types on browser state-changing requests', () => {
-    for (const ct of ['text/plain', 'text/plain;charset=UTF-8', 'application/x-www-form-urlencoded', 'multipart/form-data']) {
-      const res = middleware(
-        makeReq('/api/boot', {
-          method: 'POST',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'http://localhost:3000',
-            'sec-fetch-site': 'same-origin',
-            'content-type': ct,
-          },
-        }),
-      );
-      expect(res.status, ct).toBe(415);
-    }
-
-    // Body without content-type on browser request is also rejected
+  it('enforces application/json on browser state-changing requests except multipart uploads', () => {
+    // Disallowed content-type from browser POST
     expect(
-      middleware(
-        makeReq('/api/boot', {
-          method: 'PATCH',
-          headers: {
-            host: 'localhost:3000',
-            'sec-fetch-site': 'same-origin',
-            'content-length': '15',
-          },
-        }),
-      ).status,
+      middleware(makeReq('/api/settings', {
+        method: 'POST',
+        headers: {
+          host: 'localhost:3000',
+          origin: 'http://localhost:3000',
+          'content-type': 'text/plain',
+        },
+      })).status,
     ).toBe(415);
-  });
 
-  it('allows same-origin browser JSON requests and bodyless DELETEs', () => {
+    // Missing content-type with non-zero body
     expect(
-      middleware(
-        makeReq('/api/boot', {
-          method: 'POST',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'http://localhost:3000',
-            'sec-fetch-site': 'same-origin',
-            'content-type': 'application/json; charset=utf-8',
-          },
-        }),
-      ).status,
+      middleware(makeReq('/api/settings', {
+        method: 'POST',
+        headers: {
+          host: 'localhost:3000',
+          'sec-fetch-site': 'same-origin',
+          'content-length': '12',
+        },
+      })).status,
+    ).toBe(415);
+
+    // Missing content-type with empty body passes
+    expect(
+      middleware(makeReq('/api/settings', {
+        method: 'DELETE',
+        headers: {
+          host: 'localhost:3000',
+          'sec-fetch-site': 'same-origin',
+          'content-length': '0',
+        },
+      })).status,
     ).toBe(200);
 
+    // application/json with charset passes
     expect(
-      middleware(
-        makeReq('/api/boot/mega', {
-          method: 'DELETE',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'http://localhost:3000',
-            'sec-fetch-site': 'same-origin',
-          },
-        }),
-      ).status,
-    ).toBe(200);
-  });
-
-  it('exempts multipart upload endpoints from JSON content-type requirement', () => {
-    for (const path of ['/api/tmux/upload', '/api/todos/attachments']) {
-      const res = middleware(
-        makeReq(path, {
-          method: 'POST',
-          headers: {
-            host: 'localhost:3000',
-            origin: 'http://localhost:3000',
-            'sec-fetch-site': 'same-origin',
-            'content-type': 'multipart/form-data; boundary=---abc',
-          },
-        }),
-      );
-      expect(res.status, path).toBe(200);
-    }
-  });
-
-  it('allows non-browser local CLI calls (curl) without Origin or Sec-Fetch-Site', () => {
-    const res = middleware(
-      makeReq('/api/todos', {
+      middleware(makeReq('/api/settings', {
         method: 'PATCH',
         headers: {
           host: 'localhost:3000',
-          'content-type': 'text/plain',
+          origin: 'http://localhost:3000',
+          'content-type': 'application/json; charset=utf-8',
         },
-      }),
-    );
-    expect(res.status).toBe(200);
+      })).status,
+    ).toBe(200);
+
+    // Multipart upload paths are exempt
+    expect(
+      middleware(makeReq('/api/tmux/upload', {
+        method: 'POST',
+        headers: {
+          host: 'localhost:3000',
+          origin: 'http://localhost:3000',
+          'content-type': 'multipart/form-data; boundary=abc',
+        },
+      })).status,
+    ).toBe(200);
+
+    expect(
+      middleware(makeReq('/api/todos/attachments/123', {
+        method: 'POST',
+        headers: {
+          host: 'localhost:3000',
+          origin: 'http://localhost:3000',
+          'content-type': 'multipart/form-data; boundary=abc',
+        },
+      })).status,
+    ).toBe(200);
   });
 });

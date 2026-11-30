@@ -6,6 +6,7 @@ import {
   aliasCandidates,
   undiscount,
   calcCostBreakdown,
+  costForUsageRows,
   isSelfHosted,
   selfHostSeconds,
   selfHostCostSplit,
@@ -296,6 +297,23 @@ describe('prefill and decode are billed at their own rates', () => {
     const cost = selfHostCostSplit('lfm3-1.7b-q4km', 190_000_000, 1_700_000, 0, 0);
     expect(cost).toBeGreaterThan(0);
     expect(cost).toBeLessThan(5);
+  });
+
+  it('sums costForUsageRows across mixed unknown, priced, self-hosted, and invoiced rows', () => {
+    const empty = costForUsageRows([]);
+    expect(empty.total).toBe(0);
+    expect(empty.source).toBe('unknown');
+
+    const summed = costForUsageRows([
+      { model: 'unknown/model-x', input: 1000, output: 100 },
+      { model: 'claude-opus-5', input: 100_000, output: 10_000 },
+      { model: 'lfm3-1.7b-q4km', input: 500_000, output: 50_000, provider: 'local' },
+      { model: 'claude-opus-5', input: 10_000, output: 1_000, observedUSD: 0.42 },
+    ]);
+    expect(summed.total).toBeGreaterThan(0.42);
+    expect(summed.selfHosted).toBe(true);
+    expect(summed.energy).toBeGreaterThan(0);
+    expect(summed.source).toBe('invoice');
   });
 });
 
