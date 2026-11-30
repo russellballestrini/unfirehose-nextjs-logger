@@ -49,6 +49,17 @@ interface Page {
   status: { rows: number; backfillRemaining: number; headLag: number; rulesVersion: number };
 }
 
+interface ActionFilters {
+  range: string;
+  kind: string;
+  flag: string;
+  path: string;
+  command: string;
+  harness: string;
+  project: string;
+  session: string;
+}
+
 const KINDS: Array<[string, string]> = [
   ['fs-read', 'read a file'],
   ['fs-write', 'wrote, moved or deleted a file'],
@@ -76,10 +87,44 @@ const KIND_COLOR: Record<string, string> = {
   shell: 'var(--color-foreground)',
 };
 
+const INPUT_CLASS = 'text-base bg-[var(--color-background)] border border-[var(--color-border)] rounded px-2 py-1';
+
 function sessionHref(r: Row): string | null {
   if (!r.projectName || !r.sessionUuid) return null;
   const anchor = r.toolUseId ? `#tool-${encodeURIComponent(r.toolUseId)}` : '';
   return `/projects/${encodeURIComponent(r.projectName)}/${r.sessionUuid}${anchor}`;
+}
+
+function buildActionParams(f: ActionFilters): URLSearchParams {
+  const params = new URLSearchParams();
+  // To the minute, so our request key holds still between renders.
+  const fromRaw = getTimeRangeFrom(f.range);
+  const from = fromRaw ? new Date(Math.floor(Date.parse(fromRaw) / 60_000) * 60_000).toISOString() : undefined;
+  const entries: Array<[string, string | undefined]> = [
+    ['from', from],
+    ['kind', f.kind],
+    ['flag', f.flag],
+    ['path', f.path.trim()],
+    ['command', f.command.trim()],
+    ['harness', f.harness.trim()],
+    ['project', f.project],
+    ['session', f.session],
+  ];
+  for (const [k, v] of entries) {
+    if (v) params.set(k, v);
+  }
+  return params;
+}
+
+function hasActiveFilters(f: ActionFilters): boolean {
+  return Boolean(
+    f.kind || f.flag || f.path.trim() || f.command.trim() || f.harness.trim() || f.project || f.session || f.range !== 'all',
+  );
+}
+
+function actionsSummaryText(total: number, range: string, kind: string, flag: string): string {
+  return `Agent actions: ${total} tool call(s) that touched files, git or the network`
+    + `${flag ? ` flagged ${flag}` : ''}${kind ? ` of kind ${kind}` : ''} over ${range === 'all' ? 'lifetime' : range}.`;
 }
 
 function ActionRow({ r }: { r: Row }) {
@@ -126,6 +171,216 @@ function ActionRow({ r }: { r: Row }) {
   );
 }
 
+function ActionsFilterBar({
+  filters,
+  onRangeChange,
+  onKindChange,
+  onFlagChange,
+  onPathChange,
+  onCommandChange,
+  onHarnessChange,
+  onClearScope,
+}: {
+  filters: ActionFilters;
+  onRangeChange: (v: string) => void;
+  onKindChange: (v: string) => void;
+  onFlagChange: (v: string) => void;
+  onPathChange: (v: string) => void;
+  onCommandChange: (v: string) => void;
+  onHarnessChange: (v: string) => void;
+  onClearScope: () => void;
+}) {
+  return (
+    <>
+      <div className="grid grid-cols-1 md:grid-cols-[auto_auto_auto_1fr_1fr_auto] gap-2 items-center">
+        <TimeRangeSelect value={filters.range} onChange={onRangeChange} />
+        <select aria-label="Kind" value={filters.kind} onChange={(e) => onKindChange(e.target.value)} className={INPUT_CLASS}>
+          <option value="">every kind</option>
+          {KINDS.map(([k, help]) => <option key={k} value={k} title={help}>{k}</option>)}
+        </select>
+        <select
+          aria-label="Flag"
+          value={filters.flag}
+          onChange={(e) => onFlagChange(e.target.value)}
+          className={INPUT_CLASS}
+          title={FLAG_HELP[filters.flag] ?? 'Every action, flagged or not.'}
+        >
+          <option value="">flagged or not</option>
+          <option value="any">flagged only</option>
+          {Object.keys(FLAG_HELP).map((f) => <option key={f} value={f}>{f}</option>)}
+        </select>
+        <input aria-label="Path" placeholder="path, URL or host contains…" value={filters.path} onChange={(e) => onPathChange(e.target.value)} className={INPUT_CLASS} />
+        <input aria-label="Command" placeholder="command contains…" value={filters.command} onChange={(e) => onCommandChange(e.target.value)} className={INPUT_CLASS} />
+        <input aria-label="Harness" placeholder="harness" value={filters.harness} onChange={(e) => onHarnessChange(e.target.value)} className={`${INPUT_CLASS} md:w-36`} />
+      </div>
+
+      {(filters.project || filters.session) && (
+        <div className="grid grid-flow-col auto-cols-max gap-3 items-center">
+          {filters.project && <span>project <span className="font-mono">{filters.project}</span></span>}
+          {filters.session && <span>session <span className="font-mono">{filters.session}</span></span>}
+          <button type="button" onClick={onClearScope} className="cursor-pointer text-[var(--color-accent)] hover:underline">
+            every project
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
+function ActionsSummaryStrip({
+  data,
+  kind,
+  flag,
+  csvHref,
+  onSelectKind,
+  onToggleFlagged,
+}: {
+  data: Page | undefined;
+  kind: string;
+  flag: string;
+  csvHref: string;
+  onSelectKind: (k: string) => void;
+  onToggleFlagged: () => void;
+}) {
+  return (
+    <div className="grid grid-flow-col auto-cols-max gap-2 overflow-x-auto">
+      {KINDS.map(([k, help]) => (
+        <button
+          key={k}
+          type="button"
+          title={help}
+          onClick={() => onSelectKind(kind === k ? '' : k)}
+          className={`cursor-pointer px-2 py-0.5 rounded border ${kind === k ? 'border-[var(--color-accent)]' : 'border-[var(--color-border)]'}`}
+        >
+          <span style={{ color: KIND_COLOR[k] }}>{k}</span> {data?.kinds?.[k] ?? 0}
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={onToggleFlagged}
+        className={`cursor-pointer px-2 py-0.5 rounded border ${flag === 'any' ? 'border-[var(--color-error)]' : 'border-[var(--color-border)]'} text-[var(--color-error)]`}
+        title="Rows with any flag"
+      >
+        flagged {data?.flaggedRows ?? 0}
+      </button>
+      <a href={csvHref} className="px-2 py-0.5 text-[var(--color-accent)] hover:underline">CSV</a>
+    </div>
+  );
+}
+
+function ActionsEmptyStates({
+  error,
+  isLoading,
+  data,
+  rowsCount,
+  range,
+  filtered,
+  onClearFilters,
+}: {
+  error: unknown;
+  isLoading: boolean;
+  data: Page | undefined;
+  rowsCount: number;
+  range: string;
+  filtered: boolean;
+  onClearFilters: () => void;
+}) {
+  if (error && !data) {
+    return (
+      <EmptyState
+        what="Our action ledger could not be read."
+        action="The API did not answer; check that our web app can open the database, then reload."
+      />
+    );
+  }
+  if (error || isLoading || rowsCount > 0) return null;
+
+  const status = data?.status;
+  if ((status?.rows ?? 0) === 0) {
+    const backfilling = Boolean(status && status.backfillRemaining > 0);
+    return (
+      <EmptyState
+        what="Every file read, write, git command and network call an agent makes will appear here, with risky ones flagged."
+        action={backfilling
+          ? 'Our worker is classifying the tool calls already ingested; this fills in within minutes.'
+          : 'Run a harness such as Claude Code in a project; its tool calls land here within a minute of ingest.'}
+        command={backfilling ? undefined : 'make dev'}
+        link={{ href: '/live', label: 'Watch our live feed' }}
+      />
+    );
+  }
+
+  return (
+    <EmptyState
+      kind="quiet"
+      range={range}
+      what="No action matches these filters."
+      action={filtered ? 'Our ledger holds actions outside this view; clear our filters to see every one.' : undefined}
+      onWiden={onClearFilters}
+      widenLabel="Clear filters"
+    />
+  );
+}
+
+function ActionsTable({ rows }: { rows: Row[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left">
+        <thead className="text-[var(--color-muted)]">
+          <tr className="border-b border-[var(--color-border)]">
+            <th className="py-1.5 px-2 font-normal">when</th>
+            <th className="py-1.5 px-2 font-normal">what</th>
+            <th className="py-1.5 px-2 font-normal">command or path</th>
+            <th className="py-1.5 px-2 font-normal">project</th>
+            <th className="py-1.5 px-2 font-normal"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => <ActionRow key={r.id} r={r} />)}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function ActionsPagination({
+  hasPrev,
+  hasNext,
+  total,
+  onPrev,
+  onNext,
+}: {
+  hasPrev: boolean;
+  hasNext: boolean;
+  total: number;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  if (!hasPrev && !hasNext) return null;
+  return (
+    <div className="grid grid-flow-col auto-cols-max gap-3 items-center">
+      <button
+        type="button"
+        disabled={!hasPrev}
+        onClick={onPrev}
+        className="cursor-pointer disabled:cursor-default disabled:opacity-40 px-2 py-0.5 rounded border border-[var(--color-border)]"
+      >
+        ← newer
+      </button>
+      <span className="text-[var(--color-muted)]">{total.toLocaleString()} action(s)</span>
+      <button
+        type="button"
+        disabled={!hasNext}
+        onClick={onNext}
+        className="cursor-pointer disabled:cursor-default disabled:opacity-40 px-2 py-0.5 rounded border border-[var(--color-border)]"
+      >
+        older →
+      </button>
+    </div>
+  );
+}
+
 export default function ActionsPage() {
   const [range, setRange] = useTimeRange('actions_range', '7d');
   const [kind, setKind] = useStickyState<string>('actions_kind', '');
@@ -149,18 +404,8 @@ export default function ActionsPage() {
   }, [setFlag, setKind]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  const params = new URLSearchParams();
-  // To the minute, so our request key holds still between renders.
-  const fromRaw = getTimeRangeFrom(range);
-  const from = fromRaw ? new Date(Math.floor(Date.parse(fromRaw) / 60_000) * 60_000).toISOString() : undefined;
-  if (from) params.set('from', from);
-  if (kind) params.set('kind', kind);
-  if (flag) params.set('flag', flag);
-  if (path.trim()) params.set('path', path.trim());
-  if (command.trim()) params.set('command', command.trim());
-  if (harness.trim()) params.set('harness', harness.trim());
-  if (project) params.set('project', project);
-  if (session) params.set('session', session);
+  const filters: ActionFilters = { range, kind, flag, path, command, harness, project, session };
+  const params = buildActionParams(filters);
   const filterKey = [range, kind, flag, path, command, harness, project, session].join('\u0000');
   const cursors = paging.key === filterKey ? paging.cursors : [];
   const setCursors = (next: (c: string[]) => string[]) => setPaging({ key: filterKey, cursors: next(cursors) });
@@ -176,19 +421,18 @@ export default function ActionsPage() {
 
   const rows = data?.rows ?? [];
   const status = data?.status;
-  const filtered = Boolean(kind || flag || path.trim() || command.trim() || harness.trim() || project || session || range !== 'all');
+  const total = data?.total ?? 0;
+  const filtered = hasActiveFilters(filters);
   const clearFilters = () => {
     setKind(''); setFlag(''); setPath(''); setCommand(''); setHarness(''); setProject(''); setSession(''); setRange('all');
   };
-  const input = 'text-base bg-[var(--color-background)] border border-[var(--color-border)] rounded px-2 py-1';
 
   return (
     <div className="space-y-5">
       <PageContext
         pageType="actions"
-        summary={`Agent actions: ${data?.total ?? 0} tool call(s) that touched files, git or the network`
-          + `${flag ? ` flagged ${flag}` : ''}${kind ? ` of kind ${kind}` : ''} over ${range === 'all' ? 'lifetime' : range}.`}
-        metrics={{ total: data?.total ?? 0, range, kind, flag, ledger_rows: status?.rows ?? 0 }}
+        summary={actionsSummaryText(total, range, kind, flag)}
+        metrics={{ total, range, kind, flag, ledger_rows: status?.rows ?? 0 }}
         details={rows.slice(0, 20).map((r) => `${r.timestamp} ${r.kind} ${r.tool} ${r.flags.join(',')} ${r.command ?? r.paths.join(' ')}`).join('\n')}
       />
 
@@ -200,54 +444,25 @@ export default function ActionsPage() {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-[auto_auto_auto_1fr_1fr_auto] gap-2 items-center">
-        <TimeRangeSelect value={range} onChange={setRange} />
-        <select aria-label="Kind" value={kind} onChange={(e) => setKind(e.target.value)} className={input}>
-          <option value="">every kind</option>
-          {KINDS.map(([k, help]) => <option key={k} value={k} title={help}>{k}</option>)}
-        </select>
-        <select aria-label="Flag" value={flag} onChange={(e) => setFlag(e.target.value)} className={input} title={FLAG_HELP[flag] ?? 'Every action, flagged or not.'}>
-          <option value="">flagged or not</option>
-          <option value="any">flagged only</option>
-          {Object.keys(FLAG_HELP).map((f) => <option key={f} value={f}>{f}</option>)}
-        </select>
-        <input aria-label="Path" placeholder="path, URL or host contains…" value={path} onChange={(e) => setPath(e.target.value)} className={input} />
-        <input aria-label="Command" placeholder="command contains…" value={command} onChange={(e) => setCommand(e.target.value)} className={input} />
-        <input aria-label="Harness" placeholder="harness" value={harness} onChange={(e) => setHarness(e.target.value)} className={`${input} md:w-36`} />
-      </div>
+      <ActionsFilterBar
+        filters={filters}
+        onRangeChange={setRange}
+        onKindChange={setKind}
+        onFlagChange={setFlag}
+        onPathChange={setPath}
+        onCommandChange={setCommand}
+        onHarnessChange={setHarness}
+        onClearScope={() => { setProject(''); setSession(''); }}
+      />
 
-      {(project || session) && (
-        <div className="grid grid-flow-col auto-cols-max gap-3 items-center">
-          {project && <span>project <span className="font-mono">{project}</span></span>}
-          {session && <span>session <span className="font-mono">{session}</span></span>}
-          <button type="button" onClick={() => { setProject(''); setSession(''); }} className="cursor-pointer text-[var(--color-accent)] hover:underline">
-            every project
-          </button>
-        </div>
-      )}
-
-      <div className="grid grid-flow-col auto-cols-max gap-2 overflow-x-auto">
-        {KINDS.map(([k, help]) => (
-          <button
-            key={k}
-            type="button"
-            title={help}
-            onClick={() => setKind(kind === k ? '' : k)}
-            className={`cursor-pointer px-2 py-0.5 rounded border ${kind === k ? 'border-[var(--color-accent)]' : 'border-[var(--color-border)]'}`}
-          >
-            <span style={{ color: KIND_COLOR[k] }}>{k}</span> {data?.kinds?.[k] ?? 0}
-          </button>
-        ))}
-        <button
-          type="button"
-          onClick={() => setFlag(flag === 'any' ? '' : 'any')}
-          className={`cursor-pointer px-2 py-0.5 rounded border ${flag === 'any' ? 'border-[var(--color-error)]' : 'border-[var(--color-border)]'} text-[var(--color-error)]`}
-          title="Rows with any flag"
-        >
-          flagged {data?.flaggedRows ?? 0}
-        </button>
-        <a href={`/api/actions?${params}&format=csv`} className="px-2 py-0.5 text-[var(--color-accent)] hover:underline">CSV</a>
-      </div>
+      <ActionsSummaryStrip
+        data={data}
+        kind={kind}
+        flag={flag}
+        csvHref={`/api/actions?${params}&format=csv`}
+        onSelectKind={setKind}
+        onToggleFlagged={() => setFlag(flag === 'any' ? '' : 'any')}
+      />
 
       {status && status.backfillRemaining > 0 && (
         <p className="text-[var(--color-muted)]">
@@ -255,75 +470,25 @@ export default function ActionsPage() {
         </p>
       )}
 
-      {error && !data && (
-        <EmptyState
-          what="Our action ledger could not be read."
-          action="The API did not answer; check that our web app can open the database, then reload."
-        />
-      )}
+      <ActionsEmptyStates
+        error={error}
+        isLoading={isLoading}
+        data={data}
+        rowsCount={rows.length}
+        range={range}
+        filtered={filtered}
+        onClearFilters={clearFilters}
+      />
 
-      {!error && !isLoading && rows.length === 0 && (status?.rows ?? 0) === 0 && (
-        <EmptyState
-          what="Every file read, write, git command and network call an agent makes will appear here, with risky ones flagged."
-          action={status && status.backfillRemaining > 0
-            ? 'Our worker is classifying the tool calls already ingested; this fills in within minutes.'
-            : 'Run a harness such as Claude Code in a project; its tool calls land here within a minute of ingest.'}
-          command={status && status.backfillRemaining > 0 ? undefined : 'make dev'}
-          link={{ href: '/live', label: 'Watch our live feed' }}
-        />
-      )}
+      <ActionsTable rows={rows} />
 
-      {!error && !isLoading && rows.length === 0 && (status?.rows ?? 0) > 0 && (
-        <EmptyState
-          kind="quiet"
-          range={range}
-          what="No action matches these filters."
-          action={filtered ? 'Our ledger holds actions outside this view; clear our filters to see every one.' : undefined}
-          onWiden={clearFilters}
-          widenLabel="Clear filters"
-        />
-      )}
-
-      {rows.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left">
-            <thead className="text-[var(--color-muted)]">
-              <tr className="border-b border-[var(--color-border)]">
-                <th className="py-1.5 px-2 font-normal">when</th>
-                <th className="py-1.5 px-2 font-normal">what</th>
-                <th className="py-1.5 px-2 font-normal">command or path</th>
-                <th className="py-1.5 px-2 font-normal">project</th>
-                <th className="py-1.5 px-2 font-normal"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => <ActionRow key={r.id} r={r} />)}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {(cursors.length > 0 || data?.nextCursor) && (
-        <div className="grid grid-flow-col auto-cols-max gap-3 items-center">
-          <button
-            type="button"
-            disabled={cursors.length === 0}
-            onClick={() => setCursors((c) => c.slice(0, -1))}
-            className="cursor-pointer disabled:cursor-default disabled:opacity-40 px-2 py-0.5 rounded border border-[var(--color-border)]"
-          >
-            ← newer
-          </button>
-          <span className="text-[var(--color-muted)]">{(data?.total ?? 0).toLocaleString()} action(s)</span>
-          <button
-            type="button"
-            disabled={!data?.nextCursor}
-            onClick={() => data?.nextCursor && setCursors((c) => [...c, data.nextCursor!])}
-            className="cursor-pointer disabled:cursor-default disabled:opacity-40 px-2 py-0.5 rounded border border-[var(--color-border)]"
-          >
-            older →
-          </button>
-        </div>
-      )}
+      <ActionsPagination
+        hasPrev={cursors.length > 0}
+        hasNext={Boolean(data?.nextCursor)}
+        total={total}
+        onPrev={() => setCursors((c) => c.slice(0, -1))}
+        onNext={() => data?.nextCursor && setCursors((c) => [...c, data.nextCursor!])}
+      />
     </div>
   );
 }

@@ -30,6 +30,30 @@ const ORIGIN_STYLE: Record<FleetOrigin, string> = {
   local: 'border-[var(--color-border)] text-[var(--color-muted)]',
 };
 
+const EMPTY_SUMMARY: FleetResponse['summary'] = {
+  activeHosts: 0,
+  activeSeats: 0,
+  fleetSeats: 0,
+  sessions: 0,
+  messages: 0,
+  totalTokens: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  costUSD: 0,
+  measuredCostUSD: 0,
+  energyCostUSD: 0,
+};
+
+function normalizeFleetSummary(raw?: Partial<FleetResponse['summary']>): FleetResponse['summary'] {
+  const out = { ...EMPTY_SUMMARY };
+  if (!raw) return out;
+  for (const k of Object.keys(EMPTY_SUMMARY) as Array<keyof FleetResponse['summary']>) {
+    const v = raw[k];
+    if (typeof v === 'number') out[k] = v;
+  }
+  return out;
+}
+
 function OriginBadge({ origin }: { origin: FleetOrigin }) {
   return (
     <span className={`inline-block px-1.5 py-0.5 text-xs rounded border font-mono ${ORIGIN_STYLE[origin]}`}>
@@ -96,7 +120,144 @@ function FilterChipGroup({
   );
 }
 
-function SeatBreakdownTable({
+function FleetSummaryCards({
+  summary,
+  replicatedHostCount,
+  localHost,
+}: {
+  summary: FleetResponse['summary'];
+  replicatedHostCount: number;
+  localHost: string | undefined;
+}) {
+  return (
+    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+      <StatCard
+        label="Active Hosts"
+        value={summary.activeHosts.toLocaleString()}
+        sub={replicatedHostCount > 0 ? `${replicatedHostCount} replicated` : localHost}
+      />
+      <StatCard
+        label="Active Seats"
+        value={summary.activeSeats.toLocaleString()}
+        sub={`${summary.fleetSeats} fleet seat${summary.fleetSeats === 1 ? '' : 's'}`}
+      />
+      <StatCard
+        label="Sessions"
+        value={summary.sessions.toLocaleString()}
+        sub={`${summary.messages.toLocaleString()} messages`}
+      />
+      <StatCard
+        label="Tokens"
+        value={formatTokens(summary.totalTokens)}
+        sub={`${formatTokens(summary.inputTokens)} in · ${formatTokens(summary.outputTokens)} out`}
+      />
+      <StatCard
+        label="Total Cost"
+        value={formatCost(summary.costUSD)}
+        tone="accent"
+        sub={costSubtitle(summary.measuredCostUSD, summary.energyCostUSD)}
+      />
+    </div>
+  );
+}
+
+function FleetFilterBar({
+  availableHosts,
+  availableSeats,
+  selectedHost,
+  selectedSeat,
+  onSelectHost,
+  onSelectSeat,
+  onClearHostAndSeat,
+}: {
+  availableHosts: string[];
+  availableSeats: string[];
+  selectedHost: string;
+  selectedSeat: string;
+  onSelectHost: (host: string) => void;
+  onSelectSeat: (seat: string) => void;
+  onClearHostAndSeat: () => void;
+}) {
+  if (availableHosts.length === 0 && availableSeats.length === 0) return null;
+  return (
+    <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-3 space-y-2.5">
+      <FilterChipGroup
+        label="Hosts"
+        allLabel="All hosts"
+        items={availableHosts}
+        selected={selectedHost}
+        onSelect={onSelectHost}
+      />
+      <FilterChipGroup
+        label="Seats"
+        allLabel="All seats"
+        items={availableSeats}
+        selected={selectedSeat}
+        onSelect={onSelectSeat}
+      />
+      {(selectedHost || selectedSeat) && (
+        <div className="pt-1">
+          <button
+            type="button"
+            onClick={onClearHostAndSeat}
+            className="text-xs text-[var(--color-accent)] hover:underline cursor-pointer"
+          >
+            Clear host &amp; seat filters
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FleetStatusNotice({
+  error,
+  isLoading,
+  hasData,
+  hasSeats,
+  hasFilters,
+  range,
+  onClearFilters,
+}: {
+  error: unknown;
+  isLoading: boolean;
+  hasData: boolean;
+  hasSeats: boolean;
+  hasFilters: boolean;
+  range: string;
+  onClearFilters: () => void;
+}) {
+  if (error && !hasData) {
+    return (
+      <EmptyState
+        what="Fleet activity could not be loaded."
+        action="Check that the local web server can read our SQLite database, then reload."
+      />
+    );
+  }
+  if (!error && isLoading && !hasData) {
+    return <div className="text-[var(--color-muted)] text-sm">Loading fleet activity…</div>;
+  }
+  if (!error && !isLoading && !hasSeats) {
+    return (
+      <EmptyState
+        kind={hasFilters ? 'quiet' : 'first-run'}
+        range={range}
+        what="No fleet activity recorded in this window."
+        action={
+          hasFilters
+            ? 'Try widening the time window or clearing host and seat filters.'
+            : 'Run a local harness or fleet mission; worker homes and replicated seats appear automatically after ingest.'
+        }
+        onWiden={hasFilters ? onClearFilters : undefined}
+        widenLabel="Show all fleet history"
+      />
+    );
+  }
+  return null;
+}
+
+function FleetHostsTable({
   seats,
   selectedHost,
   selectedSeat,
@@ -109,6 +270,7 @@ function SeatBreakdownTable({
   onSelectHost: (host: string) => void;
   onSelectSeat: (seat: string) => void;
 }) {
+  if (seats.length === 0) return null;
   return (
     <section className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
       <div className="flex items-baseline justify-between gap-2">
@@ -183,7 +345,8 @@ function SeatBreakdownTable({
   );
 }
 
-function RecentSessionsTable({ sessions }: { sessions: FleetSessionRow[] }) {
+function FleetSessionsTable({ sessions }: { sessions: FleetSessionRow[] }) {
+  if (sessions.length === 0) return null;
   return (
     <section className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
       <div className="flex items-baseline justify-between gap-2">
@@ -272,26 +435,13 @@ export default function FleetPage() {
     keepPreviousData: true,
   });
 
-  const summary = data?.summary;
+  const summary = normalizeFleetSummary(data?.summary);
   const hosts = data?.hosts ?? [];
   const seats = data?.seats ?? [];
   const recentSessions = data?.recentSessions ?? [];
   const availableHosts = data?.availableHosts ?? [];
   const availableSeats = data?.availableSeats ?? [];
-
-  const activeHosts = summary?.activeHosts ?? 0;
-  const activeSeats = summary?.activeSeats ?? 0;
-  const fleetSeats = summary?.fleetSeats ?? 0;
-  const sessionsCount = summary?.sessions ?? 0;
-  const messagesCount = summary?.messages ?? 0;
-  const totalTokens = summary?.totalTokens ?? 0;
-  const inputTokens = summary?.inputTokens ?? 0;
-  const outputTokens = summary?.outputTokens ?? 0;
-  const costUSD = summary?.costUSD ?? 0;
-  const measuredCostUSD = summary?.measuredCostUSD ?? 0;
-  const energyCostUSD = summary?.energyCostUSD ?? 0;
   const replicatedHostCount = hosts.filter((h) => h.replicated).length;
-
   const hasFilters = Boolean(selectedHost || selectedSeat || range !== 'all');
 
   function clearFilters() {
@@ -304,15 +454,15 @@ export default function FleetPage() {
     <div className="space-y-6">
       <PageContext
         pageType="fleet"
-        summary={`Fleet view (${range}): ${activeHosts} hosts, ${activeSeats} seats, ${sessionsCount} sessions, ${formatCost(costUSD)} total cost.`}
+        summary={`Fleet view (${range}): ${summary.activeHosts} hosts, ${summary.activeSeats} seats, ${summary.sessions} sessions, ${formatCost(summary.costUSD)} total cost.`}
         metrics={{
           range,
-          hosts: activeHosts,
-          seats: activeSeats,
-          fleet_seats: fleetSeats,
-          sessions: sessionsCount,
-          tokens: totalTokens,
-          cost_usd: Number(costUSD.toFixed(4)),
+          hosts: summary.activeHosts,
+          seats: summary.activeSeats,
+          fleet_seats: summary.fleetSeats,
+          sessions: summary.sessions,
+          tokens: summary.totalTokens,
+          cost_usd: Number(summary.costUSD.toFixed(4)),
         }}
       />
 
@@ -329,107 +479,44 @@ export default function FleetPage() {
         </div>
       </div>
 
-      {/* Summary cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
-        <StatCard
-          label="Active Hosts"
-          value={activeHosts.toLocaleString()}
-          sub={replicatedHostCount > 0 ? `${replicatedHostCount} replicated` : data?.localHost}
-        />
-        <StatCard
-          label="Active Seats"
-          value={activeSeats.toLocaleString()}
-          sub={`${fleetSeats} fleet seat${fleetSeats === 1 ? '' : 's'}`}
-        />
-        <StatCard
-          label="Sessions"
-          value={sessionsCount.toLocaleString()}
-          sub={`${messagesCount.toLocaleString()} messages`}
-        />
-        <StatCard
-          label="Tokens"
-          value={formatTokens(totalTokens)}
-          sub={`${formatTokens(inputTokens)} in · ${formatTokens(outputTokens)} out`}
-        />
-        <StatCard
-          label="Total Cost"
-          value={formatCost(costUSD)}
-          tone="accent"
-          sub={costSubtitle(measuredCostUSD, energyCostUSD)}
-        />
-      </div>
+      <FleetSummaryCards
+        summary={summary}
+        replicatedHostCount={replicatedHostCount}
+        localHost={data?.localHost}
+      />
 
-      {/* Host & seat filter chips */}
-      {(availableHosts.length > 0 || availableSeats.length > 0) && (
-        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-3 space-y-2.5">
-          <FilterChipGroup
-            label="Hosts"
-            allLabel="All hosts"
-            items={availableHosts}
-            selected={selectedHost}
-            onSelect={setSelectedHost}
-          />
-          <FilterChipGroup
-            label="Seats"
-            allLabel="All seats"
-            items={availableSeats}
-            selected={selectedSeat}
-            onSelect={setSelectedSeat}
-          />
-          {(selectedHost || selectedSeat) && (
-            <div className="pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedHost('');
-                  setSelectedSeat('');
-                }}
-                className="text-xs text-[var(--color-accent)] hover:underline cursor-pointer"
-              >
-                Clear host &amp; seat filters
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      <FleetFilterBar
+        availableHosts={availableHosts}
+        availableSeats={availableSeats}
+        selectedHost={selectedHost}
+        selectedSeat={selectedSeat}
+        onSelectHost={setSelectedHost}
+        onSelectSeat={setSelectedSeat}
+        onClearHostAndSeat={() => {
+          setSelectedHost('');
+          setSelectedSeat('');
+        }}
+      />
 
-      {error && !data && (
-        <EmptyState
-          what="Fleet activity could not be loaded."
-          action="Check that the local web server can read our SQLite database, then reload."
-        />
-      )}
+      <FleetStatusNotice
+        error={error}
+        isLoading={isLoading}
+        hasData={Boolean(data)}
+        hasSeats={seats.length > 0}
+        hasFilters={hasFilters}
+        range={range}
+        onClearFilters={clearFilters}
+      />
 
-      {!error && isLoading && !data && (
-        <div className="text-[var(--color-muted)] text-sm">Loading fleet activity…</div>
-      )}
+      <FleetHostsTable
+        seats={seats}
+        selectedHost={selectedHost}
+        selectedSeat={selectedSeat}
+        onSelectHost={setSelectedHost}
+        onSelectSeat={setSelectedSeat}
+      />
 
-      {!error && !isLoading && seats.length === 0 && (
-        <EmptyState
-          kind={hasFilters ? 'quiet' : 'first-run'}
-          range={range}
-          what="No fleet activity recorded in this window."
-          action={
-            hasFilters
-              ? 'Try widening the time window or clearing host and seat filters.'
-              : 'Run a local harness or fleet mission; worker homes and replicated seats appear automatically after ingest.'
-          }
-          onWiden={hasFilters ? clearFilters : undefined}
-          widenLabel="Show all fleet history"
-        />
-      )}
-
-      {seats.length > 0 && (
-        <SeatBreakdownTable
-          seats={seats}
-          selectedHost={selectedHost}
-          selectedSeat={selectedSeat}
-          onSelectHost={setSelectedHost}
-          onSelectSeat={setSelectedSeat}
-        />
-      )}
-
-      {recentSessions.length > 0 && <RecentSessionsTable sessions={recentSessions} />}
+      <FleetSessionsTable sessions={recentSessions} />
     </div>
   );
 }

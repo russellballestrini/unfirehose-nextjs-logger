@@ -74,339 +74,454 @@ export function weeklyVelocity(days: SessionDay[], today = new Date().toISOStrin
 
 export const SCROBBLE_CACHE_KEY = 'scrobble_payload';
 
+const DOW_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+interface GrainRow {
+  model: string | null;
+  date: string;
+  hour: number;
+  messages: number;
+  inp: number | null;
+  out: number | null;
+  cr: number | null;
+  cw: number | null;
+  first_ts: string | null;
+  last_ts: string | null;
+}
+
+interface SessionSummary {
+  id: number;
+  harness: string;
+  messages: number;
+  first_ts: string | null;
+  last_ts: string | null;
+}
+
+interface ModelDayBucket {
+  model: string;
+  date: string;
+  inp: number;
+  out: number;
+  cr: number;
+  cw: number;
+  messages: number;
+}
+
+function earlierTs(cur: string | null, candidate: string | null): string | null {
+  if (!candidate) return cur;
+  return !cur || candidate < cur ? candidate : cur;
+}
+
+function laterTs(cur: string | null, candidate: string | null): string | null {
+  if (!candidate) return cur;
+  return !cur || candidate > cur ? candidate : cur;
+}
+
+function getOrCreateDay(dayGrain: Map<string, DailyGrain>, date: string): DailyGrain {
+  let d = dayGrain.get(date);
+  if (!d) {
+    d = {
+      date, messages: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, costUSD: 0,
+      costSplit: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, hours: new Array(24).fill(0),
+    };
+    dayGrain.set(date, d);
+  }
+  return d;
+}
+
+function loadGrainRows(db: Database.Database): GrainRow[] {
+  // One scan of `messages`, four grouping columns.
+  //
+  // This route used to run five separate full scans of a 1.6M-row table —
+  // models, lifetime, streaks, heatmap, daily — for 6.8s of an 11.6s
+  // response. Every one of them is derivable from the same grouped rows:
+  // (model, day, weekday, hour) collapses 1.6M messages to ~30k rows, and
+  // the aggregates below are folded from those in memory.
+  return db.prepare(`
+    -- substr, not strftime: our timestamps are ISO-8601 text, so the day
+    -- and hour are already in the string. strftime reparses every one of
+    -- 1.6M rows and cost 2.5s of this scan. The weekday still needs date
+    -- arithmetic, so it is computed once per DAY in the fold below.
+    SELECT model,
+           substr(timestamp, 1, 10)               AS date,
+           CAST(substr(timestamp, 12, 2) AS INTEGER) AS hour,
+           COUNT(*)                     AS messages,
+           SUM(input_tokens)            AS inp,
+           SUM(output_tokens)           AS out,
+           SUM(cache_read_tokens)       AS cr,
+           SUM(cache_creation_tokens)   AS cw,
+           MIN(timestamp)               AS first_ts,
+           MAX(timestamp)               AS last_ts
+      FROM messages
+     WHERE timestamp IS NOT NULL
+     GROUP BY model, date, hour
+  `).all() as GrainRow[];
+}
+
+function loadSessionData(db: Database.Database): {
+  sessionDays: SessionDay[];
+  harnessOf: Map<number, string>;
+  sessionRows: SessionSummary[];
+} {
+  // Per session and day, one row. Folded below into one row per session
+  // (harness, span, volume) and into the weekly series, so the weeks come
+  // from a scan the payload already needed rather than a third one. The
+  // harness is a small lookup rather than a join across the whole table.
+  const sessionDays = db.prepare(`
+    SELECT session_id                  AS id,
+           substr(timestamp, 1, 10)    AS date,
+           COUNT(*)                    AS messages,
+           MIN(timestamp)              AS first_ts,
+           MAX(timestamp)              AS last_ts
+      FROM messages
+     GROUP BY session_id, date
+  `).all() as SessionDay[];
+  const harnessOf = new Map<number, string>();
+  for (const s of db.prepare("SELECT id, COALESCE(harness, 'claude-code') AS harness FROM sessions").all() as any[]) {
+    harnessOf.set(s.id, s.harness);
+  }
+  const perSession = new Map<number, SessionSummary>();
+  for (const d of sessionDays) {
+    const harness = harnessOf.get(d.id);
+    if (harness === undefined) continue; // a message whose session is gone, as the join used to drop
+    const s0 = perSession.get(d.id) ?? { id: d.id, harness, messages: 0, first_ts: null, last_ts: null };
+    s0.messages += d.messages ?? 0;
+    s0.first_ts = earlierTs(s0.first_ts, d.first_ts);
+    s0.last_ts = laterTs(s0.last_ts, d.last_ts);
+    perSession.set(d.id, s0);
+  }
+  return { sessionDays, harnessOf, sessionRows: [...perSession.values()] };
+}
+
+function accumulateModelGrain(
+  g: GrainRow,
+  msgs: number,
+  tokenTotals: { input: number; output: number; cacheRead: number; cacheWrite: number },
+  dayGrain: Map<string, DailyGrain>,
+  modelDay: Map<string, ModelDayBucket>,
+): void {
+  const inp = g.inp ?? 0;
+  const out = g.out ?? 0;
+  const cr = g.cr ?? 0;
+  const cw = g.cw ?? 0;
+
+  tokenTotals.input += inp;
+  tokenTotals.output += out;
+  tokenTotals.cacheRead += cr;
+  tokenTotals.cacheWrite += cw;
+
+  if (g.date) {
+    const day = getOrCreateDay(dayGrain, g.date);
+    day.inputTokens += inp;
+    day.outputTokens += out;
+    day.cacheRead += cr;
+    day.cacheWrite += cw;
+  }
+
+  const key = `${g.model}\u0000${g.date}`;
+  const md = modelDay.get(key) ?? { model: g.model!, date: g.date, inp: 0, out: 0, cr: 0, cw: 0, messages: 0 };
+  md.inp += inp;
+  md.out += out;
+  md.cr += cr;
+  md.cw += cw;
+  md.messages += msgs;
+  modelDay.set(key, md);
+}
+
+function foldMessageGrain(grain: GrainRow[], dayGrain: Map<string, DailyGrain>) {
+  let totalMessages = 0;
+  let firstActivity: string | null = null;
+  let lastActivity: string | null = null;
+  const activeDaySet = new Set<string>();
+  const hourMap = new Map<number, number>();
+  const dowMap = new Map<number, number>();
+  const heatKey = new Map<string, { dow: number; hour: number; count: number }>();
+  // Cost books at the price in force on the day the tokens were spent, so
+  // the (model, day) pair is the unit — the finer hour grouping folds into
+  // it first, otherwise a day's price would be applied 24 times.
+  const modelDay = new Map<string, ModelDayBucket>();
+  const tokenTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+  // UTC weekday per calendar day, memoised — one Date construction per day
+  // instead of per row.
+  const dowCache = new Map<string, number>();
+  const dowOf = (date: string) => {
+    let d = dowCache.get(date);
+    if (d === undefined) { d = new Date(`${date}T00:00:00Z`).getUTCDay(); dowCache.set(date, d); }
+    return d;
+  };
+
+  for (const g of grain) {
+    const dow = dowOf(g.date);
+    const msgs = g.messages ?? 0;
+    totalMessages += msgs;
+    firstActivity = earlierTs(firstActivity, g.first_ts);
+    lastActivity = laterTs(lastActivity, g.last_ts);
+
+    hourMap.set(g.hour, (hourMap.get(g.hour) ?? 0) + msgs);
+    dowMap.set(dow, (dowMap.get(dow) ?? 0) + msgs);
+    const hk = `${dow}:${g.hour}`;
+    const cell = heatKey.get(hk) ?? { dow, hour: g.hour, count: 0 };
+    cell.count += msgs;
+    heatKey.set(hk, cell);
+
+    if (g.date) {
+      activeDaySet.add(g.date);
+      const day = getOrCreateDay(dayGrain, g.date);
+      day.messages += msgs;
+      if (g.hour >= 0 && g.hour < 24) day.hours[g.hour] += msgs;
+    }
+
+    if (g.model && g.model !== '<synthetic>') {
+      accumulateModelGrain(g, msgs, tokenTotals, dayGrain, modelDay);
+    }
+  }
+
+  return {
+    totalMessages,
+    firstActivity,
+    lastActivity,
+    activeDaySet,
+    hourMap,
+    dowMap,
+    heatmapRows: [...heatKey.values()],
+    tokenTotals,
+    modelDay,
+  };
+}
+
+function aggregateModelCosts(modelDay: Map<string, ModelDayBucket>, dayGrain: Map<string, DailyGrain>) {
+  let totalCost = 0;
+  const costSplit = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const modelAgg = new Map<string, { model: string; messages: number; inputTokens: number; outputTokens: number }>();
+  const dailyAgg: Record<string, { cost: number; count: number }> = {};
+  const modelDaily: ModelDaily[] = [];
+
+  for (const m of modelDay.values()) {
+    const c = costForUsage({ model: m.model, input: m.inp, output: m.out, cacheRead: m.cr, cacheWrite: m.cw, at: m.date });
+    totalCost += c.total;
+    costSplit.input += c.input;
+    costSplit.output += c.output;
+    costSplit.cacheRead += c.cacheRead;
+    costSplit.cacheWrite += c.cacheWrite;
+
+    const prev = modelAgg.get(m.model) ?? { model: m.model, messages: 0, inputTokens: 0, outputTokens: 0 };
+    prev.messages += m.messages;
+    prev.inputTokens += m.inp;
+    prev.outputTokens += m.out;
+    modelAgg.set(m.model, prev);
+
+    // Every day there is. This was gated to the last ninety; the page now
+    // carries the range selector, and it needs the whole series to select
+    // from — a day is one row, and there are a few hundred of them.
+    if (!dailyAgg[m.date]) dailyAgg[m.date] = { cost: 0, count: 0 };
+    dailyAgg[m.date].cost += c.total;
+    dailyAgg[m.date].count += m.messages;
+
+    const day = getOrCreateDay(dayGrain, m.date);
+    day.costUSD += c.total;
+    day.costSplit.input += c.input;
+    day.costSplit.output += c.output;
+    day.costSplit.cacheRead += c.cacheRead;
+    day.costSplit.cacheWrite += c.cacheWrite;
+
+    modelDaily.push({ date: m.date, model: m.model, messages: m.messages, inputTokens: m.inp, outputTokens: m.out });
+  }
+
+  const models = [...modelAgg.values()].sort((a, b) => b.messages - a.messages);
+  const dailyCost = Object.entries(dailyAgg)
+    .map(([date, d]) => ({ date, costUSD: Math.round(d.cost * 100) / 100 }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const dailyMessages = Object.entries(dailyAgg)
+    .map(([date, d]) => ({ date, count: d.count }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  return { totalCost, costSplit, models, modelDaily, dailyCost, dailyMessages };
+}
+
+function aggregateHarnessStats(
+  sessionDays: SessionDay[],
+  sessionRows: SessionSummary[],
+  harnessOf: Map<number, string>,
+  dayGrain: Map<string, DailyGrain>,
+) {
+  const harnessAgg = new Map<string, { harness: string; sessions: number; messages: number }>();
+  // A session belongs to the day it began, so a range's session count is
+  // "sessions started in the range" and the days sum to the lifetime.
+  const harnessDay = new Map<string, HarnessDaily>();
+  const harnessDayOf = (harness: string, date: string) => {
+    const k = `${harness}\u0000${date}`;
+    let h = harnessDay.get(k);
+    if (!h) { h = { date, harness, sessions: 0, messages: 0 }; harnessDay.set(k, h); }
+    return h;
+  };
+
+  for (const d of sessionDays) {
+    const harness = harnessOf.get(d.id);
+    if (harness === undefined || !d.date) continue;
+    harnessDayOf(harness, d.date).messages += d.messages ?? 0;
+  }
+
+  let durationSum = 0;
+  let durationCount = 0;
+  for (const s0 of sessionRows) {
+    const h = harnessAgg.get(s0.harness) ?? { harness: s0.harness, sessions: 0, messages: 0 };
+    h.sessions += 1;
+    h.messages += s0.messages ?? 0;
+    harnessAgg.set(s0.harness, h);
+
+    if (s0.first_ts) {
+      const started = s0.first_ts.slice(0, 10);
+      getOrCreateDay(dayGrain, started).sessions += 1;
+      harnessDayOf(s0.harness, started).sessions += 1;
+    }
+
+    if (s0.messages > 1 && s0.first_ts && s0.last_ts) {
+      durationSum += new Date(s0.last_ts).getTime() - new Date(s0.first_ts).getTime();
+      durationCount += 1;
+    }
+  }
+
+  const harnesses = [...harnessAgg.values()].sort((a, b) => b.sessions - a.sessions);
+  const avgDurationMs = Math.round(durationCount ? durationSum / durationCount : 0);
+  return { harnesses, harnessDay, avgDurationMs };
+}
+
+function loadToolsAndProjects(db: Database.Database) {
+  const tools = db.prepare(`
+    SELECT tool_name, COUNT(*) as count
+    FROM content_blocks
+    WHERE block_type ${TOOL_CALL_SQL} AND tool_name IS NOT NULL
+    GROUP BY tool_name ORDER BY count DESC LIMIT 30
+  `).all() as any[];
+  // The same tools by the day they were called — cheap (a few hundred
+  // rows on 1.7M blocks) because the type index does the narrowing.
+  const toolDaily = db.prepare(`
+    SELECT cb.tool_name AS name, substr(m.timestamp, 1, 10) AS date, COUNT(*) AS count
+    FROM content_blocks cb JOIN messages m ON m.id = cb.message_id
+    WHERE cb.block_type ${TOOL_CALL_SQL} AND cb.tool_name IS NOT NULL AND m.timestamp IS NOT NULL
+    GROUP BY cb.tool_name, date
+  `).all() as ToolDaily[];
+  const projectStats = db.prepare(`
+    SELECT p.name, p.display_name,
+           COALESCE(pv.visibility, 'private') as visibility,
+           COUNT(DISTINCT s.id) as sessions,
+           COUNT(DISTINCT m.id) as messages,
+           COUNT(DISTINCT DATE(m.timestamp)) as active_days,
+           SUM(m.input_tokens) as input_tokens,
+           SUM(m.output_tokens) as output_tokens,
+           MIN(m.timestamp) as first_activity,
+           MAX(m.timestamp) as last_activity
+    FROM projects p
+    LEFT JOIN project_visibility pv ON pv.project_id = p.id
+    LEFT JOIN sessions s ON s.project_id = p.id
+    LEFT JOIN messages m ON m.session_id = s.id
+    WHERE COALESCE(pv.visibility, 'private') IN ('public', 'unlisted')
+    GROUP BY p.id
+    ORDER BY messages DESC
+  `).all() as any[];
+  return { tools, toolDaily, projectStats };
+}
+
+function buildActivitySummary(
+  hourMap: Map<number, number>,
+  dowMap: Map<number, number>,
+  heatmapRows: { dow: number; hour: number; count: number }[],
+) {
+  const hourOfDay = [...hourMap.entries()].sort((a, b) => a[0] - b[0]).map(([hour, count]) => ({ hour, count }));
+  const dayOfWeek = [...dowMap.entries()].sort((a, b) => a[0] - b[0]).map(([dow, count]) => ({
+    day: DOW_NAMES[dow],
+    count,
+  }));
+  const heatmap = heatmapRows.map((d) => ({ dow: d.dow, hour: d.hour, count: d.count }));
+  return { hourOfDay, dayOfWeek, heatmap };
+}
+
 /** Build the payload. Seconds of work; call it from the worker. */
 export function buildScrobblePayload(db: Database.Database = getDb()): any {
   ensurePricingHydrated(db);
-  const t = { mark: (_: string) => {} };
 
-    const handle = getSetting('unfirehose_handle') ?? 'anonymous';
-    const displayName = getSetting('unfirehose_display_name') ?? handle;
+  const handle = getSetting('unfirehose_handle') ?? 'anonymous';
+  const displayName = getSetting('unfirehose_display_name') ?? handle;
 
+  const grain = loadGrainRows(db);
+  const { sessionDays, harnessOf, sessionRows } = loadSessionData(db);
+  // One row per calendar day with the hour histogram, so the page can
+  // re-fold the heatmap, the hour-of-day bars and every stat for a range
+  // without a second payload. The lifetime figures above are these summed.
+  const dayGrain = new Map<string, DailyGrain>();
 
-    // One scan of `messages`, four grouping columns.
-    //
-    // This route used to run five separate full scans of a 1.6M-row table —
-    // models, lifetime, streaks, heatmap, daily — for 6.8s of an 11.6s
-    // response. Every one of them is derivable from the same grouped rows:
-    // (model, day, weekday, hour) collapses 1.6M messages to ~30k rows, and
-    // the aggregates below are folded from those in memory.
-    const grain = db.prepare(`
-      -- substr, not strftime: our timestamps are ISO-8601 text, so the day
-      -- and hour are already in the string. strftime reparses every one of
-      -- 1.6M rows and cost 2.5s of this scan. The weekday still needs date
-      -- arithmetic, so it is computed once per DAY in the fold below.
-      SELECT model,
-             substr(timestamp, 1, 10)               AS date,
-             CAST(substr(timestamp, 12, 2) AS INTEGER) AS hour,
-             COUNT(*)                     AS messages,
-             SUM(input_tokens)            AS inp,
-             SUM(output_tokens)           AS out,
-             SUM(cache_read_tokens)       AS cr,
-             SUM(cache_creation_tokens)   AS cw,
-             MIN(timestamp)               AS first_ts,
-             MAX(timestamp)               AS last_ts
-        FROM messages
-       WHERE timestamp IS NOT NULL
-       GROUP BY model, date, hour
-    `).all() as any[];
-    t.mark('grain');
+  const grainAgg = foldMessageGrain(grain, dayGrain);
+  const costAgg = aggregateModelCosts(grainAgg.modelDay, dayGrain);
+  const harnessAgg = aggregateHarnessStats(sessionDays, sessionRows, harnessOf, dayGrain);
+  const { tools, toolDaily, projectStats } = loadToolsAndProjects(db);
 
-    // Per session and day, one row. Folded below into one row per session
-    // (harness, span, volume) and into the weekly series, so the weeks come
-    // from a scan the payload already needed rather than a third one. The
-    // harness is a small lookup rather than a join across the whole table.
-    const sessionDays = db.prepare(`
-      SELECT session_id                  AS id,
-             substr(timestamp, 1, 10)    AS date,
-             COUNT(*)                    AS messages,
-             MIN(timestamp)              AS first_ts,
-             MAX(timestamp)              AS last_ts
-        FROM messages
-       GROUP BY session_id, date
-    `).all() as SessionDay[];
-    const harnessOf = new Map<number, string>();
-    for (const s of db.prepare("SELECT id, COALESCE(harness, 'claude-code') AS harness FROM sessions").all() as any[]) {
-      harnessOf.set(s.id, s.harness);
-    }
-    const perSession = new Map<number, { id: number; harness: string; messages: number; first_ts: string | null; last_ts: string | null }>();
-    for (const d of sessionDays) {
-      const harness = harnessOf.get(d.id);
-      if (harness === undefined) continue; // a message whose session is gone, as the join used to drop
-      const s0 = perSession.get(d.id) ?? { id: d.id, harness, messages: 0, first_ts: null, last_ts: null };
-      s0.messages += d.messages ?? 0;
-      if (d.first_ts && (!s0.first_ts || d.first_ts < s0.first_ts)) s0.first_ts = d.first_ts;
-      if (d.last_ts && (!s0.last_ts || d.last_ts > s0.last_ts)) s0.last_ts = d.last_ts;
-      perSession.set(d.id, s0);
-    }
-    const sessionRows = [...perSession.values()];
-    t.mark('sessions');
+  const { currentStreak, longestStreak } = calcStreaks([...grainAgg.activeDaySet].sort().reverse());
+  // Every week there is; the page carries the range selector.
+  const weeklyVelocityRows = weeklyVelocity(sessionDays);
 
-    let totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheWrite = 0, totalCost = 0;
-    let totalMessages = 0;
-    let firstActivity: string | null = null;
-    let lastActivity: string | null = null;
-    const costSplit = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    const modelAgg = new Map<string, { model: string; messages: number; inputTokens: number; outputTokens: number }>();
-    const activeDaySet = new Set<string>();
-    const hourMap = new Map<number, number>();
-    const dowMap = new Map<number, number>();
-    const heatKey = new Map<string, { dow: number; hour: number; count: number }>();
-    // Cost books at the price in force on the day the tokens were spent, so
-    // the (model, day) pair is the unit — the finer hour grouping folds into
-    // it first, otherwise a day's price would be applied 24 times.
-    const modelDay = new Map<string, { model: string; date: string; inp: number; out: number; cr: number; cw: number; messages: number }>();
-    // One row per calendar day with the hour histogram, so the page can
-    // re-fold the heatmap, the hour-of-day bars and every stat for a range
-    // without a second payload. The lifetime figures above are these summed.
-    const dayGrain = new Map<string, DailyGrain>();
-    const dayOf = (date: string) => {
-      let d = dayGrain.get(date);
-      if (!d) {
-        d = { date, messages: 0, sessions: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, cacheWrite: 0, costUSD: 0,
-              costSplit: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, hours: new Array(24).fill(0) };
-        dayGrain.set(date, d);
-      }
-      return d;
-    };
+  const badges = computeBadges({
+    totalSessions: sessionRows.length,
+    totalMessages: grainAgg.totalMessages,
+    activeDays: grainAgg.activeDaySet.size,
+    currentStreak,
+    longestStreak,
+    totalCost: costAgg.totalCost,
+    projectCount: projectStats.length,
+    toolCount: tools.length,
+    harnessCount: harnessAgg.harnesses.length,
+  });
 
-    // UTC weekday per calendar day, memoised — one Date construction per day
-    // instead of per row.
-    const dowCache = new Map<string, number>();
-    const dowOf = (date: string) => {
-      let d = dowCache.get(date);
-      if (d === undefined) { d = new Date(`${date}T00:00:00Z`).getUTCDay(); dowCache.set(date, d); }
-      return d;
-    };
-
-    for (const g of grain) {
-      g.dow = dowOf(g.date);
-      totalMessages += g.messages ?? 0;
-      if (g.date) activeDaySet.add(g.date);
-      if (g.first_ts && (!firstActivity || g.first_ts < firstActivity)) firstActivity = g.first_ts;
-      if (g.last_ts && (!lastActivity || g.last_ts > lastActivity)) lastActivity = g.last_ts;
-
-      hourMap.set(g.hour, (hourMap.get(g.hour) ?? 0) + g.messages);
-      dowMap.set(g.dow, (dowMap.get(g.dow) ?? 0) + g.messages);
-      if (g.date) {
-        const day = dayOf(g.date);
-        day.messages += g.messages ?? 0;
-        if (g.hour >= 0 && g.hour < 24) day.hours[g.hour] += g.messages ?? 0;
-      }
-      const hk = `${g.dow}:${g.hour}`;
-      const cell = heatKey.get(hk) ?? { dow: g.dow, hour: g.hour, count: 0 };
-      cell.count += g.messages;
-      heatKey.set(hk, cell);
-
-      if (!g.model || g.model === '<synthetic>') continue;
-      totalInput += g.inp ?? 0;
-      totalOutput += g.out ?? 0;
-      totalCacheRead += g.cr ?? 0;
-      totalCacheWrite += g.cw ?? 0;
-      if (g.date) {
-        const day = dayOf(g.date);
-        day.inputTokens += g.inp ?? 0; day.outputTokens += g.out ?? 0;
-        day.cacheRead += g.cr ?? 0; day.cacheWrite += g.cw ?? 0;
-      }
-      const key = `${g.model}\u0000${g.date}`;
-      const md = modelDay.get(key) ?? { model: g.model, date: g.date, inp: 0, out: 0, cr: 0, cw: 0, messages: 0 };
-      md.inp += g.inp ?? 0; md.out += g.out ?? 0; md.cr += g.cr ?? 0; md.cw += g.cw ?? 0;
-      md.messages += g.messages ?? 0;
-      modelDay.set(key, md);
-    }
-
-    const dailyAgg: Record<string, { cost: number; count: number }> = {};
-    const modelDaily: ModelDaily[] = [];
-    for (const m of modelDay.values()) {
-      const c = costForUsage({ model: m.model, input: m.inp, output: m.out, cacheRead: m.cr, cacheWrite: m.cw, at: m.date });
-      totalCost += c.total;
-      costSplit.input += c.input;
-      costSplit.output += c.output;
-      costSplit.cacheRead += c.cacheRead;
-      costSplit.cacheWrite += c.cacheWrite;
-      const prev = modelAgg.get(m.model) ?? { model: m.model, messages: 0, inputTokens: 0, outputTokens: 0 };
-      prev.messages += m.messages;
-      prev.inputTokens += m.inp;
-      prev.outputTokens += m.out;
-      modelAgg.set(m.model, prev);
-      // Every day there is. This was gated to the last ninety; the page now
-      // carries the range selector, and it needs the whole series to select
-      // from — a day is one row, and there are a few hundred of them.
-      if (!dailyAgg[m.date]) dailyAgg[m.date] = { cost: 0, count: 0 };
-      dailyAgg[m.date].cost += c.total;
-      dailyAgg[m.date].count += m.messages;
-      const day = dayOf(m.date);
-      day.costUSD += c.total;
-      day.costSplit.input += c.input; day.costSplit.output += c.output;
-      day.costSplit.cacheRead += c.cacheRead; day.costSplit.cacheWrite += c.cacheWrite;
-      modelDaily.push({ date: m.date, model: m.model, messages: m.messages, inputTokens: m.inp, outputTokens: m.out });
-    }
-    const models = [...modelAgg.values()].sort((a, b) => b.messages - a.messages);
-    const heatmapRows = [...heatKey.values()];
-
-    const lifetime = {
-      total_sessions: sessionRows.length,
-      total_messages: totalMessages,
-      active_days: activeDaySet.size,
-      first_activity: firstActivity,
-      last_activity: lastActivity,
-    };
-
-    const { currentStreak, longestStreak } = calcStreaks([...activeDaySet].sort().reverse());
-
-    const hourActivity = [...hourMap.entries()].sort((a, b) => a[0] - b[0]).map(([hour, count]) => ({ hour, count }));
-    const dowActivity = [...dowMap.entries()].sort((a, b) => a[0] - b[0]).map(([dow, count]) => ({
-      day: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dow],
-      count,
-    }));
-
-    const dailyCostSeries = Object.entries(dailyAgg)
-      .map(([date, d]) => ({ date, costUSD: Math.round(d.cost * 100) / 100 }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    const dailyMessages = Object.entries(dailyAgg)
-      .map(([date, d]) => ({ date, count: d.count }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-
-    const harnessAgg = new Map<string, { harness: string; sessions: number; messages: number }>();
-    // A session belongs to the day it began, so a range's session count is
-    // "sessions started in the range" and the days sum to the lifetime.
-    const harnessDay = new Map<string, HarnessDaily>();
-    const harnessDayOf = (harness: string, date: string) => {
-      const k = `${harness}\u0000${date}`;
-      let h = harnessDay.get(k);
-      if (!h) { h = { date, harness, sessions: 0, messages: 0 }; harnessDay.set(k, h); }
-      return h;
-    };
-    for (const d of sessionDays) {
-      const harness = harnessOf.get(d.id);
-      if (harness === undefined || !d.date) continue;
-      harnessDayOf(harness, d.date).messages += d.messages ?? 0;
-    }
-    let durationSum = 0, durationCount = 0;
-    for (const s0 of sessionRows) {
-      const h = harnessAgg.get(s0.harness) ?? { harness: s0.harness, sessions: 0, messages: 0 };
-      h.sessions += 1;
-      h.messages += s0.messages ?? 0;
-      harnessAgg.set(s0.harness, h);
-      if (s0.first_ts) {
-        const started = s0.first_ts.slice(0, 10);
-        dayOf(started).sessions += 1;
-        harnessDayOf(s0.harness, started).sessions += 1;
-      }
-
-      if (s0.messages > 1 && s0.first_ts && s0.last_ts) {
-        durationSum += new Date(s0.last_ts).getTime() - new Date(s0.first_ts).getTime();
-        durationCount += 1;
-      }
-    }
-    const harnesses = [...harnessAgg.values()].sort((a, b) => b.sessions - a.sessions);
-    // Every week there is; the page carries the range selector.
-    const weeklyVelocityRows = weeklyVelocity(sessionDays);
-    const avgSessionLen = { avg_ms: durationCount ? durationSum / durationCount : 0 };
-    t.mark('fold');
-
-    const tools = db.prepare(`
-      SELECT tool_name, COUNT(*) as count
-      FROM content_blocks
-      WHERE block_type ${TOOL_CALL_SQL} AND tool_name IS NOT NULL
-      GROUP BY tool_name ORDER BY count DESC LIMIT 30
-    `).all() as any[];
-    // The same tools by the day they were called — cheap (a few hundred
-    // rows on 1.7M blocks) because the type index does the narrowing.
-    const toolDaily = db.prepare(`
-      SELECT cb.tool_name AS name, substr(m.timestamp, 1, 10) AS date, COUNT(*) AS count
-      FROM content_blocks cb JOIN messages m ON m.id = cb.message_id
-      WHERE cb.block_type ${TOOL_CALL_SQL} AND cb.tool_name IS NOT NULL AND m.timestamp IS NOT NULL
-      GROUP BY cb.tool_name, date
-    `).all() as ToolDaily[];
-    t.mark('tools');
-
-    const projectStats = db.prepare(`
-      SELECT p.name, p.display_name,
-             COALESCE(pv.visibility, 'private') as visibility,
-             COUNT(DISTINCT s.id) as sessions,
-             COUNT(DISTINCT m.id) as messages,
-             COUNT(DISTINCT DATE(m.timestamp)) as active_days,
-             SUM(m.input_tokens) as input_tokens,
-             SUM(m.output_tokens) as output_tokens,
-             MIN(m.timestamp) as first_activity,
-             MAX(m.timestamp) as last_activity
-      FROM projects p
-      LEFT JOIN project_visibility pv ON pv.project_id = p.id
-      LEFT JOIN sessions s ON s.project_id = p.id
-      LEFT JOIN messages m ON m.session_id = s.id
-      WHERE COALESCE(pv.visibility, 'private') IN ('public', 'unlisted')
-      GROUP BY p.id
-      ORDER BY messages DESC
-    `).all() as any[];
-    t.mark('projects');
-
-
-    // --- Badges ---
-    const badges = computeBadges({
-      totalSessions: lifetime.total_sessions ?? 0,
-      totalMessages: lifetime.total_messages ?? 0,
-      activeDays: lifetime.active_days ?? 0,
-      currentStreak,
-      longestStreak,
-      totalCost,
-      projectCount: projectStats.length,
-      toolCount: tools.length,
-      harnessCount: harnesses.length,
-    });
-
-    const payload = {
-      $schema: 'unfirehose-scrobble/1.0',
-      generatedAt: new Date().toISOString(),
-      handle,
-      displayName,
-      lifetime: {
-        totalSessions: lifetime.total_sessions ?? 0,
-        totalMessages: lifetime.total_messages ?? 0,
-        activeDays: lifetime.active_days ?? 0,
-        firstActivity: lifetime.first_activity,
-        lastActivity: lifetime.last_activity,
-        totalInputTokens: totalInput,
-        totalOutputTokens: totalOutput,
-        totalCacheRead: totalCacheRead,
-        totalCacheWrite: totalCacheWrite,
-        totalCostUSD: Math.round(totalCost * 100) / 100,
-        costSplit,
-      },
-      streaks: { current: currentStreak, longest: longestStreak },
-      badges,
-      activity: {
-        hourOfDay: hourActivity,
-        dayOfWeek: dowActivity,
-        heatmap: heatmapRows.map((d: any) => ({ dow: d.dow, hour: d.hour, count: d.count })),
-      },
-      timeSeries: { dailyMessages, dailyCost: dailyCostSeries, weeklyVelocity: weeklyVelocityRows },
-      // The day grain everything above is folded from, so a reader can
-      // re-fold it for any range. See `sliceScrobble` in scrobble-range.ts.
-      daily: [...dayGrain.values()]
-        .map((d) => ({ ...d, costUSD: Math.round(d.costUSD * 100) / 100 }))
-        .sort((a, b) => a.date.localeCompare(b.date)),
-      modelDaily: modelDaily.sort((a, b) => a.date.localeCompare(b.date) || a.model.localeCompare(b.model)),
-      harnessDaily: [...harnessDay.values()].sort((a, b) => a.date.localeCompare(b.date) || a.harness.localeCompare(b.harness)),
-      toolDaily: toolDaily.sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name)),
-      models,
-      harnesses: harnesses.map((h: any) => ({ harness: h.harness, sessions: h.sessions, messages: h.messages })),
-      tools: tools.map((t: any) => ({ name: t.tool_name, count: t.count })),
-      projects: projectStats.map((p: any) => ({
-        name: p.display_name || p.name,
-        visibility: p.visibility,
-        sessions: p.sessions,
-        messages: p.messages,
-        activeDays: p.active_days,
-        inputTokens: p.input_tokens ?? 0,
-        outputTokens: p.output_tokens ?? 0,
-        firstActivity: p.first_activity,
-        lastActivity: p.last_activity,
-      })),
-      sessionStats: { avgDurationMs: Math.round(avgSessionLen?.avg_ms ?? 0) },
-    };
-    t.mark('serialize');
-
-    return payload;
+  return {
+    $schema: 'unfirehose-scrobble/1.0',
+    generatedAt: new Date().toISOString(),
+    handle,
+    displayName,
+    lifetime: {
+      totalSessions: sessionRows.length,
+      totalMessages: grainAgg.totalMessages,
+      activeDays: grainAgg.activeDaySet.size,
+      firstActivity: grainAgg.firstActivity,
+      lastActivity: grainAgg.lastActivity,
+      totalInputTokens: grainAgg.tokenTotals.input,
+      totalOutputTokens: grainAgg.tokenTotals.output,
+      totalCacheRead: grainAgg.tokenTotals.cacheRead,
+      totalCacheWrite: grainAgg.tokenTotals.cacheWrite,
+      totalCostUSD: Math.round(costAgg.totalCost * 100) / 100,
+      costSplit: costAgg.costSplit,
+    },
+    streaks: { current: currentStreak, longest: longestStreak },
+    badges,
+    activity: buildActivitySummary(grainAgg.hourMap, grainAgg.dowMap, grainAgg.heatmapRows),
+    timeSeries: {
+      dailyMessages: costAgg.dailyMessages,
+      dailyCost: costAgg.dailyCost,
+      weeklyVelocity: weeklyVelocityRows,
+    },
+    // The day grain everything above is folded from, so a reader can
+    // re-fold it for any range. See `sliceScrobble` in scrobble-range.ts.
+    daily: [...dayGrain.values()]
+      .map((d) => ({ ...d, costUSD: Math.round(d.costUSD * 100) / 100 }))
+      .sort((a, b) => a.date.localeCompare(b.date)),
+    modelDaily: costAgg.modelDaily.sort((a, b) => a.date.localeCompare(b.date) || a.model.localeCompare(b.model)),
+    harnessDaily: [...harnessAgg.harnessDay.values()].sort((a, b) => a.date.localeCompare(b.date) || a.harness.localeCompare(b.harness)),
+    toolDaily: toolDaily.sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name)),
+    models: costAgg.models,
+    harnesses: harnessAgg.harnesses.map((h) => ({ harness: h.harness, sessions: h.sessions, messages: h.messages })),
+    tools: tools.map((t: any) => ({ name: t.tool_name, count: t.count })),
+    projects: projectStats.map((p: any) => ({
+      name: p.display_name || p.name,
+      visibility: p.visibility,
+      sessions: p.sessions,
+      messages: p.messages,
+      activeDays: p.active_days,
+      inputTokens: p.input_tokens ?? 0,
+      outputTokens: p.output_tokens ?? 0,
+      firstActivity: p.first_activity,
+      lastActivity: p.last_activity,
+    })),
+    sessionStats: { avgDurationMs: harnessAgg.avgDurationMs },
+  };
 }
 
 /**

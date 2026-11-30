@@ -83,6 +83,76 @@ function strOrNull(v: unknown): string | null {
   return s ? s : null;
 }
 
+function pickField(r: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    const v = r[key];
+    if (v != null) return v;
+  }
+  return undefined;
+}
+
+function pickString(r: Record<string, unknown>, keys: readonly string[]): string | null {
+  return strOrNull(pickField(r, keys));
+}
+
+function pickNonNegInt(r: Record<string, unknown>, keys: readonly string[], fallback = 0): number | null {
+  return nonNegInt(pickField(r, keys), fallback);
+}
+
+function parseLane(v: unknown): ProxyLane | null {
+  const lane = strOrNull(v);
+  return lane && PROXY_LANES.has(lane as ProxyLane) ? (lane as ProxyLane) : null;
+}
+
+function parseProxyIdentity(r: Record<string, unknown>): {
+  id: string;
+  lane: ProxyLane;
+  model: string;
+  node: string;
+} | null {
+  const id = pickString(r, ['id', 'request_id', 'requestId']);
+  const lane = parseLane(r.lane);
+  const model = strOrNull(r.model);
+  const node = pickString(r, ['node', 'hostname']);
+  if (!id || !lane || !model || !node) return null;
+  return { id, lane, model, node };
+}
+
+function parseTimestamps(r: Record<string, unknown>): {
+  start: string;
+  firstTokenAt: string | null;
+  end: string;
+} | null {
+  const start = toIso(pickField(r, ['start', 'started_at', 'startedAt']));
+  const end = toIso(pickField(r, ['end', 'ended_at', 'endedAt']));
+  if (!start || !end || Date.parse(end) < Date.parse(start)) return null;
+
+  const rawFirst = pickField(r, ['firstTokenAt', 'first_token_at']);
+  if (rawFirst == null || rawFirst === '') return { start, firstTokenAt: null, end };
+  const firstTokenAt = toIso(rawFirst);
+  if (firstTokenAt === null) return null;
+  return { start, firstTokenAt, end };
+}
+
+function parseTokenCounts(r: Record<string, unknown>): {
+  promptTokens: number;
+  generatedTokens: number;
+  cacheHits: number;
+  status: number;
+} | null {
+  const promptTokens = pickNonNegInt(r, ['promptTokens', 'prompt_tokens']);
+  const generatedTokens = pickNonNegInt(r, ['generatedTokens', 'generated_tokens', 'output_tokens', 'outputTokens']);
+  const cacheHits = pickNonNegInt(r, ['cacheHits', 'cache_hits', 'cache_read_tokens', 'cacheReadTokens'], 0);
+  const status = pickNonNegInt(r, ['status', 'http_status'], 200);
+  if (promptTokens === null || generatedTokens === null || cacheHits === null || status === null) return null;
+  return {
+    promptTokens,
+    generatedTokens,
+    cacheHits: Math.min(promptTokens, cacheHits),
+    status,
+  };
+}
+
 /**
  * Parse and validate one raw proxy request JSON object (accepts camelCase or
  * snake_case fields). Returns null for malformed or incomplete records.
@@ -91,49 +161,32 @@ export function parseProxyEvent(raw: unknown): ProxyRequestEvent | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
 
-  const id = strOrNull(r.id ?? r.request_id ?? r.requestId);
-  const laneRaw = strOrNull(r.lane);
-  const model = strOrNull(r.model);
-  const node = strOrNull(r.node ?? r.hostname);
-  if (!id || !laneRaw || !PROXY_LANES.has(laneRaw as ProxyLane) || !model || !node) return null;
+  const identity = parseProxyIdentity(r);
+  if (!identity) return null;
+  const timing = parseTimestamps(r);
+  if (!timing) return null;
+  const counts = parseTokenCounts(r);
+  if (!counts) return null;
 
-  const start = toIso(r.start ?? r.started_at ?? r.startedAt);
-  const end = toIso(r.end ?? r.ended_at ?? r.endedAt);
-  if (!start || !end) return null;
-  const startMs = Date.parse(start);
-  const endMs = Date.parse(end);
-  if (endMs < startMs) return null;
-
-  const rawFirst = r.firstTokenAt ?? r.first_token_at;
-  const firstTokenAt = rawFirst == null || rawFirst === '' ? null : toIso(rawFirst);
-  if (rawFirst != null && rawFirst !== '' && firstTokenAt === null) return null;
-
-  const promptTokens = nonNegInt(r.promptTokens ?? r.prompt_tokens);
-  const generatedTokens = nonNegInt(r.generatedTokens ?? r.generated_tokens ?? r.output_tokens ?? r.outputTokens);
-  const cacheHits = nonNegInt(r.cacheHits ?? r.cache_hits ?? r.cache_read_tokens ?? r.cacheReadTokens, 0);
-  const status = nonNegInt(r.status ?? r.http_status, 200);
-  if (promptTokens === null || generatedTokens === null || cacheHits === null || status === null) return null;
-
-  const lane = laneRaw as ProxyLane;
-  const keyId = lane === 'anonymous' ? null : strOrNull(r.keyId ?? r.key_id);
-  const finishReason = strOrNull(r.finishReason ?? r.finish_reason);
+  const keyId = identity.lane === 'anonymous' ? null : pickString(r, ['keyId', 'key_id']);
+  const finishReason = pickString(r, ['finishReason', 'finish_reason']);
   const endpoint = strOrNull(r.endpoint);
-  const sessionId = strOrNull(r.sessionId ?? r.session_id);
+  const sessionId = pickString(r, ['sessionId', 'session_id']);
 
   return {
-    id,
-    lane,
+    id: identity.id,
+    lane: identity.lane,
     keyId,
-    model,
-    node,
-    start,
-    firstTokenAt,
-    end,
-    promptTokens,
-    generatedTokens,
-    cacheHits: Math.min(promptTokens, cacheHits),
+    model: identity.model,
+    node: identity.node,
+    start: timing.start,
+    firstTokenAt: timing.firstTokenAt,
+    end: timing.end,
+    promptTokens: counts.promptTokens,
+    generatedTokens: counts.generatedTokens,
+    cacheHits: counts.cacheHits,
     finishReason,
-    status,
+    status: counts.status,
     ...(endpoint ? { endpoint } : {}),
     ...(sessionId ? { sessionId } : {}),
   };
