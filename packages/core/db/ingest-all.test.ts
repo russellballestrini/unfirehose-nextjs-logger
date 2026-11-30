@@ -676,3 +676,74 @@ describe('ingest serialization, sidechain usage skip, and truncation reset', () 
     expect(one<{ b: number }>(`SELECT byte_offset AS b FROM ingest_offsets WHERE file_path = '${sideFile}'`).b).toBe(Buffer.byteLength(shortBody));
   });
 });
+
+describe('targeted dirs pass, Claude delegation/partial tail, and housekeeping backfills', () => {
+  it('runs a targeted pass over opts.dirs, detects parent delegation, and holds back an unterminated trailing line', async () => {
+    const claudeDir = path.join(home, '.claude', 'projects', '-home-fox-git-demo');
+    const parentUuid = '11111111-2222-3333-4444-555555555555';
+    const childUuid = 'cc222222-1111-2222-3333-444444444444';
+    const childFile = path.join(claudeDir, `${childUuid}.jsonl`);
+
+    const completeLine = JSON.stringify({
+      type: 'user',
+      uuid: 'del-u1',
+      timestamp: '2026-09-06T10:00:00.000Z',
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: `UNFIREHOSE_PARENT_SESSION=${parentUuid} finish the check` }],
+      },
+    });
+    const partialLine = '{"type":"assistant","uuid":"partial-a1"';
+    fs.writeFileSync(childFile, `${completeLine}\n${partialLine}`);
+
+    const { ingestAll } = await import('./ingest');
+    const res = await ingestAll({ dirs: new Set([claudeDir]) });
+    expect(res.filesScanned).toBeGreaterThanOrEqual(1);
+
+    const row = one<{ delegated_from: string | null; is_sidechain: number }>(
+      `SELECT delegated_from, is_sidechain FROM sessions WHERE session_uuid = '${childUuid}'`,
+    );
+    expect(row).toEqual({ delegated_from: parentUuid, is_sidechain: 1 });
+
+    // Partial tail was held back so offset stops right after the newline.
+    const offset = one<{ byte_offset: number }>(
+      `SELECT byte_offset FROM ingest_offsets WHERE file_path = '${childFile}'`,
+    ).byte_offset;
+    expect(offset).toBe(Buffer.byteLength(`${completeLine}\n`));
+  });
+
+  it('backfills missing session display_name (including preamble fallback) and missing todo UUIDv7', async () => {
+    const pid = one<{ id: number }>("SELECT id FROM projects WHERE name = '-home-fox-git-demo'").id;
+    const sessUuid = 'cc333333-1111-2222-3333-444444444444';
+    db.prepare(`
+      INSERT INTO sessions (session_uuid, project_id, first_prompt, display_name, harness, created_at)
+      VALUES (?, ?, '[Request interrupted by user]', '(blackops session)', 'claude-code', '2026-09-06T12:00:00.000Z')
+    `).run(sessUuid, pid);
+    const sid = one<{ id: number }>(`SELECT id FROM sessions WHERE session_uuid = '${sessUuid}'`).id;
+    const msgId = db.prepare(`
+      INSERT INTO messages (session_id, message_uuid, type, timestamp)
+      VALUES (?, 'backfill-u1', 'user', '2026-09-06T12:00:01.000Z')
+    `).run(sid).lastInsertRowid;
+    db.prepare(`
+      INSERT INTO content_blocks (message_id, position, block_type, text_content)
+      VALUES (?, 0, 'text', 'Refactor the ingest pipeline into focused helpers')
+    `).run(msgId);
+
+    const todoId = db.prepare(`
+      INSERT INTO todos (project_id, content, status, source, created_at)
+      VALUES (?, 'todo needing uuid', 'pending', 'claude', '2026-09-06T12:00:00.000Z')
+    `).run(pid).lastInsertRowid;
+
+    const { ingestAll } = await import('./ingest');
+    await ingestAll({ housekeeping: true });
+
+    const sess = one<{ display_name: string; last_message_at: string }>(
+      `SELECT display_name, last_message_at FROM sessions WHERE id = ${sid}`,
+    );
+    expect(sess.display_name).toContain('Refactor the ingest pipeline');
+    expect(sess.last_message_at).toBe('2026-09-06T12:00:01.000Z');
+
+    const todo = one<{ uuid: string | null }>(`SELECT uuid FROM todos WHERE id = ${todoId}`);
+    expect(todo.uuid).toMatch(/^[0-9a-f-]{36}$/);
+  });
+});

@@ -189,3 +189,47 @@ describe('DELETE', () => {
     expect((await res.json()).error).toMatch(/No SSH config/);
   });
 });
+
+describe('DELETE and validation edge cases', () => {
+  it('rejects non-string and unsafe host names on DELETE with 400', async () => {
+    for (const name of ['', 42, '../etc', '-bad', 'a b', 'foo\nbar']) {
+      const res = await DELETE(req('DELETE', { name }));
+      expect(res.status, String(name)).toBe(400);
+      expect((await res.json()).error).toBe('Missing host name');
+    }
+    expect(readFileSync(configPath, 'utf8')).toBe(CONFIG);
+  });
+
+  it('returns 409 with current hosts and hash on DELETE hash mismatch', async () => {
+    const res = await DELETE(req('DELETE', { name: 'beta', hash: '0'.repeat(64) }));
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.error).toMatch(/changed on disk/i);
+    expect(body.hosts.map((h: { name: string }) => h.name)).toEqual(['alpha', 'beta']);
+    expect(body.hash).toBe((await load()).hash);
+  });
+
+  it('returns { ok: true, hash } when DELETE removes the target host', async () => {
+    const { hash } = await load();
+    const res = await DELETE(req('DELETE', { name: 'beta', hash }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ ok: true, hash: (await load()).hash });
+    expect((await load()).hosts.map((h) => h.name)).toEqual(['alpha']);
+  });
+
+  it('accepts IPv6 hostnames and rejects invalid user, hostname, and identityFile values', async () => {
+    const okRes = await POST(req('POST', { name: 'v6box', hostname: '2001:db8::1', user: 'deploy_1' }));
+    expect(okRes.status).toBe(200);
+
+    for (const [payload, expected] of [
+      [{ name: 'bad1', user: '-leadingdash' }, 'Invalid user'],
+      [{ name: 'bad2', hostname: '-badhost' }, 'Invalid hostname'],
+      [{ name: 'bad3', identityFile: '~/.ssh/id$bad' }, 'Invalid identityFile'],
+    ] as const) {
+      const res = await POST(req('POST', payload));
+      expect(res.status, expected).toBe(400);
+      expect((await res.json()).error).toBe(expected);
+    }
+  });
+});

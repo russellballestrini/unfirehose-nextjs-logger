@@ -39,6 +39,7 @@ const {
   getUserPromptsInWindow,
   getDbStats,
   recordHarnessRefusal,
+  isValidTmuxTarget,
 } = await import('./ingest');
 
 beforeEach(() => {
@@ -560,5 +561,35 @@ describe('getUserPromptsInWindow', () => {
     seedContentBlock(testDb, mid, { blockType: 'text', textContent: 'yes' });
 
     expect(getUserPromptsInWindow('2026-03-03T00:00', '2026-03-03T01:00')).toHaveLength(0);
+  });
+});
+
+// === isValidTmuxTarget ===
+
+describe('isValidTmuxTarget', () => {
+  it('accepts valid session names with absent, empty, or valid window names', () => {
+    expect(isValidTmuxTarget('demo', null)).toBe(true);
+    expect(isValidTmuxTarget('demo', undefined)).toBe(true);
+    expect(isValidTmuxTarget('demo', '')).toBe(true);
+    expect(isValidTmuxTarget('agent_1.2-prod', 'win_0.1-main')).toBe(true);
+  });
+
+  it('rejects non-string, empty, or unsafe session names', () => {
+    expect(isValidTmuxTarget(null, null)).toBe(false);
+    expect(isValidTmuxTarget(undefined, null)).toBe(false);
+    expect(isValidTmuxTarget(123, null)).toBe(false);
+    expect(isValidTmuxTarget('', null)).toBe(false);
+    expect(isValidTmuxTarget('bad session', null)).toBe(false);
+    expect(isValidTmuxTarget('demo:0', null)).toBe(false);
+    expect(isValidTmuxTarget('demo;rm -rf /', null)).toBe(false);
+    expect(isValidTmuxTarget('../escape', null)).toBe(false);
+  });
+
+  it('rejects non-string or unsafe window names when provided', () => {
+    expect(isValidTmuxTarget('demo', 42)).toBe(false);
+    expect(isValidTmuxTarget('demo', 'win space')).toBe(false);
+    expect(isValidTmuxTarget('demo', 'win;id')).toBe(false);
+    expect(isValidTmuxTarget('demo', 'win/0')).toBe(false);
+    expect(isValidTmuxTarget('demo', 'a:b')).toBe(false);
   });
 });

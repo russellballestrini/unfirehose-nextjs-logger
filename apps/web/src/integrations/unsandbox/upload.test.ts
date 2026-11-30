@@ -44,3 +44,44 @@ describe('uploadToUnsandbox', () => {
     expect(sent).toEqual([]);
   });
 });
+
+describe('injectIntoUnsandbox — error and multi-chunk paths', () => {
+  it('throws when unsandbox public or secret keys are missing', async () => {
+    delete settings.unsandbox_public_key;
+    await expect(uploadToUnsandbox('sess-1', 'a.txt', Buffer.from('hi'))).rejects.toThrow(
+      'No unsandbox keys configured',
+    );
+
+    settings.unsandbox_public_key = 'pk_test';
+    delete settings.unsandbox_secret_key;
+    await expect(uploadToUnsandbox('sess-1', 'a.txt', Buffer.from('hi'))).rejects.toThrow(
+      'No unsandbox keys configured',
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('throws with status and response body when unsandbox execute returns a non-OK response', async () => {
+    vi.stubGlobal('fetch', async () => ({
+      ok: false,
+      status: 502,
+      text: async () => 'bad gateway',
+    }));
+
+    await expect(uploadToUnsandbox('sess-1', 'fail.txt', Buffer.from('data'))).rejects.toThrow(
+      'unsandbox execute failed: 502 bad gateway',
+    );
+  });
+
+  it('splits payloads larger than 9 MB into multiple chunks using > then >>', async () => {
+    const size = 9 * 1024 * 1024 + 3;
+    const big = Buffer.alloc(size, 0x41);
+    const res = await uploadToUnsandbox('sess-1', 'large.bin', big);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, path: '/tmp/input/large.bin', name: 'large.bin' });
+    expect(sent).toHaveLength(2);
+    expect(sent[0].command).toContain("mkdir -p /tmp/input\nbase64 -d << 'UNSB_EOF' > '/tmp/input/large.bin'");
+    expect(sent[1].command).not.toContain('mkdir -p');
+    expect(sent[1].command).toContain("base64 -d << 'UNSB_EOF' >> '/tmp/input/large.bin'");
+    expect(sent[1].command).toContain(Buffer.from('AAA').toString('base64'));
+  });
+});

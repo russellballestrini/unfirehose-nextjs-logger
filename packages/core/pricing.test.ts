@@ -6,7 +6,6 @@ import {
   aliasCandidates,
   undiscount,
   calcCostBreakdown,
-  costForUsageRows,
   isSelfHosted,
   selfHostSeconds,
   selfHostCostSplit,

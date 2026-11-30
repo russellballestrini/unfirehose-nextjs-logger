@@ -313,3 +313,66 @@ describe('POST — typing', () => {
     expect(await (await post({ session: 'demo', keys: 'ls' })).json()).toEqual({ ok: true });
   });
 });
+
+describe('GET and POST — remaining edge cases', () => {
+  it('treats host=localhost as local and lists windows over ssh for remote hosts', async () => {
+    const localBody = await (await get('host=localhost')).json();
+    expect(localBody.sessions).toEqual(['demo', 'agnt']);
+    expect(ran[0]).toMatch(/^tmux list-sessions/);
+
+    stdout = () => '0:main:1\n1:agent:0\n';
+    const remoteBody = await (await get('session=demo&windows=1&host=cammy')).json();
+    expect(remoteBody.windows).toHaveLength(2);
+    expect(ran[1]).toContain("ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -- cammy tmux 'list-windows'");
+  });
+
+  it('stops cleanly when aborted before the initial capture resolves', async () => {
+    const ac = new AbortController();
+    stdout = () => {
+      ac.abort();
+      return '$ prompt\n';
+    };
+    const res = await GET({
+      nextUrl: { searchParams: new URLSearchParams('session=demo') },
+      signal: ac.signal,
+    } as never);
+    const reader = res.body!.getReader();
+    const result = await reader.read();
+    expect(result.done).toBe(true);
+  });
+
+  it('rejects non-string session/window/special and non-finite resize geometry on POST', async () => {
+    expect((await post({ session: 123, keys: 'ls' })).status).toBe(400);
+    expect((await post({ session: 'demo', window: 123, keys: 'ls' })).status).toBe(400);
+    expect((await post({ session: 'demo', action: 'resize', cols: Number.NaN, rows: 24 })).status).toBe(400);
+    expect((await post({ session: 'demo', action: 'resize', cols: 80, rows: Number.POSITIVE_INFINITY })).status).toBe(400);
+    expect((await post({ session: 'demo', special: 42 })).status).toBe(400);
+    expect(ran).toEqual([]);
+  });
+
+  it('accepts null/empty window, forwards remote special keys and resize over ssh, and tolerates resize errors', async () => {
+    expect((await post({ session: 'demo', window: null, keys: 'pwd' })).status).toBe(200);
+    expect(ran[0]).toContain('send-keys -t demo -l -- pwd');
+
+    expect((await post({ session: 'demo', window: '', special: 'Enter', host: 'cammy' })).status).toBe(200);
+    expect(ran[2]).toContain("ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -- cammy tmux 'send-keys'");
+
+    stdout = () => new Error('resize unsupported');
+    const resizeRes = await post({ session: 'demo', action: 'resize', cols: 120, rows: 40, host: 'cammy' });
+    expect(resizeRes.status).toBe(200);
+    expect(await resizeRes.json()).toEqual({ ok: true });
+  });
+
+  it('returns 500 when POST JSON parsing or tmux send-keys fails', async () => {
+    const badJsonRes = await POST({
+      json: async () => { throw new SyntaxError('Unexpected token'); },
+    } as never);
+    expect(badJsonRes.status).toBe(500);
+    expect((await badJsonRes.json()).error).toContain('Unexpected token');
+
+    stdout = () => new Error('tmux server crashed');
+    const sendFailRes = await post({ session: 'demo', keys: 'ls' });
+    expect(sendFailRes.status).toBe(500);
+    expect((await sendFailRes.json()).error).toContain('tmux server crashed');
+  });
+});
