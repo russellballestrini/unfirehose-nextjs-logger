@@ -27,6 +27,7 @@ const OPENROUTER: CatalogEntry[] = [
   { id: 'google/gemini-4-neon',     source: 'openrouter', input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0.0833, fetchedAt: 0 },
   { id: 'google/gemini-3.5-flash',  source: 'openrouter', input: 1.5, output: 9, cacheRead: 0.15, cacheWrite: 0, fetchedAt: 0 },
   { id: 'google/gemini-3.5-flash-thinking', source: 'openrouter', input: 2.0, output: 12, cacheRead: 0.2, cacheWrite: 0, fetchedAt: 0 },
+  { id: 'liquid/lfm-3-1.7b',        source: 'openrouter', input: 0.08, output: 0.2, cacheRead: 0.02, cacheWrite: 0, fetchedAt: 0 },
 ];
 
 const NOUS: CatalogEntry[] = [
@@ -123,6 +124,25 @@ describe('alias resolution', () => {
     const high = resolvePrice('gemini-4-neon-high', ['openrouter', 'modelsdev']);
     expect(high?.source).toBe('openrouter');
     expect(high?.matchedId).toBe('google/gemini-4-neon');
+  });
+
+  it('prices local Liquid LFM GGUF quants (lfm3-1.7b-q4km and unpinned variants) as self-hosted against liquid/lfm-3-1.7b', () => {
+    const pinned = resolvePrice('lfm3-1.7b-q4km');
+    expect(pinned?.source).toBe('openrouter');
+    expect(pinned?.matchedId).toBe('liquid/lfm-3-1.7b');
+    expect(pinned?.input).toBe(0.08);
+    expect(pinned?.output).toBe(0.2);
+    expect(pinned?.cacheRead).toBe(0.02);
+    expect(isSelfHosted('lfm3-1.7b-q4km')).toBe(true);
+
+    // Unpinned compact GGUF quant still peels and maps lfm3 -> liquid/lfm-3-*.
+    const unpinned = resolvePrice('lfm3-1.7b-q6k');
+    expect(unpinned?.matchedId).toBe('liquid/lfm-3-1.7b');
+    expect(isSelfHosted('lfm3-1.7b-q6k')).toBe(true);
+
+    const b = calcCostBreakdown('lfm3-1.7b-q4km', 21_918_483, 3_804_078, 166_005_426, 0, { selfHosted: true });
+    expect(b.total).toBeCloseTo(5.8344, 3);
+    expect(b.selfHosted).toBe(true);
   });
 
   it('ignores negative sentinel prices in catalogs and history', () => {

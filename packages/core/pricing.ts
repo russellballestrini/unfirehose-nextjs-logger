@@ -255,6 +255,9 @@ export const MODEL_ALIASES: Record<string, string> = {
 
   // Variant strings the oracles do not carry under their own name.
   'grok-4.20-0309-non-reasoning': 'x-ai/grok-4.20',
+
+  // Local GGUF build of Liquid LFM3 1.7B, priced at the hosted OpenRouter rate (fox, 2026-11-30).
+  'lfm3-1.7b-q4km': 'liquid/lfm-3-1.7b',
 };
 
 // Case-insensitive view of the pins above, built once.
@@ -278,7 +281,7 @@ export const SYNTHETIC_MODELS = new Set([
 
 // Vendor prefixes we strip when a self-hosted repo name wraps an upstream model,
 // e.g. `Lorbus/Qwen3.6-27B-int4-AutoRound` -> `qwen3.6-27b`.
-const QUANT_SUFFIX = /-(int[48]|fp8|fp16|bf16|gptq|awq|gguf|exl[23]|q[2-8]_[a-z0-9_]+|autoround|dynamic|ud)\b/gi;
+const QUANT_SUFFIX = /-(int[48]|fp8|fp16|bf16|gptq|awq|gguf|exl[23]|q[2-8](?:_[a-z0-9_]+|k[a-z]?)|iq[2-4][a-z0-9_]*|autoround|dynamic|ud)\b/gi;
 
 // A local weights file rather than a served model: `...-Q4_K_XL.gguf`,
 // `hf.co/bartowski/Foo-GGUF:Q4`. Stripped before we try to match upstream.
@@ -309,6 +312,10 @@ function pushStemCandidates(stem: string, push: (s: string) => void): void {
   if (/^qwen/i.test(stem)) push(`qwen/${stem}`);
   if (/^hermes/i.test(stem)) push(`nousresearch/${stem}`);
   if (/^grok/i.test(stem)) push(`x-ai/${stem}`);
+  if (/^lfm/i.test(stem)) {
+    push(`liquid/${stem}`);
+    push(`liquid/${stem.replace(/^lfm(\d)/i, 'lfm-$1')}`);
+  }
 }
 
 interface AliasTiers {
@@ -732,7 +739,7 @@ export const CLOUD_SERVED_MODELS = new Set([
  */
 export const SELF_HOSTED_MODEL_PATTERNS: RegExp[] = [
   /-(int[48]|fp8|gptq|awq|gguf|autoround|exl[23])\b/i,
-  /\bq[45]_[a-z0-9_]+\b/i,
+  /\b(?:q[2-8](?:_[a-z0-9_]+|k[a-z]?)|iq[2-4][a-z0-9_]*)\b/i,
 ];
 
 /**
