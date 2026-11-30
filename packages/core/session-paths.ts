@@ -48,6 +48,7 @@ export interface UfMessage {
   content: any[];
   model?: string | null;
   provider?: string | null;
+  endpoint?: string | null;
   usage?: any;
   /**
    * Our own mark, not unfirehose/1.0: the usage counts were read off a
@@ -149,6 +150,7 @@ const NORMALIZE: Record<HarnessFormat, (raw: any) => UfMessage | null> = {
   'continue-session': stored,
   'aider-history': stored,
   'agy-transcript': stored,
+  'proxy-events': stored,
 };
 
 function adapterFor(id: string, format: HarnessFormat): HarnessAdapter {

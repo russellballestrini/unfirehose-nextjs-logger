@@ -288,8 +288,10 @@ export function buildDashboard(range: string): any {
       const me = measuredByModelEnergy.get(m.model);
       const measuredShare = me && totalTokens > 0 ? Math.min(1, me.measuredTokens / totalTokens) : 0;
       const energyUSD = me && measuredShare > 0 ? me.usd + c.energy * (1 - measuredShare) : c.energy;
-      const energySource: 'measured' | 'mixed' | 'estimate' | null =
-        measuredShare >= 0.999 ? 'measured' : measuredShare > 0 ? 'mixed' : c.energy > 0 ? 'estimate' : null;
+      const energySource: 'measured' | 'shared' | 'mixed' | 'estimate' | null =
+        me?.shared && measuredShare > 0
+          ? 'shared'
+          : measuredShare >= 0.999 ? 'measured' : measuredShare > 0 ? 'mixed' : c.energy > 0 ? 'estimate' : null;
       const measured = measuredByModel.get(m.model);
       const reuse = reuseByModel.get(m.model);
       // Nothing reported a cache for this model all window — the condition

@@ -4,7 +4,7 @@ import { createTestDb } from './test/db-helper';
 import {
   weightedPercentile, idleWattsForDay, idleWindow, hostIntervals, integrateBuckets, splitActive,
   resolveMeshHost, resolveUsageHost, refreshEnergyAttribution, readEnergyAttribution, buildEnergyChunk, measuredIdleWindow,
-  ENERGY_BUCKET_MS, ENERGY_KEYS, ENERGY_RULES_VERSION, QUIET_MATCH_MS, sqlTime, readProviderNodes, type Interval, type IdleCache,
+  isSharedBucket, ENERGY_BUCKET_MS, ENERGY_KEYS, ENERGY_RULES_VERSION, QUIET_MATCH_MS, sqlTime, readProviderNodes, type Interval, type IdleCache,
 } from './energy-attribution';
 import { selfHostWeight } from './pricing';
 import { nodeEconKey } from './mesh-econ';
@@ -473,6 +473,59 @@ describe('refreshEnergyAttribution', () => {
     const r = refreshEnergyAttribution(empty, { now: NOW });
     expect(r).toEqual({ chunks: 0, buckets: 0, through: null });
     expect(readEnergyAttribution(empty, { from: T0, to: NOW }).hosts).toEqual([]);
+  });
+
+  it('flags a bucket and host as shared when valid vLLM prompt deltas exceed our own prompt tokens (4012 item 13)', () => {
+    seedMessages(db);
+    // seedMessages emits 0 input tokens in BUSY_FROM; vLLM reports +50,000 prompt tokens
+    // over the quarter hour -> public traffic overlapped our session.
+    const ins = db.prepare(`
+      INSERT INTO vllm_cache_samples (timestamp, hostname, model, queries, hits, prompt_tokens, generation_tokens, requests, instance_id)
+      VALUES (?, ?, 'hermes-3-8b', ?, 0, ?, 100, 1, 'inst-1')
+    `);
+    ins.run(sqlTime(BUSY_FROM + 1 * MIN), NODE, 1000, 1000);
+    ins.run(sqlTime(BUSY_FROM + 10 * MIN), NODE, 51_000, 51_000);
+
+    refreshEnergyAttribution(db, { now: NOW, budgetMs: Infinity, chunkDays: 3 });
+    const rows = db.prepare('SELECT shared FROM energy_attribution_15m WHERE hostname = ?').all(NODE) as { shared: number }[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.shared === 1)).toBe(true);
+
+    const e = readEnergyAttribution(db, { from: T0, to: T0 + DAY });
+    expect(e.hosts[0]).toMatchObject({ hostname: NODE, shared: true, energySource: 'shared' });
+    expect(e.byModel[0]).toMatchObject({ key: 'hermes-3-8b', shared: true, energySource: 'shared', sharedTokens: 4000 });
+  });
+
+  it('stays measured when vLLM prompt deltas match our own traffic or only have a rejected/reset spike', () => {
+    const p1 = db.prepare(`INSERT INTO projects (name, display_name, path) VALUES ('-home-x-git-solo', 'solo', '/x/solo')`).run().lastInsertRowid;
+    const s1 = db.prepare(`INSERT INTO sessions (session_uuid, project_id, harness, created_at) VALUES ('solo-1', ?, 'uncloseai', datetime('now'))`).run(p1).lastInsertRowid;
+    db.prepare(`INSERT INTO messages (session_id, type, timestamp, model, input_tokens, output_tokens, cache_read_tokens, endpoint, provider)
+                VALUES (?, 'assistant', ?, 'hermes-3-8b', 10000, 500, 5000, ?, 'local')`)
+      .run(s1, new Date(BUSY_FROM + 2 * MIN).toISOString(), ENDPOINT);
+    const ins = db.prepare(`
+      INSERT INTO vllm_cache_samples (timestamp, hostname, model, queries, hits, prompt_tokens, instance_id)
+      VALUES (?, ?, 'hermes-3-8b', ?, 0, ?, ?)
+    `);
+    // Valid +16,000 delta vs our 15,000 prompt+cache (only +6.7% <= 15% threshold): not shared.
+    ins.run(sqlTime(BUSY_FROM + 1 * MIN), NODE, 1000, 1000, 'inst-1');
+    ins.run(sqlTime(BUSY_FROM + 5 * MIN), NODE, 17_000, 17_000, 'inst-1');
+    // Instance swap with huge counter: reset -> zero delta, must not falsely mark shared.
+    ins.run(sqlTime(BUSY_FROM + 6 * MIN), NODE, 9_000_000_000, 9_000_000_000, 'inst-2');
+
+    refreshEnergyAttribution(db, { now: NOW, budgetMs: Infinity, chunkDays: 3 });
+    const e = readEnergyAttribution(db, { from: T0, to: T0 + DAY });
+    expect(e.hosts[0]).toMatchObject({ hostname: NODE, shared: false, energySource: 'measured' });
+    expect(e.byModel[0]).toMatchObject({ key: 'hermes-3-8b', shared: false, energySource: 'measured', sharedTokens: 0 });
+  });
+});
+
+describe('isSharedBucket', () => {
+  it('requires both >15% relative excess and >1000 absolute excess tokens', () => {
+    expect(isSharedBucket(0, 0)).toBe(false);
+    expect(isSharedBucket(900, 0)).toBe(false);       // <= 1000 excess
+    expect(isSharedBucket(1001, 0)).toBe(true);       // > 1000 and > 15%
+    expect(isSharedBucket(11_400, 10_000)).toBe(false); // +14% <= 15%
+    expect(isSharedBucket(11_600, 10_000)).toBe(true);  // +16% and +1600 > 1000
   });
 });
 

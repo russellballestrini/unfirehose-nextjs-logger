@@ -29,4 +29,6 @@ export const HARNESS_ROOTS: Record<string, () => string> = {
   agy: () => path.join(process.env.AGY_HOME || path.join(homedir(), '.gemini', 'antigravity-cli'), 'brain'),
   // Continue honours CONTINUE_GLOBAL_DIR (core/util/paths.ts).
   continue: () => path.join(process.env.CONTINUE_GLOBAL_DIR || path.join(homedir(), '.continue'), 'sessions'),
+  // Key-holding inference proxy request events (4012 item 15, proxy-adapter.ts).
+  proxy: () => process.env.UNFIREHOSE_PROXY_DIR || path.join(homedir(), '.uncloseai', 'proxy'),
 };

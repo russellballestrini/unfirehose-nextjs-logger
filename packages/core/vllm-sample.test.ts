@@ -131,12 +131,21 @@ describe('sampleVllmCache', () => {
   });
 
   it('stores the token and request counters beside the cache counters', async () => {
-    answerOn(18888);
+    answerOn(18888, [
+      'process_start_time_seconds 1761500000',
+      'vllm:version_info{version="0.8.5"} 1',
+      METRICS,
+    ].join('\n'));
     await sampleVllmCache(db, ['gpu-box']);
-    const r = db.prepare('SELECT prompt_tokens, generation_tokens, requests, running, waiting FROM vllm_cache_samples').get();
-    expect(r).toEqual({ prompt_tokens: 900, generation_tokens: 70, requests: 6, running: 2, waiting: 0 });
+    const r = db.prepare('SELECT prompt_tokens, generation_tokens, requests, requests_total, running, waiting, vllm_version, instance_id FROM vllm_cache_samples').get();
+    expect(r).toEqual({
+      prompt_tokens: 900, generation_tokens: 70, requests: 6, requests_total: 6, running: 2, waiting: 0,
+      vllm_version: '0.8.5', instance_id: 'start:1761500000',
+    });
     // The probe must ask the box for those lines; a grep that dropped them is how they went missing.
     expect(commands()[0].cmd).toMatch(/generation_tokens_total/);
+    expect(commands()[0].cmd).toMatch(/version_info/);
+    expect(commands()[0].cmd).toMatch(/process_start_time_seconds/);
   });
 
   it('reports a down node as sampled zero and carries on with the rest', async () => {

@@ -36,7 +36,7 @@ export const DEMO_HARNESSES = ['claude-code', 'uncloseai', 'agnt'] as const;
  * each, so their badges, token rows and session viewer have something to
  * show. A test holds this to the registry's foreign formats.
  */
-export const DEMO_ONE_SESSION_HARNESSES = ['codex', 'gemini-cli', 'agy', 'continue', 'aider'] as const;
+export const DEMO_ONE_SESSION_HARNESSES = ['codex', 'gemini-cli', 'agy', 'continue', 'aider', 'proxy'] as const;
 type DemoHarness = (typeof DEMO_HARNESSES)[number] | (typeof DEMO_ONE_SESSION_HARNESSES)[number];
 /** The node our mesh samples describe. */
 export const DEMO_NODE = 'demo-node';
@@ -90,6 +90,7 @@ const HARNESS_MODEL: Record<DemoHarness, string> = {
   agy: DEMO_MODELS[0],
   continue: DEMO_MODELS[0],
   aider: DEMO_MODELS[1],
+  proxy: DEMO_MODELS[1],
 };
 
 const TOOLS = [
@@ -193,7 +194,7 @@ export function seedDemo(db: Database.Database, opts: { now?: number } = {}): De
         gaps.push(rng.int(15, 90) * 1000); // assistant after user
       }
       const span = gaps.reduce((a, b) => a + b, 0);
-      const end = daysAgo === 0 && h === 0 ? now : now - daysAgo * DAY - h * 3 * HOUR - rng.int(1, 60) * MINUTE;
+      const end = daysAgo === 0 && h === 0 ? now : now - daysAgo * DAY - (h % 6) * 2 * HOUR - rng.int(1, 60) * MINUTE;
       let t = end - span;
 
       const prompt = project.prompts[(DEMO_DAYS - 1 - daysAgo + h) % project.prompts.length];
@@ -273,7 +274,7 @@ export function seedDemo(db: Database.Database, opts: { now?: number } = {}): De
     db.prepare(`UPDATE sessions SET status = 'active', closed_at = NULL WHERE id = ?`).run(lastSessionId);
     // One session for each harness with a reader of its own, over the last few days.
     DEMO_ONE_SESSION_HARNESSES.forEach((harness, i) => {
-      seedSession(harness, DEMO_HARNESSES.length + i, (i + 1) % DEMO_DAYS);
+      seedSession(harness, DEMO_HARNESSES.length + i, (i + 1) % (DEMO_DAYS - 1));
     });
 
     // ingested_at defaults to the wall clock; pin it to the message's own time

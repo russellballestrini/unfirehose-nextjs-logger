@@ -22,6 +22,7 @@ delete process.env.CODEX_HOME;
 delete process.env.GEMINI_CLI_HOME;
 delete process.env.AGY_HOME;
 delete process.env.CONTINUE_GLOBAL_DIR;
+delete process.env.UNFIREHOSE_PROXY_DIR;
 
 const { detectHarnesses, harnessLocations } = await import('./harness-detect');
 
@@ -40,7 +41,7 @@ afterAll(() => fs.rmSync(home, { recursive: true, force: true }));
 describe('detectHarnesses', () => {
   it('finds nothing on a machine with no harness, and still names every one ingest reads', () => {
     const d = detectHarnesses();
-    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue']);
+    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue', 'proxy']);
     expect(d.every((h) => !h.found && h.files === 0 && h.newestMs === null)).toBe(true);
     expect(d[0]).toMatchObject({ root: path.join(home, '.claude', 'projects'), doc: 'harnesses/claude-code.md', start: 'cd ~/your/repo && claude' });
   });
@@ -81,7 +82,7 @@ describe('detectHarnesses', () => {
     write('.orcestra/unfirehose/proj/s.jsonl');
     write('.uncloseai/unfirehose/proj/s.jsonl');
     const d = detectHarnesses();
-    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue', 'orcestra']);
+    expect(d.map((h) => h.id)).toEqual(['claude-code', 'fetch', 'uncloseai', 'agnt', 'codex', 'gemini-cli', 'agy', 'aider', 'continue', 'proxy', 'orcestra']);
     expect(d.find((h) => h.id === 'orcestra')).toMatchObject({ found: true, files: 1, doc: 'jsonl-format.md' });
     expect(d.find((h) => h.id === 'uncloseai')).toMatchObject({ found: true, files: 1 });
   });
@@ -108,7 +109,7 @@ describe('detectHarnesses', () => {
   });
 
   it('lists locations without touching the files', () => {
-    expect(harnessLocations().length).toBe(9);
+    expect(harnessLocations().length).toBe(10);
   });
 
   it('looks for Aider only in the project roots it is given', () => {

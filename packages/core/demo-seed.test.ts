@@ -72,6 +72,7 @@ describe('seedDemo', () => {
       { harness: 'codex', n: 1 },
       { harness: 'continue', n: 1 },
       { harness: 'gemini-cli', n: 1 },
+      { harness: 'proxy', n: 1 },
       { harness: 'uncloseai', n: DEMO_DAYS },
     ]);
     // One session for every harness with a reader of its own, as the registry names them.

@@ -1,9 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
   parseVllmCacheMetrics,
+  parseVllmMetrics,
   parseLabels,
   cacheHitRate,
   usageCacheHitRate,
+  computeVllmDeltas,
+  splitInputOutputWh,
+  summarizeVllmWindow,
 } from './vllm-metrics.js';
 
 // Verbatim from 4090-ai.foxhop.net:18888/metrics on 2026-08-26, trimmed to the
@@ -162,5 +166,92 @@ describe('usageCacheHitRate — the fix for the tokens page', () => {
 
   it('reads 50% when half the prompt came from cache', () => {
     expect(usageCacheHitRate(500, 500)).toBeCloseTo(0.5);
+  });
+});
+
+describe('version, instance identity, deltas, ceiling rejection, and Wh split (4012 #12 & #14)', () => {
+  it('parses vllm:version_info, engine_version/instance_id labels, and process_start_time_seconds', () => {
+    const body = [
+      'process_start_time_seconds 1761500000.4',
+      'vllm:version_info{version="0.8.5"} 1.0',
+      'vllm:prompt_tokens_total{model_name="qwen"} 5000',
+      'vllm:generation_tokens_total{model_name="qwen"} 400',
+      'vllm:request_success_total{finished_reason="stop",model_name="qwen"} 10',
+    ].join('\n');
+    const [s] = parseVllmMetrics(body);
+    expect(s.vllmVersion).toBe('0.8.5');
+    expect(s.instanceId).toBe('start:1761500000');
+    expect(s.requests).toBe(10);
+    expect(s.requestsTotal).toBe(10);
+
+    // Explicit instance_id label overrides process_start_time_seconds.
+    const explicit = [
+      'process_start_time_seconds 1761500000',
+      'vllm:prompt_tokens_total{model_name="qwen",instance_id="vllm-4090-a",engine_version="0.9.0"} 100',
+    ].join('\n');
+    const [s2] = parseVllmMetrics(explicit);
+    expect(s2.instanceId).toBe('vllm-4090-a');
+    expect(s2.vllmVersion).toBe('0.9.0');
+
+    // Fallback to _created timestamp when no instance_id or process_start_time_seconds exists.
+    const [real] = parseVllmMetrics(REAL);
+    expect(real.instanceId).toBe('created:0:1786910601');
+  });
+
+  it('computes deltas, resets cleanly on instance/version change or backward step, and rejects above-ceiling spikes', () => {
+    const T = Date.parse('2026-10-20T00:00:00Z');
+    const rows = [
+      { ts: T, model: 'qwen', queries: 1000, hits: 400, promptTokens: 1000, generationTokens: 100, requests: 5, vllmVersion: '0.8.5', instanceId: 'a' },
+      // Normal 60s step: +60k prompt (1000 tok/s), +1200 gen (20 tok/s), +30 req
+      { ts: T + 60_000, model: 'qwen', queries: 61_000, hits: 30_400, promptTokens: 61_000, generationTokens: 1300, requests: 35, vllmVersion: '0.8.5', instanceId: 'a' },
+      // Instance swap under same model name: huge jump from another instance, must reset (zero delta)
+      { ts: T + 120_000, model: 'qwen', queries: 5_000_000_000, hits: 1_000_000_000, promptTokens: 5_000_000_000, generationTokens: 50_000_000, requests: 100_000, vllmVersion: '0.8.5', instanceId: 'b' },
+      // Backward step (engine restarted without changing instanceId): must reset, never negative
+      { ts: T + 180_000, model: 'qwen', queries: 500, hits: 100, promptTokens: 500, generationTokens: 50, requests: 2, vllmVersion: '0.8.5', instanceId: 'b' },
+      // Version upgrade: reset
+      { ts: T + 240_000, model: 'qwen', queries: 5000, hits: 1000, promptTokens: 5000, generationTokens: 200, requests: 10, vllmVersion: '0.9.0', instanceId: 'b' },
+      // Impossible prefill spike: +10M prompt tokens in 60s = 166k tok/s > 10k ceiling -> rejected
+      { ts: T + 300_000, model: 'qwen', queries: 10_005_000, hits: 1000, promptTokens: 10_005_000, generationTokens: 300, requests: 12, vllmVersion: '0.9.0', instanceId: 'b' },
+      // Impossible decode spike: +300k gen tokens in 60s = 5000 tok/s > 2000 ceiling -> rejected
+      { ts: T + 360_000, model: 'qwen', queries: 10_010_000, hits: 2000, promptTokens: 10_010_000, generationTokens: 300_300, requests: 15, vllmVersion: '0.9.0', instanceId: 'b' },
+    ];
+    const deltas = computeVllmDeltas(rows);
+    expect(deltas).toHaveLength(6);
+    expect(deltas[0]).toMatchObject({ promptTokens: 60_000, generationTokens: 1200, requests: 30, queries: 60_000, hits: 30_000, reset: false, rejected: false });
+    expect(deltas[1]).toMatchObject({ promptTokens: 0, generationTokens: 0, requests: 0, reset: true, rejected: false, rejectReason: 'instance_change' });
+    expect(deltas[2]).toMatchObject({ promptTokens: 0, generationTokens: 0, requests: 0, reset: true, rejected: false, rejectReason: 'counter_reset' });
+    expect(deltas[3]).toMatchObject({ promptTokens: 0, generationTokens: 0, requests: 0, reset: true, rejected: false, rejectReason: 'version_change' });
+    expect(deltas[4]).toMatchObject({ promptTokens: 0, generationTokens: 0, requests: 0, reset: false, rejected: true, rejectReason: 'prefill_ceiling' });
+    expect(deltas[5]).toMatchObject({ promptTokens: 0, generationTokens: 0, requests: 0, reset: false, rejected: true, rejectReason: 'decode_ceiling' });
+  });
+
+  it('splits active Wh into input and output Wh by estimated GPU-seconds and summarizes by day', () => {
+    // On RTX 4090 (Qwen): prefill 3000 tok/s, decode 70 tok/s.
+    // 3000 uncached prompt tokens = 1.0s input; 70 output tokens = 1.0s output -> exact 50/50 split.
+    const split = splitInputOutputWh(100, 'Lorbus/Qwen3.6-27B-int4-AutoRound', 3000, 70, 0);
+    expect(split.inputGpuSeconds).toBeCloseTo(1, 6);
+    expect(split.outputGpuSeconds).toBeCloseTo(1, 6);
+    expect(split.inputWh).toBeCloseTo(50, 6);
+    expect(split.outputWh).toBeCloseTo(50, 6);
+    expect(split.inputWh + split.outputWh).toBeCloseTo(100, 9);
+
+    // Multi-day summary aggregates valid deltas and splits Wh.
+    const d1 = Date.parse('2026-10-20T12:00:00Z');
+    const d2 = Date.parse('2026-10-21T12:00:00Z');
+    const summary = summarizeVllmWindow([
+      { ts: d1, hostname: '4090', model: 'qwen', queries: 0, hits: 0, promptTokens: 0, generationTokens: 0, requests: 0 },
+      { ts: d1 + 60_000, hostname: '4090', model: 'qwen', queries: 3000, hits: 0, promptTokens: 3000, generationTokens: 70, requests: 4 },
+      { ts: d2, hostname: '4090', model: 'qwen', queries: 3000, hits: 0, promptTokens: 3000, generationTokens: 70, requests: 4 },
+      { ts: d2 + 60_000, hostname: '4090', model: 'qwen', queries: 6000, hits: 0, promptTokens: 6000, generationTokens: 140, requests: 9 },
+    ], { activeWh: 80 });
+    expect(summary.promptTokens).toBe(6000);
+    expect(summary.generationTokens).toBe(140);
+    expect(summary.requests).toBe(9);
+    expect(summary.inputWh).toBeCloseTo(40, 6);
+    expect(summary.outputWh).toBeCloseTo(40, 6);
+    expect(summary.byDay.map((d) => [d.day, d.promptTokens, d.generationTokens, d.requests])).toEqual([
+      ['2026-10-20', 3000, 70, 4],
+      ['2026-10-21', 3000, 70, 5],
+    ]);
   });
 });

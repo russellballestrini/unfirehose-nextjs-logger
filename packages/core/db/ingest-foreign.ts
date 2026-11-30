@@ -49,6 +49,8 @@ import {
   isAgyProxySession, normalizeAgyEntry, parseAgyWorkspaceUri,
   type AgyState, type AgySummaryMeta,
 } from '../agy-adapter';
+import { parseProxyEvent, proxyEventToMessage, proxySessionMeta, type ProxyRequestEvent } from '../proxy-adapter';
+import { upsertProxyRequest } from '../proxy-energy';
 import { knownProjectRoots } from './project-roots';
 import { foreignSessionFiles } from '../harness-files';
 import { FOREIGN_FORMATS, ingestedHarnesses, type HarnessFormat } from '../harness-registry';
@@ -552,6 +554,59 @@ function ingestAgyFile(
   storeOffset(db, file, end, st.mtimeMs, state);
 }
 
+/**
+ * One key-holding proxy event JSONL file, appended one completed request per
+ * line. Lands each request as an unfirehose/1.0 assistant message under
+ * harness `'proxy'` grouped by `(lane, keyId, day)` and stores its raw timing
+ * row in `proxy_request_energy` for per-request Grade B attribution.
+ */
+function ingestProxyFile(db: Db, file: string, counts: Counts): void {
+  const st = statSyncSafe(file);
+  if (!st) return;
+  const row = offsetRow(db, file);
+  let start = row?.byte_offset ?? 0;
+  if (st.size < start) start = 0;
+  if (st.size <= start) return;
+  counts.filesScanned++;
+
+  const { lines, end } = readCompleteLines(file, start, st.size);
+  const bySession = new Map<string, { meta: ForeignSessionMeta; messages: UfMessage[]; events: ProxyRequestEvent[] }>();
+  for (const { text } of lines) {
+    if (!text.trim()) continue;
+    let raw: unknown;
+    try { raw = JSON.parse(text); } catch { continue; }
+    const ev = parseProxyEvent(raw);
+    if (!ev) continue;
+    const msg = proxyEventToMessage(ev);
+    const sm = proxySessionMeta(ev);
+    let bucket = bySession.get(sm.sessionUuid);
+    if (!bucket) {
+      bucket = {
+        meta: {
+          sessionUuid: sm.sessionUuid,
+          cwd: null,
+          slugHint: sm.slugHint,
+          createdAt: sm.createdAt,
+          cliVersion: 'proxy',
+        },
+        messages: [],
+        events: [],
+      };
+      bySession.set(sm.sessionUuid, bucket);
+    }
+    bucket.messages.push(msg);
+    bucket.events.push(ev);
+  }
+
+  for (const b of bySession.values()) {
+    landSession(db, 'proxy', b.meta, b.messages, counts);
+    db.transaction(() => {
+      for (const ev of b.events) upsertProxyRequest(db, ev);
+    })();
+  }
+  storeOffset(db, file, end, st.mtimeMs, undefined);
+}
+
 export interface ForeignSource {
   harness: string;
   format: HarnessFormat;
@@ -619,6 +674,11 @@ export function ingestForeignSource(db: Db, source: ForeignSource, opts: { now?:
       }
       break;
     }
+    case 'proxy-events':
+      for (const f of files) {
+        try { ingestProxyFile(db, f, counts); } catch (err) { console.error(`[ingest] proxy ${f}:`, err); }
+      }
+      break;
   }
   return counts;
 }

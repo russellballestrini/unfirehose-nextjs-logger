@@ -18,7 +18,7 @@
     },
     "model": { "type": "string", "description": "Model identifier (assistant messages only)" },
     "stopReason": { "type": "string", "enum": ["end_turn", "tool_calls", "length", "content_filter", "error"] },
-    "provider": { "type": "string", "enum": ["anthropic", "google", "openai", "local"] },
+    "provider": { "type": "string", "enum": ["anthropic", "google", "openai", "local", "proxy"] },
     "usage": { "$ref": "usage.json" },
     "subtype": { "type": "string", "description": "System message subtype" },
     "durationMs": { "type": "integer", "minimum": 0 },

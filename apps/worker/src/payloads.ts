@@ -16,6 +16,7 @@
  */
 
 import { getDb } from '@unturf/unfirehose/db/schema';
+import { scanLedgerHead, backfillLedger } from '@unturf/unfirehose/db/action-ledger';
 import { refreshScrobblePayload } from '@unturf/unfirehose/scrobble';
 import { refreshProjectList } from '@unturf/unfirehose/projects-list';
 import { refreshDashboard, storedDashboardRanges, WARM_SHORT_RANGES, WARM_LONG_RANGES } from '@unturf/unfirehose/dashboard';
@@ -56,6 +57,56 @@ const SCROBBLE_MAX_QUIET_MS = 2 * 60 * 60_000;
 const TOKENS_MAX_QUIET_MS = 15 * 60_000;
 const TOKENS_LONG_MAX_QUIET_MS = 60 * 60_000;
 const TOKENS_STORED_MAX_QUIET_MS = 60 * 60_000;
+
+// Action ledger backfill cadence (4012 item 1): moved out of worker main.ts
+// so ingest and mesh sampling never wait on history scans. Each tick runs
+// short chunked transactions bounded by LEDGER_TICK_BUDGET_MS.
+export const LEDGER_BACKFILL_TICK_MS = 15_000;
+
+export interface LedgerBackfillDeps {
+  db: () => ReturnType<typeof getDb>;
+  scanHead?: typeof scanLedgerHead;
+  backfill?: typeof backfillLedger;
+  log?: (line: string) => void;
+  error?: (line: string, err: unknown) => void;
+}
+
+/**
+ * One periodic tick of action-ledger catch-up + history backfill.
+ * Logs progress while work remains, announces completion once, and resets
+ * automatically if a rebuild from /api/actions rewinds the cursor.
+ */
+export function createLedgerBackfillTick(deps: LedgerBackfillDeps) {
+  const scanHead = deps.scanHead ?? scanLedgerHead;
+  const backfill = deps.backfill ?? backfillLedger;
+  const log = deps.log ?? ((l: string) => console.log(l));
+  const error = deps.error ?? ((l: string, e: unknown) => console.error(l, e));
+  let done = false;
+  let logged = 0;
+
+  return function runLedgerBackfillTick(): { done: boolean; recorded: number; remaining: number } | null {
+    try {
+      const db = deps.db();
+      scanHead(db);
+      const t0 = Date.now();
+      const r = backfill(db);
+      logged += r.recorded;
+      if (r.done) {
+        if (!done) log(`[payloads] action ledger: history classified (${logged} action(s) this run)`);
+        done = true;
+        return { done: true, recorded: r.recorded, remaining: 0 };
+      }
+      done = false;
+      if (r.recorded > 0) {
+        log(`[payloads] action ledger: +${r.recorded} from ${r.scanned} tool call(s) in ${Date.now() - t0}ms, ${r.remaining} block id(s) to go`);
+      }
+      return { done: false, recorded: r.recorded, remaining: r.remaining };
+    } catch (err) {
+      error('[payloads] action ledger failed:', err);
+      return null;
+    }
+  };
+}
 
 // Payloads a route serves and this process builds: the dashboard and the
 // tokens page, each with a warm set rebuilt on a cadence. One loop for
@@ -148,7 +199,28 @@ function main() {
   const tokensStoredKickoff = setTimeout(() => refreshTokens(storedTokens(), TOKENS_STORED_MAX_QUIET_MS), 50_000);
   const tokensStoredInterval = setInterval(() => refreshTokens(storedTokens(), TOKENS_STORED_MAX_QUIET_MS), TOKENS_STORED_REFRESH_MS);
 
+  // Action ledger history backfill: walks history newest-first in short
+  // transactions here in the payloads child so the worker's ingest and
+  // sampling loops never block on it (ticket 4012 item 1).
+  const runLedgerBackfill = createLedgerBackfillTick({ db: getDb });
+  const ledgerBackfillInterval = setInterval(runLedgerBackfill, LEDGER_BACKFILL_TICK_MS);
+
   const stop = (why: string) => {
+    clearTimeout(dashboardKickoff);
+    clearInterval(dashboardInterval);
+    clearInterval(dashboardLongInterval);
+    clearTimeout(dashboardStoredKickoff);
+    clearInterval(dashboardStoredInterval);
+    clearTimeout(projectsKickoff);
+    clearInterval(projectsInterval);
+    clearTimeout(scrobbleKickoff);
+    clearInterval(scrobbleInterval);
+    clearTimeout(tokensKickoff);
+    clearInterval(tokensInterval);
+    clearInterval(tokensLongInterval);
+    clearTimeout(tokensStoredKickoff);
+    clearInterval(tokensStoredInterval);
+    clearInterval(ledgerBackfillInterval);
     console.log(`[payloads] ${why}, stopping`);
     process.exit(0);
   };
