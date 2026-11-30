@@ -141,7 +141,7 @@ export function CoachMarks({ page }: { page: CoachPage }) {
   // content column (offset by the sidebar) they would land a sidebar's
   // width to the right of what they point at.
   return createPortal(
-    <div data-coach-page={page} aria-label="Hints for this page">
+    <div role="region" data-coach-page={page} aria-label="Hints for this page">
       {placed.map((h) => (
         <div
           key={h.anchor}
@@ -151,12 +151,12 @@ export function CoachMarks({ page }: { page: CoachPage }) {
           style={{ top: h.top, left: h.left }}
         >
           <div className="flex items-baseline gap-2">
-            <span className="shrink-0 w-5 h-5 rounded-full bg-[var(--color-accent)] text-black text-xs font-bold flex items-center justify-center">{h.n}</span>
+            <span aria-hidden="true" className="shrink-0 w-5 h-5 rounded-full bg-[var(--color-accent)] text-black text-xs font-bold flex items-center justify-center">{h.n}</span>
             <span className="font-bold">{h.title}</span>
           </div>
           <p className="mt-1 text-[var(--color-muted)]">{h.body}</p>
           {h.n === placed[placed.length - 1].n && (
-            <button type="button" onClick={dismiss} className="mt-2 px-2 py-0.5 rounded bg-[var(--color-accent)] text-black font-bold cursor-pointer">
+            <button type="button" onClick={dismiss} className="mt-2 px-2 py-0.5 rounded bg-[var(--color-accent)] text-black font-bold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-foreground)]">
               Got it
             </button>
           )}

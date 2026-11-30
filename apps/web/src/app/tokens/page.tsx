@@ -10,6 +10,7 @@ import { formatTokens } from '@unturf/unfirehose/format';
 import { usageCacheHitRate } from '@unturf/unfirehose/vllm-metrics';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { TimeRangeSelect, useTimeRange } from '@unturf/unfirehose-ui/TimeRangeSelect';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { shortModel, formatCost, tokensTabs, deriveExtraUsage, type TokensTab } from './_lib';
 import { OverviewTab } from './_components/OverviewTab';
 import { HarnessTab } from './_components/HarnessTab';
@@ -171,7 +172,7 @@ export default function TokensPage() {
       <CoachMarks page="tokens" />
 
       {/* Tabs */}
-      <div data-coach="tokens-tabs" className="flex items-center gap-0.5 border-b border-[var(--color-border)] overflow-x-auto" data-scroll-x>
+      <div role="tablist" aria-label="Token views" data-coach="tokens-tabs" className="flex items-center gap-0.5 border-b border-[var(--color-border)] overflow-x-auto" data-scroll-x>
         {([
           { id: 'overview' as const, label: 'Overview', icon: '¤' },
           { id: 'harness' as const, label: 'Harness', icon: '◈' },
@@ -180,14 +181,19 @@ export default function TokensPage() {
         ]).map(tab => (
           <button
             key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            tabIndex={activeTab === tab.id ? 0 : -1}
             onClick={() => setActiveTab(tab.id)}
-            className={`shrink-0 whitespace-nowrap min-h-10 px-3 sm:px-4 py-2 text-base rounded-t border-b-2 transition-colors cursor-pointer ${
+            onKeyDown={(e) => handleTabKeyDown(e, tokensTabs, activeTab, setActiveTab)}
+            className={`shrink-0 whitespace-nowrap min-h-10 px-3 sm:px-4 py-2 text-base rounded-t border-b-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
               activeTab === tab.id
                 ? 'border-[var(--color-accent)] text-[var(--color-foreground)] font-bold'
                 : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'
             }`}
           >
-            <span className={activeTab === tab.id ? 'text-[var(--color-accent)]' : ''}>{tab.icon}</span>
+            <span aria-hidden="true" className={activeTab === tab.id ? 'text-[var(--color-accent)]' : ''}>{tab.icon}</span>
             <span className="ml-1.5">{tab.label}</span>
           </button>
         ))}

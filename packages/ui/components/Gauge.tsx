@@ -52,22 +52,32 @@ export interface GaugeTrackProps {
   height?: string;
   /** The groove behind the fill: background inside a surface, surface inside a page. */
   track?: string;
+  /** Accessible label for screen readers. */
+  label?: string;
   className?: string;
 }
 
 /** The bar itself, with nothing around it. */
 export function GaugeTrack({
   pct, color, thresholds, height = 'h-1.5',
-  track = 'bg-[var(--color-background)]', className = '',
+  track = 'bg-[var(--color-background)]', label, className = '',
 }: GaugeTrackProps) {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
   return (
-    <div className={`${height} ${track} rounded-full overflow-hidden ${className}`}>
+    <div
+      role="progressbar"
+      aria-valuenow={Math.round(clamped)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={label ?? `${Math.round(clamped)}%`}
+      className={`${height} ${track} rounded-full overflow-hidden ${className}`}
+    >
       <div
         className="h-full rounded-full transition-all"
         // Clamped: a percentage computed from a stale or zero denominator
         // can exceed 100, and a fill wider than its track spills the row.
         style={{
-          width: `${Math.max(0, Math.min(100, pct))}%`,
+          width: `${clamped}%`,
           backgroundColor: color ?? gaugeColor(pct, thresholds),
         }}
       />
@@ -80,7 +90,7 @@ export function GaugeRow({ label, value, pct }: { label: string; value: string; 
   return (
     <div className="flex items-center gap-2">
       <span className="text-xs text-[var(--color-muted)] w-10 shrink-0">{label}</span>
-      <GaugeTrack pct={pct} className="flex-1" />
+      <GaugeTrack pct={pct} label={`${label}: ${value}`} className="flex-1" />
       <span className="text-xs font-mono w-24 text-right shrink-0 whitespace-nowrap">{value}</span>
     </div>
   );
@@ -98,6 +108,7 @@ export function GaugeBlock({
       </div>
       <GaugeTrack
         pct={pct}
+        label={`${label}: ${value}`}
         height="h-2.5"
         track="bg-[var(--color-surface)]"
         color={warn ? '#ef4444' : undefined}
@@ -114,7 +125,7 @@ export function GaugeCard({ label, pct, value }: { label: string; pct: number; v
     <div className="bg-[var(--color-surface)] rounded p-3">
       <div className="text-xs text-[var(--color-muted)] mb-1">{label}</div>
       <div className="text-lg font-mono font-bold mb-1" style={{ color }}>{pct}%</div>
-      <GaugeTrack pct={pct} color={color} />
+      <GaugeTrack pct={pct} label={`${label}: ${pct}% (${value})`} color={color} />
       <div className="text-xs text-[var(--color-muted)] mt-1">{value}</div>
     </div>
   );
@@ -130,7 +141,7 @@ export function GaugePill({ label, value, max }: { label: string; value: number;
   return (
     <div className="flex items-center gap-1 w-20">
       <span className="text-xs text-[var(--color-muted)]">{label}</span>
-      <GaugeTrack pct={pct} color={color} height="h-1" className="flex-1" />
+      <GaugeTrack pct={pct} label={`${label}: ${value.toFixed(1)} of ${max}`} color={color} height="h-1" className="flex-1" />
       <span className="text-xs font-mono" style={{ color }}>{value.toFixed(1)}</span>
     </div>
   );

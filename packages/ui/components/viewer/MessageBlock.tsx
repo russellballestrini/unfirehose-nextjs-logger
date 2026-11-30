@@ -90,8 +90,10 @@ function ReasoningBlockView({ text, show }: { text: string; show: boolean }) {
   return (
     <div className="border-l-2 border-[var(--color-thinking)] pl-3 py-1 my-1">
       <button
+        type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}
-        className="text-base text-[var(--color-thinking)] hover:underline cursor-pointer"
+        className="text-base text-[var(--color-thinking)] hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] rounded"
       >
         {expanded ? 'collapse thinking' : 'expand thinking'} ({text.length.toLocaleString()} chars)
       </button>
@@ -193,8 +195,10 @@ function ToolResultView({
   return (
     <div className="border-l-2 pl-3 py-1 my-1" style={{ borderColor: accent }}>
       <button
+        type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}
-        className="text-base hover:underline cursor-pointer"
+        className="text-base hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] rounded"
         style={{ color: accent }}
       >
         {toolName ?? 'tool'} → {isError ? 'error' : 'result'} ({text.length.toLocaleString()} chars)

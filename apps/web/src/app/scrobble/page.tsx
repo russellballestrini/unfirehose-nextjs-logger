@@ -11,6 +11,7 @@ import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
 import { StatCard } from '@unturf/unfirehose-ui/StatCard';
 import { StatStrip, Stat, StatDivider, costSub } from '@unturf/unfirehose-ui/StatStrip';
 import { TimeRangeSelect, useTimeRange, getTimeRangeFrom } from '@unturf/unfirehose-ui/TimeRangeSelect';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { sliceScrobble } from '@unturf/unfirehose/scrobble-range';
 import { UPlotCategoryChart } from '@/components/UPlotCategoryChart';
 
@@ -165,12 +166,17 @@ export default function ScrobblePage() {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1">
+      <div role="tablist" aria-label="Scrobble sections" className="flex gap-1">
         {(['overview', 'projects', 'badges'] as const).map(t => (
           <button
             key={t}
+            type="button"
+            role="tab"
+            aria-selected={tab === t}
+            tabIndex={tab === t ? 0 : -1}
             onClick={() => setTab(t)}
-            className={`px-4 py-2 text-base font-bold rounded-t border transition-colors cursor-pointer capitalize ${
+            onKeyDown={(e) => handleTabKeyDown(e, ['overview', 'projects', 'badges'] as const, tab, setTab)}
+            className={`px-4 py-2 text-base font-bold rounded-t border transition-colors cursor-pointer capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
               tab === t
                 ? 'border-[var(--color-border)] border-b-transparent bg-[var(--color-surface)] text-[var(--color-foreground)]'
                 : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)]'

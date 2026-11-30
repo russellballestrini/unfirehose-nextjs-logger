@@ -27,8 +27,9 @@ export function SessionPopover({
   const [bootResult, setBootResult] = useState<string | null>(null);
   const [booting, setBooting] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
-  // Close on click outside
+  // Close on click outside or Escape
   useEffect(() => {
     if (!open) return;
     function handleClick(e: MouseEvent) {
@@ -36,8 +37,18 @@ export function SessionPopover({
         setOpen(false);
       }
     }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
     document.addEventListener('mousedown', handleClick);
-    return () => document.removeEventListener('mousedown', handleClick);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleClick);
+      document.removeEventListener('keydown', handleKey);
+    };
   }, [open]);
 
   async function boot(resume: boolean) {
@@ -70,14 +81,22 @@ export function SessionPopover({
   return (
     <div className="relative inline-block" ref={popRef}>
       <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        aria-haspopup="dialog"
         onClick={() => { setOpen(!open); setBootResult(null); }}
-        className="text-base text-[var(--color-accent)] hover:underline cursor-pointer"
+        className="text-base text-[var(--color-accent)] hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] rounded"
       >
-        {label ?? sessionId.slice(0, 8)}
+        {label ?? (sessionId ? sessionId.slice(0, 8) : 'Session')}
       </button>
 
       {open && (
-        <div className="absolute z-50 top-full left-0 mt-1 w-80 bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-3 space-y-2 shadow-lg">
+        <div
+          role="dialog"
+          aria-label={sessionId ? `Session ${sessionId.slice(0, 8)} actions` : 'Session actions'}
+          className="absolute z-50 top-full left-0 mt-1 w-80 bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-3 space-y-2 shadow-lg"
+        >
           {/* Session ID */}
           <div className="text-base font-mono text-[var(--color-muted)] break-all select-all">
             {sessionId}
@@ -107,16 +126,18 @@ export function SessionPopover({
               <>
                 <div className="grid grid-flow-col auto-cols-max gap-2 items-center">
                   <button
+                    type="button"
                     onClick={() => boot(true)}
                     disabled={booting}
-                    className="px-2 py-1 text-base font-bold bg-[var(--color-accent)] text-[var(--color-background)] rounded hover:opacity-90 disabled:opacity-50"
+                    className="px-2 py-1 text-base font-bold bg-[var(--color-accent)] text-[var(--color-background)] rounded hover:opacity-90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
                   >
                     Resume in tmux
                   </button>
                   <button
+                    type="button"
                     onClick={() => boot(false)}
                     disabled={booting}
-                    className="px-2 py-1 text-base bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] disabled:opacity-50"
+                    className="px-2 py-1 text-base bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
                   >
                     New session
                   </button>

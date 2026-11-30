@@ -45,6 +45,14 @@ describe('GaugeTrack', () => {
     // Even at 95%, an explicit colour wins — the series is not an alarm.
     expect(fillOf(container)).toHaveStyle({ backgroundColor: '#60a5fa' });
   });
+
+  it('exposes progressbar ARIA attributes and label', () => {
+    const { getByRole } = render(<GaugeTrack pct={72} label="CPU usage: 72%" />);
+    const bar = getByRole('progressbar', { name: 'CPU usage: 72%' });
+    expect(bar.getAttribute('aria-valuenow')).toBe('72');
+    expect(bar.getAttribute('aria-valuemin')).toBe('0');
+    expect(bar.getAttribute('aria-valuemax')).toBe('100');
+  });
 });
 
 describe('GaugePill', () => {

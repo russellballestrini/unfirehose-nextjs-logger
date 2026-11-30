@@ -13,6 +13,7 @@ import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { HarnessPicker } from '@unturf/unfirehose-ui/HarnessPicker';
 import { harnessCommand } from '@unturf/unfirehose/harness-models';
 import { SessionPopover } from '@unturf/unfirehose-ui/SessionPopover';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { BootScreen } from '@unturf/unfirehose-ui/BootScreen';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
 import { TodoBoard } from '@/components/TodoBoard';
@@ -123,20 +124,27 @@ export function ProjectHeader(props: any) {
 /** The tab strip, with a count on the tabs that have one. */
 export function ProjectTabs(props: any) {
   const { tab, setTab, data, todoCount, commitCount } = props;
+  const tabKeys = TABS.map((t) => t.key);
   return (
-  <div className="flex items-center gap-1 border-b border-[var(--color-border)] overflow-x-auto">
+  <div role="tablist" aria-label="Project sections" className="flex items-center gap-1 border-b border-[var(--color-border)] overflow-x-auto">
     {TABS.map((t) => {
       const badge =
         t.key === 'sessions' ? data.sessions.length :
         t.key === 'todos' ? todoCount :
         t.key === 'commits' ? commitCount :
         null;
+      const selected = tab === t.key;
       return (
         <button
           key={t.key}
+          type="button"
+          role="tab"
+          aria-selected={selected}
+          tabIndex={selected ? 0 : -1}
           onClick={() => setTab(t.key)}
-          className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
-            tab === t.key
+          onKeyDown={(e) => handleTabKeyDown(e, tabKeys, tab, setTab)}
+          className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
+            selected
               ? 'border-[var(--color-accent)] text-[var(--color-accent)]'
               : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-foreground)] hover:border-[var(--color-border)]'
           }`}

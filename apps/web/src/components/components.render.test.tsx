@@ -2,6 +2,7 @@
 /// <reference types="vite/client" />
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { render, cleanup, act } from '@testing-library/react';
+import { assertAccessibleDom } from '../../../../packages/ui/test/a11y-assert';
 
 /**
  * Every shared component mounts, with nothing and with something.
@@ -118,9 +119,11 @@ describe('every shared component mounts', () => {
         ([, v]) => typeof v === 'function' && /^[A-Z]/.test((v as { name?: string }).name ?? ''),
       );
 
-      for (const [, Component] of exported) {
+      for (const [name, Component] of exported) {
         const C = Component as React.ComponentType<Record<string, unknown>>;
-        act(() => { render(<C {...PROPS} />); });
+        let container!: HTMLElement;
+        act(() => { ({ container } = render(<C {...PROPS} />)); });
+        assertAccessibleDom(container, `${path}:${name}`);
         cleanup();
       }
       expect(true).toBe(true);

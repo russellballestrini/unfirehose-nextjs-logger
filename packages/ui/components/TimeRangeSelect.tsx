@@ -50,6 +50,7 @@ export function TimeRangeSelect({
   value,
   onChange,
   options,
+  ariaLabel = 'Time range',
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -59,13 +60,15 @@ export function TimeRangeSelect({
    * shared order, and the same labels everywhere.
    */
   options?: readonly string[];
+  ariaLabel?: string;
 }) {
   const offered = options ? TIME_RANGE_OPTIONS.filter((o) => options.includes(o.value)) : TIME_RANGE_OPTIONS;
   return (
     <select
+      aria-label={ariaLabel}
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded px-3 py-1.5 min-h-10 text-base text-[var(--color-foreground)] cursor-pointer"
+      className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded px-3 py-1.5 min-h-10 text-base text-[var(--color-foreground)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
     >
       {offered.map((o) => (
         <option key={o.value} value={o.value}>

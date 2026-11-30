@@ -11,6 +11,7 @@ import useSWR from 'swr';
 import Link from 'next/link';
 import React, { useState, useEffect, useCallback, useDeferredValue, useMemo, useRef } from 'react';
 import { useTimeRange, getTimeRangeMinutes, TIME_RANGE_OPTIONS } from '@unturf/unfirehose-ui/TimeRangeSelect';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { toNodeSeries, seriesBounds } from '@/lib/node-series';
 import { resolveMeshHostname } from '@/lib/node-vitals';
 import { memCapGB as hardwareMemCapGB } from '@/lib/mesh-probe';
@@ -579,12 +580,17 @@ export default function NodeDetailPage() {
       )}
 
       {/* Tabs */}
-      <div className="flex gap-1 mb-6 border-b border-[var(--color-border)]">
+      <div role="tablist" aria-label="Node sections" className="flex gap-1 mb-6 border-b border-[var(--color-border)]">
         {TABS.map(tab => (
           <button
             key={tab}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab}
+            tabIndex={activeTab === tab ? 0 : -1}
             onClick={() => setActiveTab(tab)}
-            className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px ${
+            onKeyDown={(e) => handleTabKeyDown(e, TABS, activeTab, setActiveTab)}
+            className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
               activeTab === tab
                 ? 'border-b-2 border-[var(--color-accent)] text-[var(--color-accent)]'
                 : 'text-[var(--color-muted)] hover:text-[var(--color-foreground)]'

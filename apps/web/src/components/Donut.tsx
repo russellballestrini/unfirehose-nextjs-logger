@@ -30,7 +30,7 @@ export interface Share {
 }
 
 export function Donut({
-  data, format, height = 160, topN = 8, inner = 0.55, center = true, className = '', empty,
+  data, format, height = 160, topN = 8, inner = 0.55, center = true, className = '', empty, label = 'Share breakdown',
 }: {
   data: Share[];
   format: (v: number) => string;
@@ -44,6 +44,8 @@ export function Donut({
   /** What to say when there is nothing to divide; the caller knows which
    *  empty it is — a first run, or a quiet range. */
   empty?: ReactNode;
+  /** Accessible chart title for screen readers. */
+  label?: string;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const readoutRef = useRef<HTMLDivElement>(null);
@@ -95,16 +97,30 @@ export function Donut({
     return <div className={className}>{empty ?? <EmptyState compact what={DEFAULT_EMPTY} />}</div>;
   }
 
+  const summaryParts = rows.slice(0, 5).map((r) => {
+    const pct = total > 0 ? (r.value / total) * 100 : 0;
+    const pctText = pct < 1 ? '<1%' : `${Math.round(pct)}%`;
+    return `${r.fullName ?? r.name}: ${format(r.value)} (${pctText})`;
+  });
+  const chartSummary = `${label} — total ${format(total)}. ${summaryParts.join(', ')}.`;
+
   return (
     <div className={className}>
       <div className="relative flex justify-center">
-        <div ref={boxRef} className="w-full flex justify-center" style={{ height }} />
-        <div ref={readoutRef} className="absolute pointer-events-none opacity-0 rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-xs leading-snug whitespace-nowrap transition-opacity" style={{ left: 0, top: 0 }} />
+        <div
+          ref={boxRef}
+          role="img"
+          aria-label={chartSummary}
+          className="w-full flex justify-center"
+          style={{ height }}
+        />
+        <div ref={readoutRef} aria-hidden="true" className="absolute pointer-events-none opacity-0 rounded border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-1 text-xs leading-snug whitespace-nowrap transition-opacity" style={{ left: 0, top: 0 }} />
       </div>
-      <ul className="mt-2 max-h-24 overflow-y-auto text-sm space-y-1 pr-1">
+      <p className="sr-only">{chartSummary}</p>
+      <ul aria-label={`${label} legend`} className="mt-2 max-h-24 overflow-y-auto text-sm space-y-1 pr-1">
         {rows.map((r) => (
           <li key={r.name} className="flex items-center gap-1.5" title={r.fullName ?? r.name}>
-            <span className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: r.color }} />
+            <span aria-hidden="true" className="inline-block w-2.5 h-2.5 rounded-sm shrink-0" style={{ background: r.color }} />
             <span className="truncate">{r.name}</span>
             <span className="ml-auto shrink-0 text-[var(--color-muted)] tabular-nums">{format(r.value)}</span>
           </li>

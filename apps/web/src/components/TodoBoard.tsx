@@ -10,6 +10,7 @@ import { humanDelta } from '@unturf/unfirehose/ago';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
 import { EmptyState } from '@unturf/unfirehose-ui/EmptyState';
 import { HarnessPicker } from '@unturf/unfirehose-ui/HarnessPicker';
+import { handleTabKeyDown } from '@unturf/unfirehose-ui/TabStrip';
 import { harnessCommand } from '@unturf/unfirehose/harness-models';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -505,6 +506,8 @@ export function TodoBoard({ project }: { project?: string } = {}) {
         </div>
         {projectFilter && !scoped && (
           <button
+            type="button"
+            aria-label={`Remove project filter ${projectFilter}`}
             onClick={() => {
               setProjectFilter(null);
               if (typeof window !== 'undefined') {
@@ -516,24 +519,39 @@ export function TodoBoard({ project }: { project?: string } = {}) {
             className="px-2 py-0.5 rounded border border-[var(--color-accent)] text-sm text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10 flex items-center gap-1"
             title="Remove project filter"
           >
-            project: {projectFilter} <span className="opacity-60">×</span>
+            project: {projectFilter} <span aria-hidden="true" className="opacity-60">×</span>
           </button>
         )}
         <div className="ml-auto flex gap-2">
-          {(scoped ? [] : [
-            { v: 'kanban' as const, l: 'Kanban' },
-            { v: 'project' as const, l: 'By Project' },
-          ]).map(b => (
-            <button key={b.v} onClick={() => setView(b.v)} className={`px-3 py-1 text-sm rounded border ${view === b.v ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)]'}`}>{b.l}</button>
-          ))}
-          <span className="w-px bg-[var(--color-border)]" />
+          {!scoped && (
+            <div role="tablist" aria-label="Todo board view" className="flex gap-2">
+              {([
+                { v: 'kanban' as const, l: 'Kanban' },
+                { v: 'project' as const, l: 'By Project' },
+              ]).map((b) => (
+                <button
+                  key={b.v}
+                  type="button"
+                  role="tab"
+                  aria-selected={view === b.v}
+                  tabIndex={view === b.v ? 0 : -1}
+                  onClick={() => setView(b.v)}
+                  onKeyDown={(e) => handleTabKeyDown(e, ['kanban', 'project'] as const, view, setView)}
+                  className={`px-3 py-1 text-sm rounded border cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${view === b.v ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)]'}`}
+                >
+                  {b.l}
+                </button>
+              ))}
+            </div>
+          )}
+          <span aria-hidden="true" className="w-px bg-[var(--color-border)]" />
           {[
             { v: 'all', l: 'All' },
             { v: 'active', l: 'Active' },
           ].map(b => (
-            <button key={b.v} onClick={() => setFilter(b.v)} className={`px-3 py-1 text-sm rounded border ${filter === b.v ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)]'}`}>{b.l}</button>
+            <button key={b.v} type="button" aria-pressed={filter === b.v} onClick={() => setFilter(b.v)} className={`px-3 py-1 text-sm rounded border ${filter === b.v ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)]'}`}>{b.l}</button>
           ))}
-          <button onClick={() => setShowCreateForm(!showCreateForm)} className={`px-3 py-1 text-sm rounded border ${showCreateForm ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]'}`}>
+          <button type="button" aria-expanded={showCreateForm} onClick={() => setShowCreateForm(!showCreateForm)} className={`px-3 py-1 text-sm rounded border ${showCreateForm ? 'border-[var(--color-accent)] text-[var(--color-accent)]' : 'border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]'}`}>
             + Add Todo
           </button>
           <span className="w-px bg-[var(--color-border)]" />
@@ -560,6 +578,7 @@ export function TodoBoard({ project }: { project?: string } = {}) {
           <h2 className="font-bold text-sm mb-3">New Todo</h2>
           <input
             type="text"
+            aria-label="New todo description"
             value={newContent}
             onChange={(e) => setNewContent(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); createTodo(); } }}
@@ -573,7 +592,7 @@ export function TodoBoard({ project }: { project?: string } = {}) {
             className="border-2 border-dashed border-[var(--color-border)] rounded-lg p-4 text-center cursor-pointer hover:border-[var(--color-accent)] transition-colors mb-3"
           >
             <p className="text-sm text-[var(--color-muted)]">Drop files here or click to browse</p>
-            <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { if (e.target.files) setNewFiles(prev => [...prev, ...Array.from(e.target.files!)]); }} />
+            <input ref={fileInputRef} aria-label="Attach files to todo" type="file" multiple className="hidden" onChange={(e) => { if (e.target.files) setNewFiles(prev => [...prev, ...Array.from(e.target.files!)]); }} />
           </div>
           {newFiles.length > 0 && (
             <div className="flex gap-2 mb-3 flex-wrap">
@@ -585,7 +604,7 @@ export function TodoBoard({ project }: { project?: string } = {}) {
                   ) : (
                     <span className="text-[var(--color-muted)]">{f.name}</span>
                   )}
-                  <button onClick={(e) => { e.stopPropagation(); setNewFiles(prev => prev.filter((_, j) => j !== i)); }} className="text-[var(--color-muted)] hover:text-[var(--color-error)]">&times;</button>
+                  <button type="button" aria-label={`Remove attachment ${f.name}`} onClick={(e) => { e.stopPropagation(); setNewFiles(prev => prev.filter((_, j) => j !== i)); }} className="text-[var(--color-muted)] hover:text-[var(--color-error)]">&times;</button>
                 </div>
               ))}
             </div>
@@ -1047,7 +1066,7 @@ function CompletedCard({ todo, landed }: { todo: Todo; landed: boolean }) {
 // --- Mega panel ---
 function MegaPanel({ megaStatus, onClose }: { megaStatus: any; onClose: () => void }) {
   return (
-    <div className="mb-4 border border-[var(--color-border)] rounded-lg p-4 bg-[var(--color-surface)]">
+    <div role="region" aria-label="Agent Fleet status" className="mb-4 border border-[var(--color-border)] rounded-lg p-4 bg-[var(--color-surface)]">
       <div className="flex items-center gap-3 mb-3">
         <h2 className="font-bold text-sm">Agent Fleet</h2>
         {megaStatus.active != null && (
@@ -1058,7 +1077,7 @@ function MegaPanel({ megaStatus, onClose }: { megaStatus: any; onClose: () => vo
           </>
         )}
         {megaStatus.launched != null && <span className="text-xs px-2 py-0.5 rounded bg-[var(--color-error)]/20 text-[var(--color-error)]">{megaStatus.launched}/{megaStatus.total} launched</span>}
-        <button onClick={onClose} className="ml-auto text-[var(--color-muted)] hover:text-[var(--color-foreground)] text-sm cursor-pointer">Close</button>
+        <button type="button" aria-label="Close Agent Fleet panel" onClick={onClose} className="ml-auto text-[var(--color-muted)] hover:text-[var(--color-foreground)] text-sm cursor-pointer">Close</button>
       </div>
       {megaStatus.results && (
         <div className="space-y-1 text-sm">
