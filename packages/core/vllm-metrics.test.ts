@@ -254,4 +254,56 @@ describe('version, instance identity, deltas, ceiling rejection, and Wh split (4
       ['2026-10-21', 3000, 70, 5],
     ]);
   });
+
+  it('covers diffSinglePair edge cases: zero dt, requestsTotal, null counters, hit clamping, query/request ceilings, and counter resets', () => {
+    const T = Date.parse('2026-10-22T00:00:00Z');
+    const deltas = computeVllmDeltas([
+      // Duplicate timestamp (dtS === 0) is skipped.
+      { ts: T, hostname: 'box1', model: 'm', queries: 100, hits: 50, promptTokens: 100, generationTokens: 10, requestsTotal: 2 },
+      { ts: T, hostname: 'box1', model: 'm', queries: 100, hits: 50, promptTokens: 100, generationTokens: 10, requestsTotal: 2 },
+      // Uses requestsTotal fallback, clamps hits > queries, handles null/undefined counters cleanly.
+      { ts: T + 10_000, hostname: 'box1', model: 'm', queries: 110, hits: 90, promptTokens: null, generationTokens: undefined, requestsTotal: 7 },
+      // Backward step on hits only.
+      { ts: T + 20_000, hostname: 'box1', model: 'm', queries: 120, hits: 10, promptTokens: 50, generationTokens: 5, requests: 8 },
+      // Query ceiling breach: +500k queries in 10s = 50k tok/s > 20k default ceiling.
+      { ts: T + 30_000, hostname: 'box1', model: 'm', queries: 500_120, hits: 10, promptTokens: 100, generationTokens: 10, requests: 9 },
+      // Requests ceiling breach: +10k requests in 10s = 1000 req/s > 500 default ceiling.
+      { ts: T + 40_000, hostname: 'box1', model: 'm', queries: 500_200, hits: 20, promptTokens: 200, generationTokens: 20, requests: 10_009 },
+    ]);
+    expect(deltas).toHaveLength(4);
+    expect(deltas[0]).toMatchObject({
+      hostname: 'box1',
+      queries: 10,
+      hits: 10, // clamped from 40 to queries (10)
+      promptTokens: 0,
+      generationTokens: 0,
+      requests: 5,
+      reset: false,
+      rejected: false,
+    });
+    expect(deltas[1]).toMatchObject({ hostname: 'box1', reset: true, rejected: false, rejectReason: 'counter_reset' });
+    expect(deltas[2]).toMatchObject({ hostname: 'box1', reset: false, rejected: true, rejectReason: 'query_ceiling' });
+    expect(deltas[3]).toMatchObject({ hostname: 'box1', reset: false, rejected: true, rejectReason: 'requests_ceiling' });
+
+    // Separate series with all optional counters null/undefined normalizes to zero.
+    const emptySeries = computeVllmDeltas([
+      { ts: T, model: 'empty' },
+      { ts: T + 10_000, model: 'empty' },
+    ]);
+    expect(emptySeries).toEqual([
+      {
+        fromTs: T,
+        toTs: T + 10_000,
+        dtS: 10,
+        model: 'empty',
+        queries: 0,
+        hits: 0,
+        promptTokens: 0,
+        generationTokens: 0,
+        requests: 0,
+        reset: false,
+        rejected: false,
+      },
+    ]);
+  });
 });

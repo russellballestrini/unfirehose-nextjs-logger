@@ -552,3 +552,163 @@ describe('status target URL validation, body caps, redirects, and ISO history', 
     }
   });
 });
+
+describe('isBlockedIpv4 ranges and pollStatusTarget edge paths', () => {
+  beforeEach(() => _resetRobotsCache());
+
+  it('blocks private, loopback, zero, link-local, CGNAT, and multicast IPv4 ranges while allowing public boundaries', () => {
+    for (const blocked of [
+      'http://0.0.0.0/feed',
+      'http://10.255.255.1/feed',
+      'http://127.0.0.2/feed',
+      'http://169.254.0.1/feed',
+      'http://172.16.0.1/feed',
+      'http://172.31.255.254/feed',
+      'http://192.168.0.1/feed',
+      'http://100.64.0.1/feed',
+      'http://100.127.255.254/feed',
+      'http://224.0.0.1/feed',
+      'http://255.255.255.255/feed',
+      'http://[::ffff:6440:1]/feed',     // 100.64.0.1 CGNAT in IPv6-mapped hex
+      'http://[::ffff:7f00:1]/feed',     // 127.0.0.1 in IPv6-mapped hex
+      'http://[::]/feed',
+    ]) {
+      expect(validateStatusTargetUrl(blocked).url, blocked).toBeNull();
+    }
+
+    for (const allowed of [
+      'http://8.8.8.8/feed',
+      'http://1.1.1.1/feed',
+      'http://100.63.255.255/feed',
+      'http://100.128.0.1/feed',
+      'http://172.15.255.255/feed',
+      'http://172.32.0.1/feed',
+      'http://169.253.254.1/feed',
+      'http://192.167.1.1/feed',
+      'http://223.255.255.255/feed',
+      'http://[::ffff:808:808]/feed',    // 8.8.8.8 in IPv6-mapped hex
+    ]) {
+      expect(validateStatusTargetUrl(allowed).url, allowed).not.toBeNull();
+    }
+  });
+
+  it('handles redirect responses (3xx) without following and cancels their body', async () => {
+    let feedCancelled = false;
+    let probeCancelled = false;
+    const feedTarget = DEFAULT_STATUS_TARGETS[0];
+    const feedPoll = await pollStatusTarget(feedTarget, {
+      fetchImpl: async (url) => {
+        if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+        return { status: 302, text: async () => '', body: { cancel: async () => { feedCancelled = true; } } };
+      },
+    });
+    expect(feedPoll.indicator).toBe('unreachable');
+    expect(feedPoll.httpStatus).toBe(302);
+    expect(feedPoll.description).toBe('HTTP 302');
+    expect(feedCancelled).toBe(true);
+
+    _resetRobotsCache();
+    const nous = DEFAULT_STATUS_TARGETS.find((t) => t.id === 'nous')!;
+    const probePoll = await pollStatusTarget(nous, {
+      fetchImpl: async (url) => {
+        if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+        return { status: 301, text: async () => '', body: { cancel: async () => { probeCancelled = true; } } };
+      },
+    });
+    expect(probePoll.indicator).toBe('major');
+    expect(probePoll.httpStatus).toBe(301);
+    expect(probeCancelled).toBe(true);
+  });
+
+  it('reports timeout on AbortError and stringifies non-Error rejections', async () => {
+    const target = DEFAULT_STATUS_TARGETS[0];
+    const now = new Date('2026-10-01T00:00:00.000Z');
+    const aborted = await pollStatusTarget(target, {
+      timeoutMs: 250,
+      now,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      },
+    });
+    expect(aborted.indicator).toBe('unreachable');
+    expect(aborted.description).toBe('timeout after 250ms');
+    expect(aborted.timestamp).toBe('2026-10-01T00:00:00.000Z');
+    expect(aborted.httpStatus).toBeNull();
+
+    _resetRobotsCache();
+    const nonError = await pollStatusTarget(target, {
+      fetchImpl: async (url) => {
+        if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+        throw 'socket hang up';
+      },
+    });
+    expect(nonError.indicator).toBe('unreachable');
+    expect(nonError.description).toBe('socket hang up');
+  });
+
+  it('covers http-probe model shapes (models key, array, singular, non-JSON), custom expect, and slow probes', async () => {
+    const nous = DEFAULT_STATUS_TARGETS.find((t) => t.id === 'nous')!;
+    const mkProbe = (status: number, body: string) => async (url: string) =>
+      url.endsWith('/robots.txt') ? { status: 404, text: async () => '' } : { status, text: async () => body };
+
+    const single = await pollStatusTarget(nous, { fetchImpl: mkProbe(200, JSON.stringify({ models: [{ id: 'only' }] })) });
+    expect(single.indicator).toBe('none');
+    expect(single.description).toContain('1 model listed');
+
+    _resetRobotsCache();
+    const arr = await pollStatusTarget(nous, { fetchImpl: mkProbe(200, JSON.stringify([{ id: 'a' }, { id: 'b' }])) });
+    expect(arr.indicator).toBe('none');
+    expect(arr.description).toContain('2 models listed');
+
+    _resetRobotsCache();
+    const plain = await pollStatusTarget(
+      { ...nous, expect: [200, 204] },
+      { fetchImpl: mkProbe(204, 'ok') },
+    );
+    expect(plain.indicator).toBe('none');
+    expect(plain.description).not.toContain('listed');
+
+    // Slow probe (> PROBE_SLOW_MS) becomes minor with 'slow' marker
+    _resetRobotsCache();
+    const origNow = Date.now;
+    let fakeNow = 90_000;
+    Date.now = () => fakeNow;
+    try {
+      const slow = await pollStatusTarget(nous, {
+        fetchImpl: async (url) => {
+          if (url.endsWith('/robots.txt')) return { status: 404, text: async () => '' };
+          fakeNow += 6_000;
+          return { status: 200, text: async () => JSON.stringify({ data: [{ id: 'a' }] }) };
+        },
+      });
+      expect(slow.indicator).toBe('minor');
+      expect(slow.description).toContain('slow');
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  it('covers degraded-only Datadog component alert and operational/outage RSS feed polls', async () => {
+    const or = DEFAULT_STATUS_TARGETS.find((t) => t.id === 'openrouter')!;
+    const cfg = JSON.parse(DD_CONFIG);
+    cfg.components[1].status = 'degraded';
+    const deg = await pollStatusTarget(or, {
+      fetchImpl: async (url) =>
+        url.endsWith('/robots.txt') ? { status: 403, text: async () => '' } : { status: 200, text: async () => JSON.stringify(cfg) },
+    });
+    expect(deg.indicator).toBe('minor');
+    expect(deg.description).toBe('degraded: Web & Application Services');
+
+    _resetRobotsCache();
+    const xai = DEFAULT_STATUS_TARGETS.find((t) => t.id === 'x-ai')!;
+    const outage = await pollStatusTarget(xai, {
+      fetchImpl: async (url) =>
+        url.endsWith('/robots.txt') ? { status: 404, text: async () => '' } : { status: 200, text: async () => XAI_FEED },
+    });
+    expect(outage.indicator).toBe('major');
+    expect(outage.description).toBe('Active: [Grok (Web)] Models outage');
+  });
+});

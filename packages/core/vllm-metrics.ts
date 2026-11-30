@@ -387,6 +387,49 @@ function checkCeiling(
   return undefined;
 }
 
+interface RawCounterDiffs {
+  queries: number | null;
+  hits: number | null;
+  promptTokens: number | null;
+  generationTokens: number | null;
+  requests: number | null;
+}
+
+function detectIdentityReset(prev: VllmSampleRow, next: VllmSampleRow): VllmRejectReason | undefined {
+  if (prev.instanceId && next.instanceId && prev.instanceId !== next.instanceId) {
+    return 'instance_change';
+  }
+  if (prev.vllmVersion && next.vllmVersion && prev.vllmVersion !== next.vllmVersion) {
+    return 'version_change';
+  }
+  return undefined;
+}
+
+function computeRawCounterDiffs(prev: VllmSampleRow, next: VllmSampleRow): RawCounterDiffs {
+  return {
+    queries: rawDiff(prev.queries, next.queries),
+    hits: rawDiff(prev.hits, next.hits),
+    promptTokens: rawDiff(prev.promptTokens, next.promptTokens),
+    generationTokens: rawDiff(prev.generationTokens, next.generationTokens),
+    requests: rawDiff(prev.requests ?? prev.requestsTotal, next.requests ?? next.requestsTotal),
+  };
+}
+
+function hasBackwardCounter(diffs: RawCounterDiffs): boolean {
+  return Object.values(diffs).some((v) => v !== null && v < 0);
+}
+
+function normalizeCounterDiffs(diffs: RawCounterDiffs) {
+  const queries = diffs.queries ?? 0;
+  return {
+    queries,
+    hits: Math.min(queries, diffs.hits ?? 0),
+    promptTokens: diffs.promptTokens ?? 0,
+    generationTokens: diffs.generationTokens ?? 0,
+    requests: diffs.requests ?? 0,
+  };
+}
+
 function diffSinglePair(
   prev: VllmSampleRow,
   next: VllmSampleRow,
@@ -395,36 +438,18 @@ function diffSinglePair(
   const dtS = (next.ts - prev.ts) / 1000;
   if (!(dtS > 0)) return null;
 
-  if (prev.instanceId && next.instanceId && prev.instanceId !== next.instanceId) {
-    return zeroDelta(prev, next, dtS, { reset: true, rejected: false, rejectReason: 'instance_change' });
-  }
-  if (prev.vllmVersion && next.vllmVersion && prev.vllmVersion !== next.vllmVersion) {
-    return zeroDelta(prev, next, dtS, { reset: true, rejected: false, rejectReason: 'version_change' });
+  const identityReset = detectIdentityReset(prev, next);
+  if (identityReset) {
+    return zeroDelta(prev, next, dtS, { reset: true, rejected: false, rejectReason: identityReset });
   }
 
-  const dQueries = rawDiff(prev.queries, next.queries);
-  const dHits = rawDiff(prev.hits, next.hits);
-  const dPrompt = rawDiff(prev.promptTokens, next.promptTokens);
-  const dGen = rawDiff(prev.generationTokens, next.generationTokens);
-  const dReq = rawDiff(prev.requests ?? prev.requestsTotal, next.requests ?? next.requestsTotal);
-
-  if (
-    (dQueries !== null && dQueries < 0) ||
-    (dHits !== null && dHits < 0) ||
-    (dPrompt !== null && dPrompt < 0) ||
-    (dGen !== null && dGen < 0) ||
-    (dReq !== null && dReq < 0)
-  ) {
+  const raw = computeRawCounterDiffs(prev, next);
+  if (hasBackwardCounter(raw)) {
     return zeroDelta(prev, next, dtS, { reset: true, rejected: false, rejectReason: 'counter_reset' });
   }
 
-  const queries = dQueries ?? 0;
-  const hits = Math.min(queries, dHits ?? 0);
-  const promptTokens = dPrompt ?? 0;
-  const generationTokens = dGen ?? 0;
-  const requests = dReq ?? 0;
-
-  const ceilingHit = checkCeiling(promptTokens, generationTokens, queries, requests, dtS, ceil);
+  const counts = normalizeCounterDiffs(raw);
+  const ceilingHit = checkCeiling(counts.promptTokens, counts.generationTokens, counts.queries, counts.requests, dtS, ceil);
   if (ceilingHit) {
     return zeroDelta(prev, next, dtS, { reset: false, rejected: true, rejectReason: ceilingHit });
   }
@@ -435,11 +460,7 @@ function diffSinglePair(
     dtS,
     model: next.model,
     ...(next.hostname ? { hostname: next.hostname } : {}),
-    queries,
-    hits,
-    promptTokens,
-    generationTokens,
-    requests,
+    ...counts,
     reset: false,
     rejected: false,
   };

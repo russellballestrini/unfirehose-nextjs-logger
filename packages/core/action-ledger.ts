@@ -858,6 +858,95 @@ export function secretKindsInInput(rawInput: unknown): string[] {
   return [...new Set(findSecrets(text).map((h) => h.kind))];
 }
 
+const OVERWRITE_TOOLS = new Set(['write', 'writefile', 'createfile']);
+const VIEW_CAPABLE_EDIT_TOOLS = new Set(['strreplaceeditor', 'strreplacebasededittool']);
+
+function buildClassifiedAction(
+  kind: ActionKind,
+  paths: string[],
+  command: string | null,
+  flags: Iterable<ActionFlag>,
+  reasons: string[],
+): ClassifiedAction {
+  return {
+    kind,
+    paths: paths.map(redactSecrets).slice(0, MAX_PATHS),
+    command: command === null ? null : redactSecrets(command).slice(0, MAX_COMMAND),
+    flags: order(new Set(flags)),
+    reasons,
+  };
+}
+
+function classifyShellTool(input: Input): ClassifiedAction | null {
+  const cmd = shellText(input);
+  if (!cmd) return null;
+  const s = classifyShell(cmd);
+  return buildClassifiedAction(s.kind, s.paths, cmd, s.flags, s.reasons);
+}
+
+function collectNetworkPaths(url: string | null, query: string | null, server: string | null): string[] {
+  const paths: string[] = [];
+  if (url) paths.push(url);
+  else if (query) for (const m of query.matchAll(/https?:\/\/[^\s"')]+/g)) paths.push(m[0]);
+  if (server) paths.push(`mcp:${server}`);
+  return paths;
+}
+
+function classifyNetworkTool(toolName: string, input: Input): ClassifiedAction {
+  const url = firstStr(input, ['url', 'uri', 'href']);
+  const query = firstStr(input, ['query', 'q', 'search', 'prompt']);
+  const server = toolName.startsWith('mcp__') ? toolName.split('__')[1] : null;
+  const paths = collectNetworkPaths(url, query, server);
+  // Whatever a network or MCP tool was handed leaves the box with it.
+  const flags: ActionFlag[] = [];
+  const reasons: string[] = [];
+  const sent = secretKindsInInput(input);
+  if (sent.length) {
+    flags.push('secret-in-command');
+    reasons.push(`sends a credential (${sent.join(', ')}) ${server ? `to MCP server ${server}` : 'over the network'}`);
+  }
+  return buildClassifiedAction('network', paths, url ?? query ?? (server ? toolName : null), flags, reasons);
+}
+
+function classifyWriteTool(key: string, input: Input): ClassifiedAction {
+  // str_replace_editor's `view` is a read.
+  if (VIEW_CAPABLE_EDIT_TOOLS.has(key) && str(input.command) === 'view') {
+    return buildClassifiedAction('fs-read', filePaths(input), null, [], []);
+  }
+  const paths = filePaths(input);
+  const flags: ActionFlag[] = [];
+  const reasons: string[] = [];
+  const hits = findSecrets(writtenText(input));
+  if (hits.length) {
+    flags.push('secrets-in-diff');
+    reasons.push(`writes a credential (${[...new Set(hits.map((h) => h.kind))].join(', ')})`);
+  }
+  if (OVERWRITE_TOOLS.has(key)) {
+    for (const p of paths) {
+      const why = sensitiveWriteTarget(p);
+      if (why) { flags.push('destructive'); reasons.push(`overwrites ${why}`); }
+    }
+  }
+  return buildClassifiedAction('fs-write', paths, null, flags, reasons);
+}
+
+function classifyReadTool(input: Input): ClassifiedAction {
+  const pattern = firstStr(input, ['pattern', 'query', 'regex', 'glob']);
+  return buildClassifiedAction('fs-read', filePaths(input), pattern, [], []);
+}
+
+type ToolClassifierEntry = {
+  match: (key: string, toolName: string) => boolean;
+  classify: (key: string, toolName: string, input: Input) => ClassifiedAction | null;
+};
+
+const TOOL_CLASSIFIERS: readonly ToolClassifierEntry[] = [
+  { match: (key) => SHELL_TOOLS.has(key), classify: (_k, _n, input) => classifyShellTool(input) },
+  { match: (key, name) => NETWORK_TOOLS.has(key) || name.startsWith('mcp__'), classify: (_k, name, input) => classifyNetworkTool(name, input) },
+  { match: (key) => WRITE_TOOLS.has(key), classify: (key, _n, input) => classifyWriteTool(key, input) },
+  { match: (key) => READ_TOOLS.has(key), classify: (_k, _n, input) => classifyReadTool(input) },
+];
+
 /**
  * Classify one tool call, or null when it touched none of filesystem, git
  * or network (a todo list, a subagent, a question to the person).
@@ -866,68 +955,6 @@ export function classifyToolCall(toolName: string | null | undefined, rawInput: 
   if (!toolName) return null;
   const input = parseToolInput(rawInput);
   const key = norm(toolName);
-  const done = (kind: ActionKind, paths: string[], command: string | null, flags: Set<ActionFlag>, reasons: string[]): ClassifiedAction => ({
-    kind,
-    paths: paths.map(redactSecrets).slice(0, MAX_PATHS),
-    command: command === null ? null : redactSecrets(command).slice(0, MAX_COMMAND),
-    flags: order(flags),
-    reasons,
-  });
-
-  if (SHELL_TOOLS.has(key)) {
-    const cmd = shellText(input);
-    if (!cmd) return null;
-    const s = classifyShell(cmd);
-    const flags = new Set(s.flags);
-    return done(s.kind, s.paths, cmd, flags, s.reasons);
-  }
-
-  if (NETWORK_TOOLS.has(key) || toolName.startsWith('mcp__')) {
-    const url = firstStr(input, ['url', 'uri', 'href']);
-    const query = firstStr(input, ['query', 'q', 'search', 'prompt']);
-    const paths: string[] = [];
-    if (url) paths.push(url);
-    if (!url && query) for (const m of query.matchAll(/https?:\/\/[^\s"')]+/g)) paths.push(m[0]);
-    const server = toolName.startsWith('mcp__') ? toolName.split('__')[1] : null;
-    if (server) paths.push(`mcp:${server}`);
-    // Whatever a network or MCP tool was handed leaves the box with it.
-    const flags = new Set<ActionFlag>();
-    const reasons: string[] = [];
-    const sent = secretKindsInInput(input);
-    if (sent.length) {
-      flags.add('secret-in-command');
-      reasons.push(`sends a credential (${sent.join(', ')}) ${server ? `to MCP server ${server}` : 'over the network'}`);
-    }
-    return done('network', paths, url ?? query ?? (server ? toolName : null), flags, reasons);
-  }
-
-  if (WRITE_TOOLS.has(key)) {
-    // str_replace_editor's `view` is a read.
-    const sub = str(input.command);
-    if ((key === 'strreplaceeditor' || key === 'strreplacebasededittool') && sub === 'view') {
-      return done('fs-read', filePaths(input), null, new Set(), []);
-    }
-    const paths = filePaths(input);
-    const flags = new Set<ActionFlag>();
-    const reasons: string[] = [];
-    const hits = findSecrets(writtenText(input));
-    if (hits.length) {
-      flags.add('secrets-in-diff');
-      reasons.push(`writes a credential (${[...new Set(hits.map((h) => h.kind))].join(', ')})`);
-    }
-    if (key === 'write' || key === 'writefile' || key === 'createfile') {
-      for (const p of paths) {
-        const why = sensitiveWriteTarget(p);
-        if (why) { flags.add('destructive'); reasons.push(`overwrites ${why}`); }
-      }
-    }
-    return done('fs-write', paths, null, flags, reasons);
-  }
-
-  if (READ_TOOLS.has(key)) {
-    const pattern = firstStr(input, ['pattern', 'query', 'regex', 'glob']);
-    return done('fs-read', filePaths(input), pattern, new Set(), []);
-  }
-
-  return null;
+  const entry = TOOL_CLASSIFIERS.find((c) => c.match(key, toolName));
+  return entry ? entry.classify(key, toolName, input) : null;
 }

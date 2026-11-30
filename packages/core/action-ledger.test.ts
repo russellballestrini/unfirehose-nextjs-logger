@@ -437,4 +437,28 @@ describe('target rules', () => {
     expect(classifyShell('tee -a /etc/hosts').flags).not.toContain('destructive');
     expect(classifyShell('mosh fox@box.lan uptime').paths).toEqual(['fox@box.lan']);
   });
+
+  it('covers classifyToolCall dispatch branches for view-capable editors, query URLs, MCP defaults, and create_file overwrites', () => {
+    expect(classifyToolCall('str_replace_editor', j({ command: 'view', path: 'src/app.ts' }))).toEqual({
+      kind: 'fs-read', paths: ['src/app.ts'], command: null, flags: [], reasons: [],
+    });
+    expect(classifyToolCall('str_replace_based_edit_tool', j({ command: 'view', path: 'src/b.ts' }))).toMatchObject({
+      kind: 'fs-read', paths: ['src/b.ts'],
+    });
+    expect(classifyToolCall('str_replace_editor', j({ command: 'str_replace', path: 'src/app.ts', new_str: 'ok' }))).toMatchObject({
+      kind: 'fs-write', paths: ['src/app.ts'], flags: [],
+    });
+    expect(classifyToolCall('WebSearch', j({ query: 'check https://example.com/docs and https://a.dev/x' }))).toMatchObject({
+      kind: 'network',
+      paths: ['https://example.com/docs', 'https://a.dev/x'],
+      command: 'check https://example.com/docs and https://a.dev/x',
+    });
+    expect(classifyToolCall('WebFetch', j({}))).toEqual({
+      kind: 'network', paths: [], command: null, flags: [], reasons: [],
+    });
+    expect(classifyToolCall('mcp__linear__list_issues', j({}))).toEqual({
+      kind: 'network', paths: ['mcp:linear'], command: 'mcp__linear__list_issues', flags: [], reasons: [],
+    });
+    expect(classifyToolCall('create_file', j({ file_path: '/etc/hosts', content: '127.0.0.1 x' }))!.flags).toContain('destructive');
+  });
 });

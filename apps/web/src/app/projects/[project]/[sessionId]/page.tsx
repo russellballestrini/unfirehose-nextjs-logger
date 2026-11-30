@@ -2,7 +2,7 @@
 
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
-import { use, useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { use, useEffect, useState, useRef, useCallback, useMemo, type RefObject } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
 
@@ -77,6 +77,287 @@ interface ViewerEntry {
   content?: ViewerBlock[];
 }
 
+interface ChainData {
+  state: ChainVerdict;
+  recorded?: { anchor_state: 'intact' | 'rewritten' | 'missing' | null } | null;
+  live?: {
+    breaks: number;
+    first_break: number | null;
+    first_break_reason: string | null;
+    root_computed: string | null;
+    entries: number;
+  } | null;
+  lanes?: LaneAnchors | null;
+  closeReason?: string | null;
+}
+
+const VISIBLE_ROLES = new Set(['user', 'assistant', 'system', 'tool']);
+
+function deriveHarness(decodedProject: string): string {
+  const colonIdx = decodedProject.indexOf(':');
+  return colonIdx < 0 ? 'claude-code' : decodedProject.slice(0, colonIdx);
+}
+
+function matchTmuxSession(decodedProject: string, sessions: string[]): string | undefined {
+  const projectSuffix = decodedProject.split('-').pop() || '';
+  return sessions.find(
+    (s) => decodedProject.includes(s) || (projectSuffix.length > 3 && s.includes(projectSuffix)),
+  );
+}
+
+// Detect reasoning on either canonical 'reasoning' blocks or legacy 'thinking'
+// blocks. opus-4-7 ships sealed reasoning (empty text + signature only); we
+// surface the count and split readable vs sealed so the badge stays honest.
+function reasoningInfo(e: ViewerEntry): { sealed: boolean } | null {
+  if (!Array.isArray(e?.content)) return null;
+  const blocks = e.content.filter((b) => b?.type === 'reasoning' || b?.type === 'thinking');
+  if (blocks.length === 0) return null;
+  const text = blocks.map((b) => b.text ?? b.thinking ?? '').join('');
+  return { sealed: text.length === 0 };
+}
+
+function computeReasoningStats(entries: ViewerEntry[]): { total: number; sealed: number } {
+  return entries.reduce(
+    (acc, e) => {
+      const r = reasoningInfo(e);
+      if (!r) return acc;
+      acc.total += 1;
+      if (r.sealed) acc.sealed += 1;
+      return acc;
+    },
+    { total: 0, sealed: 0 },
+  );
+}
+
+function filterViewerEntries(entries: ViewerEntry[], reasoningOnly: boolean): ViewerEntry[] {
+  return entries.filter((e) => {
+    const role = e.role ?? e.type;
+    if (!role || !VISIBLE_ROLES.has(role)) return false;
+    return reasoningOnly ? !!reasoningInfo(e) : true;
+  });
+}
+
+function readHashTool(): string | null {
+  if (typeof window === 'undefined' || !window.location.hash.startsWith('#tool-')) return null;
+  return decodeURIComponent(window.location.hash.slice('#tool-'.length));
+}
+
+function SessionHeader({
+  project,
+  sessionId,
+  harness,
+  projectPath,
+  matchingTmux,
+  entryCount,
+  loading,
+  reasoningStats,
+  chainData,
+  showThinking,
+  setShowThinking,
+  reasoningOnly,
+  setReasoningOnly,
+  showTools,
+  setShowTools,
+  prettyShell,
+  setPrettyShell,
+  autoScroll,
+  setAutoScroll,
+  onScrollToBottom,
+}: {
+  project: string;
+  sessionId: string;
+  harness: string;
+  projectPath?: string;
+  matchingTmux?: string;
+  entryCount: number;
+  loading: boolean;
+  reasoningStats: { total: number; sealed: number };
+  chainData?: ChainData;
+  showThinking: boolean;
+  setShowThinking: (v: boolean) => void;
+  reasoningOnly: boolean;
+  setReasoningOnly: (v: boolean) => void;
+  showTools: boolean;
+  setShowTools: (v: boolean) => void;
+  prettyShell: boolean;
+  setPrettyShell: (v: boolean) => void;
+  autoScroll: boolean;
+  setAutoScroll: (v: boolean) => void;
+  onScrollToBottom: () => void;
+}) {
+  const reasoningCount = reasoningStats.total;
+  return (
+    <div className="shrink-0 mb-4">
+      <Link
+        href={`/projects/${project}`}
+        className="text-base text-[var(--color-muted)] hover:text-[var(--color-foreground)]"
+      >
+        &larr; Sessions
+      </Link>
+      <div className="flex items-center gap-3 mt-1 flex-wrap">
+        <HarnessBadge harness={harness} />
+        <h2 className="text-base font-bold break-all">
+          Session: {sessionId}
+        </h2>
+        <SessionPopover
+          sessionId={sessionId}
+          project={project}
+          projectPath={projectPath}
+          label="actions"
+        />
+        {matchingTmux && (
+          <Link
+            href={`/tmux/${encodeURIComponent(matchingTmux)}`}
+            className="px-2 py-1 text-xs font-bold bg-blue-500 text-white rounded hover:opacity-90 flex items-center gap-1.5"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+            Watch terminal
+          </Link>
+        )}
+      </div>
+      <div className="flex items-center gap-4 mt-2 flex-wrap">
+        <span className="text-base text-[var(--color-muted)]">
+          {entryCount} entries
+          {loading && ' (loading…)'}
+        </span>
+        <ReasoningBadge count={reasoningCount} sealed={reasoningStats.sealed} />
+        {chainData && (
+          <ChainBadge
+            state={chainData.state}
+            breaks={chainData.live?.breaks}
+            firstBreak={chainData.live?.first_break}
+            firstBreakReason={chainData.live?.first_break_reason}
+            root={chainData.live?.root_computed}
+            entries={chainData.live?.entries}
+            source={chainData.live ? 'live' : 'recorded'}
+            anchor={chainData.recorded?.anchor_state ?? null}
+            lanes={chainData.lanes ?? null}
+            closeReason={chainData.closeReason ?? null}
+          />
+        )}
+        <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={showThinking}
+            onChange={(e) => setShowThinking(e.target.checked)}
+            className="accent-[var(--color-thinking)]"
+          />
+          Thinking
+        </label>
+        <label
+          className={`flex items-center gap-1.5 text-base cursor-pointer ${reasoningCount === 0 ? 'opacity-40 cursor-not-allowed' : 'text-[var(--color-muted)]'}`}
+          title={reasoningCount === 0 ? 'No reasoning blocks in this session' : 'Show only entries that contain reasoning'}
+        >
+          <input
+            type="checkbox"
+            checked={reasoningOnly}
+            disabled={reasoningCount === 0}
+            onChange={(e) => {
+              setReasoningOnly(e.target.checked);
+              if (e.target.checked) setShowThinking(true);
+            }}
+            className="accent-[var(--color-thinking)]"
+          />
+          Reasoning only
+        </label>
+        <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={showTools}
+            onChange={(e) => setShowTools(e.target.checked)}
+            className="accent-[var(--color-tool)]"
+          />
+          Tools
+        </label>
+        <label
+          className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer"
+          title="Lay bash one-liners out one statement per line"
+        >
+          <input
+            type="checkbox"
+            checked={prettyShell}
+            onChange={(e) => setPrettyShell(e.target.checked)}
+            className="accent-[var(--color-tool)]"
+          />
+          Pretty shell
+        </label>
+        <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={autoScroll}
+            onChange={(e) => setAutoScroll(e.target.checked)}
+            className="accent-[var(--color-accent)]"
+          />
+          Auto-scroll
+        </label>
+        <button
+          onClick={onScrollToBottom}
+          className="text-base text-[var(--color-accent)] hover:underline"
+        >
+          Jump to end
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SessionMessageList({
+  scrollRef,
+  project,
+  entries,
+  filteredEntries,
+  loading,
+  showThinking,
+  showTools,
+  prettyShell,
+  onClearFilter,
+}: {
+  scrollRef: RefObject<HTMLDivElement | null>;
+  project: string;
+  entries: ViewerEntry[];
+  filteredEntries: ViewerEntry[];
+  loading: boolean;
+  showThinking: boolean;
+  showTools: boolean;
+  prettyShell: boolean;
+  onClearFilter: () => void;
+}) {
+  return (
+    <div ref={scrollRef} className="flex-1 overflow-auto space-y-2">
+      {filteredEntries.map((entry, i) => (
+        <div key={('uuid' in entry ? String(entry.uuid) : '') || i} data-tool-ids={toolIds(entry)}>
+          <MessageBlock
+            entry={entry}
+            showThinking={showThinking}
+            showTools={showTools}
+            prettyShell={prettyShell}
+          />
+        </div>
+      ))}
+      {!loading && filteredEntries.length === 0 && (entries.length > 0 ? (
+        <EmptyState
+          kind="quiet"
+          what="No entry in this session matches our filter."
+          action="Entries with reasoning appear here when the reasoning filter is on; clear it to read the whole session."
+          onWiden={onClearFilter}
+          widenLabel="Show every entry"
+        />
+      ) : (
+        <EmptyState
+          what="This session's prompts, replies, reasoning and tool calls will appear here."
+          action="Nothing from it has been ingested yet; a running session's lines land here within a minute."
+          link={{ href: `/projects/${project}`, label: 'Back to our project' }}
+        />
+      ))}
+      {loading && (
+        <div className="text-center py-4 text-[var(--color-muted)] text-base">
+          Loading session data…
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function SessionViewerPage({
   params,
 }: {
@@ -92,25 +373,20 @@ export default function SessionViewerPage({
   const [reasoningOnly, setReasoningOnly] = useState(false);
   const [autoScroll, setAutoScroll] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+
   const { data: projectData } = useSWR<{ originalPath: string }>(
     `/api/projects/${project}/sessions`,
-    fetcher
+    fetcher,
   );
   const { data: tmuxData } = useSWR<{ sessions: string[] }>(
     '/api/tmux/stream',
     fetcher,
-    { refreshInterval: 10000 }
+    { refreshInterval: 10000 },
   );
-  const tmuxSessions = tmuxData?.sessions ?? [];
-  // Match project name to tmux session (tmux sessions often use the project dir name)
-  const decodedProject = decodeURIComponent(project);
-  const projectSuffix = decodedProject.split('-').pop() || '';
-  const matchingTmux = tmuxSessions.find(s => decodedProject.includes(s) || (projectSuffix.length > 3 && s.includes(projectSuffix)));
 
-  // Derive harness from project name. Format: "{harness}:{slug}" for native harnesses,
-  // bare encoded path for claude-code.
-  const colonIdx = decodedProject.indexOf(':');
-  const harness = colonIdx < 0 ? 'claude-code' : decodedProject.slice(0, colonIdx);
+  const decodedProject = decodeURIComponent(project);
+  const matchingTmux = matchTmuxSession(decodedProject, tmuxData?.sessions ?? []);
+  const harness = deriveHarness(decodedProject);
 
   // `project` from Next.js params is the raw URL-encoded segment (e.g. "agnt%3Achat") —
   // it must NOT be encoded again, or special chars (e.g. ":") double-encode and the server
@@ -122,16 +398,12 @@ export default function SessionViewerPage({
   const entries: ViewerEntry[] = useMemo(() => sessionData?.entries ?? [], [sessionData?.entries]);
 
   // Provenance: recomputed from the file on every refresh (live=1), so
-  // the badge is the journal AS IT IS, not as ingest last saw it. The
-  // recorded verdict rides along for the tooltip's "(live)" honesty.
-  const { data: chainData } = useSWR<{
-    state: ChainVerdict;
-    recorded?: { anchor_state: 'intact' | 'rewritten' | 'missing' | null } | null;
-    live?: { breaks: number; first_break: number | null; first_break_reason: string | null;
-             root_computed: string | null; entries: number } | null;
-    lanes?: LaneAnchors | null;
-    closeReason?: string | null;
-  }>(`/api/sessions/${sessionId}/chain?project=${project}&live=1`, fetcher, { refreshInterval: 15000 });
+  // the badge is the journal AS IT IS, not as ingest last saw it.
+  const { data: chainData } = useSWR<ChainData>(
+    `/api/sessions/${sessionId}/chain?project=${project}&live=1`,
+    fetcher,
+    { refreshInterval: 15000 },
+  );
 
   useEffect(() => {
     if (autoScroll && scrollRef.current) {
@@ -139,42 +411,12 @@ export default function SessionViewerPage({
     }
   }, [entries, autoScroll]);
 
-  // Detect reasoning on either canonical 'reasoning' blocks or legacy 'thinking'
-  // blocks. opus-4-7 ships sealed reasoning (empty text + signature only); we
-  // surface the count and split readable vs sealed so the badge stays honest.
-  const reasoningInfo = (e: ViewerEntry) => {
-    if (!Array.isArray(e?.content)) return null;
-    const blocks = e.content.filter((b) => b?.type === 'reasoning' || b?.type === 'thinking');
-    if (blocks.length === 0) return null;
-    const text = blocks.map((b) => b.text ?? b.thinking ?? '').join('');
-    return { sealed: text.length === 0 };
-  };
-
-  const reasoningStats = entries.reduce(
-    (acc, e) => {
-      const r = reasoningInfo(e);
-      if (!r) return acc;
-      acc.total += 1;
-      if (r.sealed) acc.sealed += 1;
-      return acc;
-    },
-    { total: 0, sealed: 0 },
-  );
-  const reasoningCount = reasoningStats.total;
-
-  const filteredEntries = entries.filter((e) => {
-    const role = e.role ?? e.type;
-    const rolePass = role === 'user' || role === 'assistant' || role === 'system' || role === 'tool';
-    if (!rolePass) return false;
-    if (reasoningOnly) return !!reasoningInfo(e);
-    return true;
-  });
+  const reasoningStats = computeReasoningStats(entries);
+  const filteredEntries = filterViewerEntries(entries, reasoningOnly);
 
   // `#tool-<id>` (a link from /actions): scroll to that tool call once it
   // has loaded, and mark it so the eye lands on it.
-  const hashTool = typeof window !== 'undefined' && window.location.hash.startsWith('#tool-')
-    ? decodeURIComponent(window.location.hash.slice('#tool-'.length))
-    : null;
+  const hashTool = readHashTool();
   useEffect(() => {
     if (!hashTool || !scrollRef.current) return;
     const el = [...scrollRef.current.querySelectorAll<HTMLElement>('[data-tool-ids]')]
@@ -194,12 +436,12 @@ export default function SessionViewerPage({
     <div className="flex flex-col h-[calc(100vh-3rem)]">
       <PageContext
         pageType="session-viewer"
-        summary={`Session ${sessionId.slice(0, 8)}. ${filteredEntries.length} entries${loading ? ' (loading...)' : ''}. Project: ${decodeURIComponent(project)}.`}
+        summary={`Session ${sessionId.slice(0, 8)}. ${filteredEntries.length} entries${loading ? ' (loading...)' : ''}. Project: ${decodedProject}.`}
         metrics={{
           session_id: sessionId,
-          project: decodeURIComponent(project),
+          project: decodedProject,
           entries: filteredEntries.length,
-          reasoning_blocks: reasoningCount,
+          reasoning_blocks: reasoningStats.total,
           chain: chainData?.state ?? 'unknown',
           loading: loading ? 'yes' : 'no',
           show_thinking: showThinking ? 'yes' : 'no',
@@ -207,155 +449,39 @@ export default function SessionViewerPage({
           reasoning_only: reasoningOnly ? 'yes' : 'no',
         }}
       />
-      {/* Header */}
-      <div className="shrink-0 mb-4">
-        <Link
-          href={`/projects/${project}`}
-          className="text-base text-[var(--color-muted)] hover:text-[var(--color-foreground)]"
-        >
-          &larr; Sessions
-        </Link>
-        <div className="flex items-center gap-3 mt-1 flex-wrap">
-          <HarnessBadge harness={harness} />
-          <h2 className="text-base font-bold break-all">
-            Session: {sessionId}
-          </h2>
-          <SessionPopover
-            sessionId={sessionId}
-            project={project}
-            projectPath={projectData?.originalPath}
-            label="actions"
-          />
-          {matchingTmux && (
-            <Link
-              href={`/tmux/${encodeURIComponent(matchingTmux)}`}
-              className="px-2 py-1 text-xs font-bold bg-blue-500 text-white rounded hover:opacity-90 flex items-center gap-1.5"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
-              Watch terminal
-            </Link>
-          )}
-        </div>
-        <div className="flex items-center gap-4 mt-2 flex-wrap">
-          <span className="text-base text-[var(--color-muted)]">
-            {filteredEntries.length} entries
-            {loading && ' (loading…)'}
-          </span>
-          <ReasoningBadge count={reasoningCount} sealed={reasoningStats.sealed} />
-          {chainData && (
-            <ChainBadge
-              state={chainData.state}
-              breaks={chainData.live?.breaks}
-              firstBreak={chainData.live?.first_break}
-              firstBreakReason={chainData.live?.first_break_reason}
-              root={chainData.live?.root_computed}
-              entries={chainData.live?.entries}
-              source={chainData.live ? 'live' : 'recorded'}
-              anchor={chainData.recorded?.anchor_state ?? null}
-              lanes={chainData.lanes ?? null}
-              closeReason={chainData.closeReason ?? null}
-            />
-          )}
-          <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showThinking}
-              onChange={(e) => setShowThinking(e.target.checked)}
-              className="accent-[var(--color-thinking)]"
-            />
-            Thinking
-          </label>
-          <label
-            className={`flex items-center gap-1.5 text-base cursor-pointer ${reasoningCount === 0 ? 'opacity-40 cursor-not-allowed' : 'text-[var(--color-muted)]'}`}
-            title={reasoningCount === 0 ? 'No reasoning blocks in this session' : 'Show only entries that contain reasoning'}
-          >
-            <input
-              type="checkbox"
-              checked={reasoningOnly}
-              disabled={reasoningCount === 0}
-              onChange={(e) => {
-                setReasoningOnly(e.target.checked);
-                if (e.target.checked) setShowThinking(true);
-              }}
-              className="accent-[var(--color-thinking)]"
-            />
-            Reasoning only
-          </label>
-          <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={showTools}
-              onChange={(e) => setShowTools(e.target.checked)}
-              className="accent-[var(--color-tool)]"
-            />
-            Tools
-          </label>
-          <label
-            className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer"
-            title="Lay bash one-liners out one statement per line"
-          >
-            <input
-              type="checkbox"
-              checked={prettyShell}
-              onChange={(e) => setPrettyShell(e.target.checked)}
-              className="accent-[var(--color-tool)]"
-            />
-            Pretty shell
-          </label>
-          <label className="flex items-center gap-1.5 text-base text-[var(--color-muted)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoScroll}
-              onChange={(e) => setAutoScroll(e.target.checked)}
-              className="accent-[var(--color-accent)]"
-            />
-            Auto-scroll
-          </label>
-          <button
-            onClick={scrollToBottom}
-            className="text-base text-[var(--color-accent)] hover:underline"
-          >
-            Jump to end
-          </button>
-        </div>
-      </div>
-
-      {/* Message stream */}
-      <div
-        ref={scrollRef}
-        className="flex-1 overflow-auto space-y-2"
-      >
-        {filteredEntries.map((entry, i) => (
-          <div key={('uuid' in entry ? String(entry.uuid) : '') || i} data-tool-ids={toolIds(entry)}>
-            <MessageBlock
-              entry={entry}
-              showThinking={showThinking}
-              showTools={showTools}
-              prettyShell={prettyShell}
-            />
-          </div>
-        ))}
-        {!loading && filteredEntries.length === 0 && (entries.length > 0 ? (
-          <EmptyState
-            kind="quiet"
-            what="No entry in this session matches our filter."
-            action="Entries with reasoning appear here when the reasoning filter is on; clear it to read the whole session."
-            onWiden={() => setReasoningOnly(false)}
-            widenLabel="Show every entry"
-          />
-        ) : (
-          <EmptyState
-            what="This session's prompts, replies, reasoning and tool calls will appear here."
-            action="Nothing from it has been ingested yet; a running session's lines land here within a minute."
-            link={{ href: `/projects/${project}`, label: 'Back to our project' }}
-          />
-        ))}
-        {loading && (
-          <div className="text-center py-4 text-[var(--color-muted)] text-base">
-            Loading session data…
-          </div>
-        )}
-      </div>
+      <SessionHeader
+        project={project}
+        sessionId={sessionId}
+        harness={harness}
+        projectPath={projectData?.originalPath}
+        matchingTmux={matchingTmux}
+        entryCount={filteredEntries.length}
+        loading={loading}
+        reasoningStats={reasoningStats}
+        chainData={chainData}
+        showThinking={showThinking}
+        setShowThinking={setShowThinking}
+        reasoningOnly={reasoningOnly}
+        setReasoningOnly={setReasoningOnly}
+        showTools={showTools}
+        setShowTools={setShowTools}
+        prettyShell={prettyShell}
+        setPrettyShell={setPrettyShell}
+        autoScroll={autoScroll}
+        setAutoScroll={setAutoScroll}
+        onScrollToBottom={scrollToBottom}
+      />
+      <SessionMessageList
+        scrollRef={scrollRef}
+        project={project}
+        entries={entries}
+        filteredEntries={filteredEntries}
+        loading={loading}
+        showThinking={showThinking}
+        showTools={showTools}
+        prettyShell={prettyShell}
+        onClearFilter={() => setReasoningOnly(false)}
+      />
     </div>
   );
 }

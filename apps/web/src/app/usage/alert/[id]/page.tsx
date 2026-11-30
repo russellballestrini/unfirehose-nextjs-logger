@@ -172,6 +172,432 @@ function RepoContext({ projectName }: { projectName: string }) {
   );
 }
 
+// --- Narrative Helpers ---
+
+function windowNarrative(minutes: number): string {
+  if (minutes <= 5) return `In a brief ${minutes}-minute burst`;
+  if (minutes <= 15) return `Over the course of ${minutes} minutes`;
+  return `Across a ${minutes}-minute window`;
+}
+
+function projectNarrative(projectBreakdown: any[], totalCostUsd: number): string | null {
+  const top = projectBreakdown[0];
+  if (!top) return null;
+  if (projectBreakdown.length === 1) {
+    return `the ${top.display_name} project consumed ${formatCost(totalCostUsd)} in equivalent API cost`;
+  }
+  return `${projectBreakdown.length} projects consumed a combined ${formatCost(totalCostUsd)} in equivalent API cost, with ${top.display_name} accounting for ${top.pct_of_total.toFixed(0)}% of the spend`;
+}
+
+function cacheNarrative(hitRate: number): string | null {
+  if (hitRate > 50) return `Cache efficiency was strong at ${hitRate}%, keeping input costs in check`;
+  if (hitRate > 0) return `Cache hit rate was a modest ${hitRate}%`;
+  return null;
+}
+
+function reasoningNarrative(count: number, readable: number, sealed: number, chars: number): string | null {
+  if (count === 0) return null;
+  if (readable > 0 && sealed > 0) {
+    return `The model produced ${count} reasoning blocks — ${readable} readable (${chars.toLocaleString()} chars) and ${sealed} sealed by Anthropic`;
+  }
+  if (sealed > 0) {
+    return `The model produced ${count} reasoning blocks, all sealed by Anthropic (claude-opus-4-7 ships signed proofs without readable text)`;
+  }
+  return `The model produced ${count} reasoning stream${count > 1 ? 's' : ''} totalling ${chars.toLocaleString()} characters of internal reasoning`;
+}
+
+function buildAlertNarrative(
+  win: any,
+  projectBreakdown: any[],
+  modelBreakdown: any[],
+  reasoningCount: number,
+  readableReasoning: number,
+  sealedReasoning: number,
+  totals: any,
+  stats: any,
+): string {
+  const topModel = modelBreakdown[0];
+  const parts = [
+    windowNarrative(win.duration_minutes),
+    projectNarrative(projectBreakdown, totals.total_cost_usd),
+    topModel ? `${topModel.model ?? 'an unknown model'} bore the lion's share at ${formatCost(topModel.cost_usd)}` : null,
+    cacheNarrative(stats.cache_hit_rate),
+    reasoningNarrative(reasoningCount, readableReasoning, sealedReasoning, stats.reasoning_chars ?? 0),
+  ].filter((p): p is string => Boolean(p));
+  return `${parts.join('. ')}.`;
+}
+
+function splitCostSub(split: Record<string, number> | undefined, key: string): string | undefined {
+  return split ? formatCost(split[key] ?? 0) : undefined;
+}
+
+// --- Report Sections ---
+
+function AlertHeader({
+  alert,
+  ratio,
+  windowMinutes,
+  onAcknowledge,
+}: {
+  alert: any;
+  ratio: string;
+  windowMinutes: number;
+  onAcknowledge: () => void;
+}) {
+  return (
+    <div className={`rounded p-5 space-y-3 border ${alert.acknowledged ? 'bg-[var(--color-surface)] border-[var(--color-border)]' : 'bg-red-950/30 border-[var(--color-error)]'}`}>
+      <div className="flex items-center justify-between">
+        <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.2em] font-bold">
+          Alert Investigation Report
+        </div>
+        {alert.acknowledged ? (
+          <span className="text-base text-[var(--color-accent)] bg-[var(--color-surface-hover)] px-2 py-0.5 rounded uppercase">Acknowledged</span>
+        ) : (
+          <button
+            onClick={onAcknowledge}
+            className="text-base px-3 py-1 bg-[var(--color-error)] text-white rounded font-bold hover:opacity-90 transition-opacity"
+          >
+            Acknowledge
+          </button>
+        )}
+      </div>
+      <div className="text-lg font-bold">
+        #{alert.id}{' '}
+        <span className="text-[var(--color-muted)] font-normal text-base">{formatTimestamp(alert.triggered_at)}</span>
+      </div>
+      <div className="flex items-center gap-4 text-base flex-wrap">
+        <span className="bg-[var(--color-error)] text-white px-2 py-0.5 rounded text-base font-bold uppercase">
+          {alert.metric.replace(/_/g, ' ')}
+        </span>
+        <span>
+          <span className="text-[var(--color-muted)]">threshold</span>{' '}
+          <span className="font-bold">{formatTokens(alert.threshold_value)}</span>
+        </span>
+        <span>
+          <span className="text-[var(--color-muted)]">actual</span>{' '}
+          <span className="font-bold text-[var(--color-error)]">{formatTokens(alert.actual_value)}</span>
+        </span>
+        <span className="text-[var(--color-error)] font-bold text-lg">{ratio}x</span>
+        <span className="bg-[var(--color-surface-hover)] text-[var(--color-muted)] px-2 py-0.5 rounded text-base">
+          {windowMinutes}min window
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ExecutiveSummary({
+  totals,
+  stats,
+  sessionCount,
+  narrative,
+}: {
+  totals: any;
+  stats: any;
+  sessionCount: number;
+  narrative: string;
+}) {
+  const split = totals.cost_split_usd;
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        A &mdash; Executive Summary
+      </div>
+
+      {/* Stat cards grid */}
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
+        <StatCard label="Total Cost" value={formatCost(totals.total_cost_usd)} sub={`${formatCost(stats.cost_per_minute)}/min`} tone="warn" />
+        <StatCard label="Total Tokens" value={formatTokens(totals.total_tokens)} sub={`${formatTokens(stats.tokens_per_minute)}/min`} />
+        <StatCard label="Messages" value={totals.messages.toLocaleString()} sub={`${sessionCount} sessions`} />
+        <StatCard label="Output Share" value={`${stats.output_share_pct}%`} sub={`${formatTokens(totals.output_tokens)} of ${formatTokens(totals.total_tokens)}`} />
+        <StatCard label="Cache Hit Rate" value={`${stats.cache_hit_rate}%`} sub={`${formatTokens(totals.cache_read_tokens)} cached`} />
+      </div>
+
+      {/* Second row */}
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
+        {/* Costs come from totals.cost_split_usd, priced per model by the API. */}
+        <StatCard label="Input Tokens" value={formatTokens(totals.input_tokens)} sub={splitCostSub(split, 'input')} />
+        <StatCard label="Output Tokens" value={formatTokens(totals.output_tokens)} sub={splitCostSub(split, 'output')} tone={stats.output_share_pct > 40 ? 'warn' : 'default'} />
+        <StatCard label="Cache Read" value={formatTokens(totals.cache_read_tokens)} sub={splitCostSub(split, 'cache_read')} />
+        <StatCard label="Cache Write" value={formatTokens(totals.cache_creation_tokens)} sub={splitCostSub(split, 'cache_write')} />
+        <StatCard label="I/O Ratio" value={`${stats.input_output_ratio}:1`} sub={`${stats.unique_models} model${stats.unique_models !== 1 ? 's' : ''}`} />
+      </div>
+
+      {/* Narrative */}
+      <div className="text-base leading-relaxed text-[var(--color-foreground)] border-l-2 border-[var(--color-accent)] pl-4 italic">
+        {narrative}
+      </div>
+    </div>
+  );
+}
+
+function AlertTimelineSection({ timeline }: { timeline: any[] | undefined }) {
+  if (!timeline || timeline.length <= 1) return null;
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        Token Burn &mdash; Minute by Minute
+      </div>
+      <UPlotTimeChart
+        data={timeline.map((t: any) => ({
+          ...t,
+          tsMs: new Date(String(t.minute).length <= 10 ? t.minute + 'T00:00Z' : t.minute + 'Z').getTime(),
+        }))}
+        height={200}
+        syncKey="alert-burn"
+        domain={null}
+        yMin={0}
+        series={[
+          { key: 'input_tokens', label: 'Input', stroke: '#60a5fa', fill: 'rgba(96,165,250,0.15)' },
+          { key: 'output_tokens', label: 'Output', stroke: '#a78bfa', fill: 'rgba(167,139,250,0.15)' },
+          { key: 'cache_read_tokens', label: 'Cache Read', stroke: '#10b981', fill: 'rgba(16,185,129,0.10)' },
+        ]}
+      />
+    </div>
+  );
+}
+
+function ProjectCostSection({ projectBreakdown }: { projectBreakdown: any[] }) {
+  if (projectBreakdown.length === 0) return null;
+  const projectPie = projectBreakdown
+    .filter((p: any) => p.cost_usd > 0)
+    .map((p: any) => ({ name: p.display_name, value: p.cost_usd }));
+
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        B &mdash; Cost by Project
+      </div>
+
+      <div className="flex gap-6 items-start">
+        <div className="flex-1 overflow-x-auto">
+          <table className="w-full text-base">
+            <thead>
+              <tr className="text-left text-[var(--color-muted)] border-b border-[var(--color-border)]">
+                <th className="pb-2">Project</th>
+                <th className="pb-2 text-right">Input</th>
+                <th className="pb-2 text-right">Output</th>
+                <th className="pb-2 text-right">Cache</th>
+                <th className="pb-2 text-right">Msgs</th>
+                <th className="pb-2 text-right">Cost</th>
+                <th className="pb-2 text-right">Share</th>
+              </tr>
+            </thead>
+            <tbody>
+              {projectBreakdown.map((p: any, i: number) => (
+                <tr key={p.name} className={`border-b border-[var(--color-border)] ${i === 0 ? 'bg-[var(--color-background)]' : ''}`}>
+                  <td className="py-2 font-bold">
+                    <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} />
+                    {p.display_name}
+                  </td>
+                  <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.input_tokens)}</td>
+                  <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.output_tokens)}</td>
+                  <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.cache_read_tokens + p.cache_creation_tokens)}</td>
+                  <td className="py-2 text-right text-[var(--color-muted)]">{p.message_count}</td>
+                  <td className="py-2 text-right font-bold text-[var(--color-error)]">{formatCost(p.cost_usd)}</td>
+                  <td className="py-2 text-right whitespace-nowrap">
+                    {p.pct_of_total.toFixed(1)}%
+                    <ProgressBar value={p.pct_of_total} max={100} color={PIE_COLORS[i % PIE_COLORS.length]} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {projectPie.length > 1 && (
+          <div className="shrink-0 w-44">
+            <Donut data={projectPie.map((d: any, i: number) => ({ ...d, color: PIE_COLORS[i % PIE_COLORS.length] }))} format={formatCost} height={160} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ModelCostSection({ modelBreakdown }: { modelBreakdown: any[] }) {
+  if (modelBreakdown.length === 0) return null;
+  const modelPie = modelBreakdown
+    .filter((m: any) => m.cost_usd > 0)
+    .map((m: any) => ({ name: m.model ?? 'unknown', value: m.cost_usd }));
+
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        C &mdash; Cost by Model
+      </div>
+
+      <div className="flex gap-6 items-start">
+        <div className="flex-1 overflow-x-auto">
+          <table className="w-full text-base">
+            <thead>
+              <tr className="text-left text-[var(--color-muted)] border-b border-[var(--color-border)]">
+                <th className="pb-2">Model</th>
+                <th className="pb-2 text-right">Messages</th>
+                <th className="pb-2 text-right">Input</th>
+                <th className="pb-2 text-right">Output</th>
+                <th className="pb-2 text-right">Cache</th>
+                <th className="pb-2 text-right">Cost</th>
+                <th className="pb-2 text-right">$/msg</th>
+              </tr>
+            </thead>
+            <tbody>
+              {modelBreakdown.map((m: any, i: number) => {
+                const costPerMsg = m.message_count > 0 ? m.cost_usd / m.message_count : 0;
+                return (
+                  <tr key={i} className="border-b border-[var(--color-border)]">
+                    <td className="py-2 font-mono font-bold">
+                      <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} />
+                      {m.model ?? 'unknown'}
+                    </td>
+                    <td className="py-2 text-right text-[var(--color-muted)]">{m.message_count}</td>
+                    <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.input_tokens)}</td>
+                    <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.output_tokens)}</td>
+                    <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.cache_read_tokens + m.cache_creation_tokens)}</td>
+                    <td className="py-2 text-right font-bold text-[var(--color-error)]">{formatCost(m.cost_usd)}</td>
+                    <td className="py-2 text-right text-[var(--color-muted)]">{formatCost(costPerMsg)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {modelPie.length > 1 && (
+          <div className="shrink-0 w-44">
+            <Donut data={modelPie.map((d: any, i: number) => ({ ...d, color: PIE_COLORS[i % PIE_COLORS.length] }))} format={formatCost} height={160} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ActiveSessionsSection({ activeSessions }: { activeSessions: any[] }) {
+  if (activeSessions.length === 0) return null;
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        D &mdash; Active Sessions ({activeSessions.length})
+      </div>
+      <div className="space-y-1">
+        {activeSessions.map((s: any) => (
+          <div key={s.session_uuid} className="flex items-center gap-3 text-base py-2 px-2 rounded hover:bg-[var(--color-surface-hover)] border-b border-[var(--color-border)] last:border-0">
+            <span className="font-bold w-36 break-words">{s.display_name}</span>
+            {s.git_branch && (
+              <span className="bg-[var(--color-surface-hover)] text-[var(--color-accent)] px-1.5 py-0.5 rounded font-mono text-base shrink-0">
+                {s.git_branch}
+              </span>
+            )}
+            <span className="text-[var(--color-muted)] break-words">
+              {s.first_prompt || 'no initial prompt'}
+            </span>
+            <span className="text-[var(--color-muted)] shrink-0">{s.message_count} msgs</span>
+            <span className="font-bold shrink-0">{formatTokens(s.input_tokens + s.output_tokens)}</span>
+            <Link
+              href={`/projects/${encodeURIComponent(s.project_name)}/${s.session_uuid}`}
+              className="text-[var(--color-accent)] hover:underline shrink-0"
+            >
+              inspect &rarr;
+            </Link>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RepoContextSection({ activeSessions }: { activeSessions: any[] }) {
+  const uniqueProjects = [...new Set(activeSessions.map((s: any) => s.project_name))] as string[];
+  if (uniqueProjects.length === 0) return null;
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        E &mdash; Repository Context
+      </div>
+      {uniqueProjects.map((proj: string) => {
+        const displayName = activeSessions.find((s: any) => s.project_name === proj)?.display_name ?? proj;
+        return (
+          <div key={proj} className="border-l-2 border-[var(--color-accent)] pl-4 space-y-2">
+            <div className="text-base font-bold">{displayName}</div>
+            <RepoContext projectName={proj} />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function UserPromptsSection({ userPrompts }: { userPrompts: any[] | undefined }) {
+  if (!userPrompts || userPrompts.length === 0) return null;
+  return (
+    <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
+      <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+        F &mdash; What the Human Asked ({userPrompts.length} prompts)
+      </div>
+      <div className="space-y-2">
+        {userPrompts.map((p: any, i: number) => (
+          <div key={i} className="border-l-2 border-[var(--color-user)] pl-3 py-1">
+            <div className="flex items-center gap-2 text-base text-[var(--color-muted)]">
+              <span>{formatTimestamp(p.timestamp)}</span>
+              <span className="text-[var(--color-user)] font-bold">{p.display_name}</span>
+            </div>
+            <div className="text-base text-[var(--color-foreground)] mt-0.5">
+              {p.prompt}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ReasoningStreamsSection({
+  reasoningBlocks,
+  readableReasoning,
+  sealedReasoning,
+  reasoningChars,
+  expandAll,
+  onToggleExpand,
+}: {
+  reasoningBlocks: any[] | undefined;
+  readableReasoning: number;
+  sealedReasoning: number;
+  reasoningChars: number;
+  expandAll: boolean;
+  onToggleExpand: () => void;
+}) {
+  if (!reasoningBlocks || reasoningBlocks.length === 0) return null;
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
+          G &mdash; Reasoning Streams
+          <span className="normal-case tracking-normal font-normal ml-2">
+            {reasoningBlocks.length} blocks
+            {readableReasoning > 0 && `, ${reasoningChars.toLocaleString()} readable chars`}
+            {sealedReasoning > 0 && `, ${sealedReasoning} sealed by Anthropic`}
+          </span>
+        </div>
+        <button
+          onClick={onToggleExpand}
+          className="text-base text-[var(--color-accent)] hover:underline"
+        >
+          {expandAll ? 'Collapse All' : 'Expand All'}
+        </button>
+      </div>
+      <div className="text-base text-[var(--color-muted)] italic">
+        Latest first. Sealed blocks (claude-opus-4-7) are signed proofs without readable text.
+      </div>
+      <div className="space-y-2">
+        {reasoningBlocks.map((b: any, i: number) => (
+          <ThinkingBlock key={i} block={b} forceExpand={expandAll} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // --- Main Page ---
 
 export default function AlertDetailPage() {
@@ -196,7 +622,6 @@ export default function AlertDetailPage() {
       </div>
     );
   }
-
   if (data.secret) return <SecretAlertDetail alert={data.alert} secret={data.secret} words={data.words} />;
 
   const {
@@ -204,22 +629,9 @@ export default function AlertDetailPage() {
     activeSessions, reasoningBlocks, timeline, userPrompts, totals, stats,
   } = data;
   const sealedReasoning = stats?.sealed_reasoning_blocks ?? 0;
-  const readableReasoning = (reasoningBlocks?.length ?? 0) - sealedReasoning;
-
+  const reasoningCount = reasoningBlocks?.length ?? 0;
+  const readableReasoning = reasoningCount - sealedReasoning;
   const ratio = stats ? (alert.actual_value / alert.threshold_value).toFixed(2) : '?';
-
-  // Unique projects for repo context
-  const uniqueProjects = [...new Set(activeSessions.map((s: any) => s.project_name))] as string[];
-
-  // Pie data for project cost share
-  const projectPie = projectBreakdown
-    .filter((p: any) => p.cost_usd > 0)
-    .map((p: any) => ({ name: p.display_name, value: p.cost_usd }));
-
-  // Pie data for model cost share
-  const modelPie = modelBreakdown
-    .filter((m: any) => m.cost_usd > 0)
-    .map((m: any) => ({ name: m.model ?? 'unknown', value: m.cost_usd }));
 
   const acknowledge = async () => {
     await fetch('/api/alerts', {
@@ -230,48 +642,9 @@ export default function AlertDetailPage() {
     window.location.reload();
   };
 
-  // Narrative builder
-  const topProject = projectBreakdown[0];
-  const topModel = modelBreakdown[0];
-  const narrativeParts: string[] = [];
-
-  if (win.duration_minutes <= 5) {
-    narrativeParts.push(`In a brief ${win.duration_minutes}-minute burst`);
-  } else if (win.duration_minutes <= 15) {
-    narrativeParts.push(`Over the course of ${win.duration_minutes} minutes`);
-  } else {
-    narrativeParts.push(`Across a ${win.duration_minutes}-minute window`);
-  }
-
-  if (topProject) {
-    if (projectBreakdown.length === 1) {
-      narrativeParts.push(`the ${topProject.display_name} project consumed ${formatCost(totals.total_cost_usd)} in equivalent API cost`);
-    } else {
-      narrativeParts.push(`${projectBreakdown.length} projects consumed a combined ${formatCost(totals.total_cost_usd)} in equivalent API cost, with ${topProject.display_name} accounting for ${topProject.pct_of_total.toFixed(0)}% of the spend`);
-    }
-  }
-
-  if (topModel) {
-    narrativeParts.push(`${topModel.model ?? 'an unknown model'} bore the lion's share at ${formatCost(topModel.cost_usd)}`);
-  }
-
-  if (stats.cache_hit_rate > 50) {
-    narrativeParts.push(`Cache efficiency was strong at ${stats.cache_hit_rate}%, keeping input costs in check`);
-  } else if (stats.cache_hit_rate > 0) {
-    narrativeParts.push(`Cache hit rate was a modest ${stats.cache_hit_rate}%`);
-  }
-
-  if (reasoningBlocks && reasoningBlocks.length > 0) {
-    if (readableReasoning > 0 && sealedReasoning > 0) {
-      narrativeParts.push(`The model produced ${reasoningBlocks.length} reasoning blocks — ${readableReasoning} readable (${(stats.reasoning_chars ?? 0).toLocaleString()} chars) and ${sealedReasoning} sealed by Anthropic`);
-    } else if (sealedReasoning > 0) {
-      narrativeParts.push(`The model produced ${reasoningBlocks.length} reasoning blocks, all sealed by Anthropic (claude-opus-4-7 ships signed proofs without readable text)`);
-    } else {
-      narrativeParts.push(`The model produced ${reasoningBlocks.length} reasoning stream${reasoningBlocks.length > 1 ? 's' : ''} totalling ${(stats.reasoning_chars ?? 0).toLocaleString()} characters of internal reasoning`);
-    }
-  }
-
-  const narrative = narrativeParts.join('. ') + '.';
+  const narrative = buildAlertNarrative(
+    win, projectBreakdown, modelBreakdown, reasoningCount, readableReasoning, sealedReasoning, totals, stats,
+  );
 
   return (
     <div className="space-y-6 max-w-6xl">
@@ -300,310 +673,22 @@ export default function AlertDetailPage() {
         <span className="text-base text-[var(--color-muted)]">Alert #{alert.id}</span>
       </div>
 
-      {/* ===== HEADER ===== */}
-      <div className={`rounded p-5 space-y-3 border ${alert.acknowledged ? 'bg-[var(--color-surface)] border-[var(--color-border)]' : 'bg-red-950/30 border-[var(--color-error)]'}`}>
-        <div className="flex items-center justify-between">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.2em] font-bold">
-            Alert Investigation Report
-          </div>
-          {alert.acknowledged ? (
-            <span className="text-base text-[var(--color-accent)] bg-[var(--color-surface-hover)] px-2 py-0.5 rounded uppercase">Acknowledged</span>
-          ) : (
-            <button
-              onClick={acknowledge}
-              className="text-base px-3 py-1 bg-[var(--color-error)] text-white rounded font-bold hover:opacity-90 transition-opacity"
-            >
-              Acknowledge
-            </button>
-          )}
-        </div>
-        <div className="text-lg font-bold">
-          #{alert.id}{' '}
-          <span className="text-[var(--color-muted)] font-normal text-base">{formatTimestamp(alert.triggered_at)}</span>
-        </div>
-        <div className="flex items-center gap-4 text-base flex-wrap">
-          <span className="bg-[var(--color-error)] text-white px-2 py-0.5 rounded text-base font-bold uppercase">
-            {alert.metric.replace(/_/g, ' ')}
-          </span>
-          <span>
-            <span className="text-[var(--color-muted)]">threshold</span>{' '}
-            <span className="font-bold">{formatTokens(alert.threshold_value)}</span>
-          </span>
-          <span>
-            <span className="text-[var(--color-muted)]">actual</span>{' '}
-            <span className="font-bold text-[var(--color-error)]">{formatTokens(alert.actual_value)}</span>
-          </span>
-          <span className="text-[var(--color-error)] font-bold text-lg">{ratio}x</span>
-          <span className="bg-[var(--color-surface-hover)] text-[var(--color-muted)] px-2 py-0.5 rounded text-base">
-            {win.duration_minutes}min window
-          </span>
-        </div>
-      </div>
-
-      {/* ===== A. EXECUTIVE SUMMARY ===== */}
-      <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
-        <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-          A &mdash; Executive Summary
-        </div>
-
-        {/* Stat cards grid */}
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
-          <StatCard label="Total Cost" value={formatCost(totals.total_cost_usd)} sub={`${formatCost(stats.cost_per_minute)}/min`} tone="warn" />
-          <StatCard label="Total Tokens" value={formatTokens(totals.total_tokens)} sub={`${formatTokens(stats.tokens_per_minute)}/min`} />
-          <StatCard label="Messages" value={totals.messages.toLocaleString()} sub={`${activeSessions.length} sessions`} />
-          <StatCard label="Output Share" value={`${stats.output_share_pct}%`} sub={`${formatTokens(totals.output_tokens)} of ${formatTokens(totals.total_tokens)}`} />
-          <StatCard label="Cache Hit Rate" value={`${stats.cache_hit_rate}%`} sub={`${formatTokens(totals.cache_read_tokens)} cached`} />
-        </div>
-
-        {/* Second row */}
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
-          {/* Costs come from totals.cost_split_usd, priced per model by the API.
-              These used to be Opus rates multiplied inline here, so this panel
-              disagreed with every other page for anything not running on Opus. */}
-          <StatCard label="Input Tokens" value={formatTokens(totals.input_tokens)} sub={totals.cost_split_usd ? formatCost(totals.cost_split_usd.input ?? 0) : undefined} />
-          <StatCard label="Output Tokens" value={formatTokens(totals.output_tokens)} sub={totals.cost_split_usd ? formatCost(totals.cost_split_usd.output ?? 0) : undefined} tone={stats.output_share_pct > 40 ? 'warn' : 'default'} />
-          <StatCard label="Cache Read" value={formatTokens(totals.cache_read_tokens)} sub={totals.cost_split_usd ? formatCost(totals.cost_split_usd.cache_read ?? 0) : undefined} />
-          <StatCard label="Cache Write" value={formatTokens(totals.cache_creation_tokens)} sub={totals.cost_split_usd ? formatCost(totals.cost_split_usd.cache_write ?? 0) : undefined} />
-          <StatCard label="I/O Ratio" value={`${stats.input_output_ratio}:1`} sub={`${stats.unique_models} model${stats.unique_models !== 1 ? 's' : ''}`} />
-        </div>
-
-        {/* Narrative */}
-        <div className="text-base leading-relaxed text-[var(--color-foreground)] border-l-2 border-[var(--color-accent)] pl-4 italic">
-          {narrative}
-        </div>
-      </div>
-
-      {/* ===== TIMELINE CHART ===== */}
-      {timeline && timeline.length > 1 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            Token Burn &mdash; Minute by Minute
-          </div>
-          <UPlotTimeChart
-            data={timeline.map((t: any) => ({
-              ...t,
-              tsMs: new Date(String(t.minute).length <= 10 ? t.minute + 'T00:00Z' : t.minute + 'Z').getTime(),
-            }))}
-            height={200}
-            syncKey="alert-burn"
-            domain={null}
-            yMin={0}
-            series={[
-              { key: 'input_tokens', label: 'Input', stroke: '#60a5fa', fill: 'rgba(96,165,250,0.15)' },
-              { key: 'output_tokens', label: 'Output', stroke: '#a78bfa', fill: 'rgba(167,139,250,0.15)' },
-              { key: 'cache_read_tokens', label: 'Cache Read', stroke: '#10b981', fill: 'rgba(16,185,129,0.10)' },
-            ]}
-          />
-        </div>
-      )}
-
-      {/* ===== B. COST BY PROJECT ===== */}
-      {projectBreakdown.length > 0 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            B &mdash; Cost by Project
-          </div>
-
-          <div className="flex gap-6 items-start">
-            {/* Table */}
-            <div className="flex-1 overflow-x-auto">
-              <table className="w-full text-base">
-                <thead>
-                  <tr className="text-left text-[var(--color-muted)] border-b border-[var(--color-border)]">
-                    <th className="pb-2">Project</th>
-                    <th className="pb-2 text-right">Input</th>
-                    <th className="pb-2 text-right">Output</th>
-                    <th className="pb-2 text-right">Cache</th>
-                    <th className="pb-2 text-right">Msgs</th>
-                    <th className="pb-2 text-right">Cost</th>
-                    <th className="pb-2 text-right">Share</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {projectBreakdown.map((p: any, i: number) => (
-                    <tr key={p.name} className={`border-b border-[var(--color-border)] ${i === 0 ? 'bg-[var(--color-background)]' : ''}`}>
-                      <td className="py-2 font-bold">
-                        <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} />
-                        {p.display_name}
-                      </td>
-                      <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.input_tokens)}</td>
-                      <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.output_tokens)}</td>
-                      <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(p.cache_read_tokens + p.cache_creation_tokens)}</td>
-                      <td className="py-2 text-right text-[var(--color-muted)]">{p.message_count}</td>
-                      <td className="py-2 text-right font-bold text-[var(--color-error)]">{formatCost(p.cost_usd)}</td>
-                      <td className="py-2 text-right whitespace-nowrap">
-                        {p.pct_of_total.toFixed(1)}%
-                        <ProgressBar value={p.pct_of_total} max={100} color={PIE_COLORS[i % PIE_COLORS.length]} />
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Donut */}
-            {projectPie.length > 1 && (
-              <div className="shrink-0 w-44">
-                <Donut data={projectPie.map((d: any, i: number) => ({ ...d, color: PIE_COLORS[i % PIE_COLORS.length] }))} format={formatCost} height={160} />
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ===== C. COST BY MODEL ===== */}
-      {modelBreakdown.length > 0 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            C &mdash; Cost by Model
-          </div>
-
-          <div className="flex gap-6 items-start">
-            <div className="flex-1 overflow-x-auto">
-              <table className="w-full text-base">
-                <thead>
-                  <tr className="text-left text-[var(--color-muted)] border-b border-[var(--color-border)]">
-                    <th className="pb-2">Model</th>
-                    <th className="pb-2 text-right">Messages</th>
-                    <th className="pb-2 text-right">Input</th>
-                    <th className="pb-2 text-right">Output</th>
-                    <th className="pb-2 text-right">Cache</th>
-                    <th className="pb-2 text-right">Cost</th>
-                    <th className="pb-2 text-right">$/msg</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {modelBreakdown.map((m: any, i: number) => {
-                    const costPerMsg = m.message_count > 0 ? m.cost_usd / m.message_count : 0;
-                    return (
-                      <tr key={i} className="border-b border-[var(--color-border)]">
-                        <td className="py-2 font-mono font-bold">
-                          <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ background: PIE_COLORS[i % PIE_COLORS.length] }} />
-                          {m.model ?? 'unknown'}
-                        </td>
-                        <td className="py-2 text-right text-[var(--color-muted)]">{m.message_count}</td>
-                        <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.input_tokens)}</td>
-                        <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.output_tokens)}</td>
-                        <td className="py-2 text-right text-[var(--color-muted)]">{formatTokens(m.cache_read_tokens + m.cache_creation_tokens)}</td>
-                        <td className="py-2 text-right font-bold text-[var(--color-error)]">{formatCost(m.cost_usd)}</td>
-                        <td className="py-2 text-right text-[var(--color-muted)]">{formatCost(costPerMsg)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {modelPie.length > 1 && (
-              <div className="shrink-0 w-44">
-                <Donut data={modelPie.map((d: any, i: number) => ({ ...d, color: PIE_COLORS[i % PIE_COLORS.length] }))} format={formatCost} height={160} />
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ===== D. ACTIVE SESSIONS ===== */}
-      {activeSessions.length > 0 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            D &mdash; Active Sessions ({activeSessions.length})
-          </div>
-          <div className="space-y-1">
-            {activeSessions.map((s: any) => (
-              <div key={s.session_uuid} className="flex items-center gap-3 text-base py-2 px-2 rounded hover:bg-[var(--color-surface-hover)] border-b border-[var(--color-border)] last:border-0">
-                <span className="font-bold w-36 break-words">{s.display_name}</span>
-                {s.git_branch && (
-                  <span className="bg-[var(--color-surface-hover)] text-[var(--color-accent)] px-1.5 py-0.5 rounded font-mono text-base shrink-0">
-                    {s.git_branch}
-                  </span>
-                )}
-                <span className="text-[var(--color-muted)] break-words">
-                  {s.first_prompt || 'no initial prompt'}
-                </span>
-                <span className="text-[var(--color-muted)] shrink-0">{s.message_count} msgs</span>
-                <span className="font-bold shrink-0">{formatTokens(s.input_tokens + s.output_tokens)}</span>
-                <Link
-                  href={`/projects/${encodeURIComponent(s.project_name)}/${s.session_uuid}`}
-                  className="text-[var(--color-accent)] hover:underline shrink-0"
-                >
-                  inspect &rarr;
-                </Link>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ===== E. REPOSITORY CONTEXT ===== */}
-      {uniqueProjects.length > 0 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-4">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            E &mdash; Repository Context
-          </div>
-          {uniqueProjects.map((proj: string) => {
-            const displayName = activeSessions.find((s: any) => s.project_name === proj)?.display_name ?? proj;
-            return (
-              <div key={proj} className="border-l-2 border-[var(--color-accent)] pl-4 space-y-2">
-                <div className="text-base font-bold">{displayName}</div>
-                <RepoContext projectName={proj} />
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {/* ===== F. WHAT THE HUMAN ASKED ===== */}
-      {userPrompts && userPrompts.length > 0 && (
-        <div className="bg-[var(--color-surface)] border border-[var(--color-border)] rounded p-5 space-y-3">
-          <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-            F &mdash; What the Human Asked ({userPrompts.length} prompts)
-          </div>
-          <div className="space-y-2">
-            {userPrompts.map((p: any, i: number) => (
-              <div key={i} className="border-l-2 border-[var(--color-user)] pl-3 py-1">
-                <div className="flex items-center gap-2 text-base text-[var(--color-muted)]">
-                  <span>{formatTimestamp(p.timestamp)}</span>
-                  <span className="text-[var(--color-user)] font-bold">{p.display_name}</span>
-                </div>
-                <div className="text-base text-[var(--color-foreground)] mt-0.5">
-                  {p.prompt}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ===== G. REASONING STREAMS ===== */}
-      {reasoningBlocks && reasoningBlocks.length > 0 && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="text-base text-[var(--color-muted)] uppercase tracking-[0.15em] font-bold">
-              G &mdash; Reasoning Streams
-              <span className="normal-case tracking-normal font-normal ml-2">
-                {reasoningBlocks.length} blocks
-                {readableReasoning > 0 && `, ${(stats.reasoning_chars ?? 0).toLocaleString()} readable chars`}
-                {sealedReasoning > 0 && `, ${sealedReasoning} sealed by Anthropic`}
-              </span>
-            </div>
-            <button
-              onClick={() => setExpandAll(!expandAll)}
-              className="text-base text-[var(--color-accent)] hover:underline"
-            >
-              {expandAll ? 'Collapse All' : 'Expand All'}
-            </button>
-          </div>
-          <div className="text-base text-[var(--color-muted)] italic">
-            Latest first. Sealed blocks (claude-opus-4-7) are signed proofs without readable text.
-          </div>
-          <div className="space-y-2">
-            {reasoningBlocks.map((b: any, i: number) => (
-              <ThinkingBlock key={i} block={b} forceExpand={expandAll} />
-            ))}
-          </div>
-        </div>
-      )}
+      <AlertHeader alert={alert} ratio={ratio} windowMinutes={win.duration_minutes} onAcknowledge={acknowledge} />
+      <ExecutiveSummary totals={totals} stats={stats} sessionCount={activeSessions.length} narrative={narrative} />
+      <AlertTimelineSection timeline={timeline} />
+      <ProjectCostSection projectBreakdown={projectBreakdown} />
+      <ModelCostSection modelBreakdown={modelBreakdown} />
+      <ActiveSessionsSection activeSessions={activeSessions} />
+      <RepoContextSection activeSessions={activeSessions} />
+      <UserPromptsSection userPrompts={userPrompts} />
+      <ReasoningStreamsSection
+        reasoningBlocks={reasoningBlocks}
+        readableReasoning={readableReasoning}
+        sealedReasoning={sealedReasoning}
+        reasoningChars={stats.reasoning_chars ?? 0}
+        expandAll={expandAll}
+        onToggleExpand={() => setExpandAll(!expandAll)}
+      />
     </div>
   );
 }

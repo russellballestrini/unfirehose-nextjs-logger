@@ -626,6 +626,50 @@ export function foreignSources(): ForeignSource[] {
     .map((h) => ({ harness: h.id, format: h.format!, root: h.repoFile ? '' : HARNESS_ROOTS[h.id]() }));
 }
 
+function ingestFilesSafely(files: readonly string[], label: string, fn: (file: string) => void): void {
+  for (const f of files) {
+    try { fn(f); } catch (err) { console.error(`[ingest] ${label} ${f}:`, err); }
+  }
+}
+
+function ingestAiderRoots(db: Db, roots: readonly string[], counts: Counts, now: number): void {
+  for (const root of roots) {
+    const files = foreignSessionFiles('aider-history', root) ?? [];
+    ingestFilesSafely(files, 'aider', (f) => ingestAiderFile(db, f, counts, now));
+  }
+}
+
+type RootedIngestContext = {
+  db: Db;
+  root: string;
+  files: string[];
+  counts: Counts;
+  now: number;
+};
+
+const ROOTED_FOREIGN_INGESTORS: Partial<Record<HarnessFormat, (ctx: RootedIngestContext) => void>> = {
+  'codex-rollout': ({ db, files, counts }) => {
+    ingestFilesSafely(files, 'codex', (f) => ingestCodexFile(db, f, counts));
+  },
+  'gemini-chat': ({ db, root, files, counts, now }) => {
+    const cwdOf = geminiCwdResolver(db, root);
+    ingestFilesSafely(files, 'gemini', (f) => ingestGeminiFile(db, f, root, cwdOf, counts, now));
+  },
+  'continue-session': ({ db, root, files, counts, now }) => {
+    let created: Map<string, string> | null = null;
+    const lazy = () => (created ??= continueCreatedAt(root));
+    ingestFilesSafely(files, 'continue', (f) => ingestContinueFile(db, f, lazy, counts, now));
+  },
+  'agy-transcript': ({ db, root, files, counts, now }) => {
+    const summaries = agySummaries(root);
+    if (!summaries) return;
+    ingestFilesSafely(files, 'agy', (f) => ingestAgyFile(db, f, root, summaries, counts, now));
+  },
+  'proxy-events': ({ db, files, counts }) => {
+    ingestFilesSafely(files, 'proxy', (f) => ingestProxyFile(db, f, counts));
+  },
+};
+
 /**
  * One foreign source: every session file under its root that has something
  * new. Exported for the tests, which point it at a fixture root; production
@@ -636,49 +680,11 @@ export function ingestForeignSource(db: Db, source: ForeignSource, opts: { now?:
   const now = opts.now ?? Date.now();
   if (source.format === 'aider-history') {
     // No root of its own: one log per repository we already know.
-    for (const root of source.roots ?? knownProjectRoots(db)) {
-      for (const f of foreignSessionFiles(source.format, root) ?? []) {
-        try { ingestAiderFile(db, f, counts, now); } catch (err) { console.error(`[ingest] aider ${f}:`, err); }
-      }
-    }
+    ingestAiderRoots(db, source.roots ?? knownProjectRoots(db), counts, now);
     return counts;
   }
   if (!source.root || !existsSync(source.root)) return counts;
   const files = foreignSessionFiles(source.format, source.root) ?? [];
-  switch (source.format) {
-    case 'codex-rollout':
-      for (const f of files) {
-        try { ingestCodexFile(db, f, counts); } catch (err) { console.error(`[ingest] codex ${f}:`, err); }
-      }
-      break;
-    case 'gemini-chat': {
-      const cwdOf = geminiCwdResolver(db, source.root);
-      for (const f of files) {
-        try { ingestGeminiFile(db, f, source.root, cwdOf, counts, now); } catch (err) { console.error(`[ingest] gemini ${f}:`, err); }
-      }
-      break;
-    }
-    case 'continue-session': {
-      let created: Map<string, string> | null = null;
-      const lazy = () => (created ??= continueCreatedAt(source.root));
-      for (const f of files) {
-        try { ingestContinueFile(db, f, lazy, counts, now); } catch (err) { console.error(`[ingest] continue ${f}:`, err); }
-      }
-      break;
-    }
-    case 'agy-transcript': {
-      const summaries = agySummaries(source.root);
-      if (!summaries) break;
-      for (const f of files) {
-        try { ingestAgyFile(db, f, source.root, summaries, counts, now); } catch (err) { console.error(`[ingest] agy ${f}:`, err); }
-      }
-      break;
-    }
-    case 'proxy-events':
-      for (const f of files) {
-        try { ingestProxyFile(db, f, counts); } catch (err) { console.error(`[ingest] proxy ${f}:`, err); }
-      }
-      break;
-  }
+  ROOTED_FOREIGN_INGESTORS[source.format]?.({ db, root: source.root, files, counts, now });
   return counts;
 }

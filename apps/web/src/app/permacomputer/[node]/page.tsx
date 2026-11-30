@@ -30,59 +30,102 @@ type Tab = (typeof TABS)[number];
 import { OverviewTab, HarnessesTab, ProcessesTab, ContainersTab, BootstrapTab, SettingsTab } from './tabs';
 import type { Harness } from '@/lib/harnesses';
 
-export default function NodeDetailPage() {
-  const { node: nodeParam } = useParams<{ node: string }>();
-  const host = decodeURIComponent(nodeParam);
-  const [activeTab, setActiveTab] = useHashTab<Tab>(TABS, 'Overview');
+const NODE_TAB_COMPONENTS: Record<Tab, React.ComponentType<any>> = {
+  Overview: OverviewTab,
+  Harnesses: HarnessesTab,
+  Processes: ProcessesTab,
+  Containers: ContainersTab,
+  Bootstrap: BootstrapTab,
+  Settings: SettingsTab,
+};
 
-  const [range, setRange] = useTimeRange('node_chart_range', '24h');
-  const chartHours = (() => {
-    const mins = getTimeRangeMinutes(range);
-    return mins === 0 ? 720 : Math.max(1, Math.ceil(mins / 60));
-  })();
+interface NodeEnergySummary {
+  idleWatts: number | null;
+  standingMonthlyUSD: number | null;
+  attributedUSD: number;
+  unattributedUSD: number;
+}
 
-  // Live-chart cadence — when a chart is on screen we want smooth lines.
-  // Worker keeps a 15s headless baseline; this page bumps to 6s while the tab
-  // is active so the user-visible chart gets near-real-time samples.
-  // focusThrottleInterval matches refreshInterval so refocus events don't
-  // double-fire above the normal polling cadence.
-  const LIVE_MS = 6000;
-  const { data: mesh } = useSWR('/api/mesh', fetcher, {
-    refreshInterval: LIVE_MS,
-    focusThrottleInterval: LIVE_MS,
+interface NodePowerSummary {
+  systemWatts: number;
+  gpuWatts: number;
+  totalWatts: number;
+  kwhPerMonth: number;
+  elecPerMonth: number;
+  totalPerMonth: number;
+}
+
+function closestRangeForZoom(spanMs: number): string {
+  for (const opt of TIME_RANGE_OPTIONS) {
+    if (opt.ms > 0 && opt.ms >= spanMs) return opt.value;
+  }
+  return TIME_RANGE_OPTIONS[TIME_RANGE_OPTIONS.length - 2].value;
+}
+
+// Direct-DOM updaters. querySelectorAll finds every overlay across all 8
+// charts in one shot; transform/translateX is GPU-composited (no reflow).
+function updateCursors(xPx: number | null): void {
+  const els = document.querySelectorAll<HTMLElement>('[data-chart-cursor="node-detail"]');
+  if (xPx == null) {
+    els.forEach(el => { el.style.opacity = '0'; });
+    return;
+  }
+  els.forEach(el => {
+    el.style.transform = `translate3d(${xPx}px, 0, 0)`;
+    el.style.opacity = '1';
   });
-  const { data: sshConfig, mutate: mutateSsh } = useSWR('/api/ssh-config', fetcher, { revalidateOnFocus: false });
-  // What the mesh calls this machine — the URL carries the SSH HostName,
-  // which can differ from the alias the mesh probed under.
-  const meshHost = useMemo(
-    () => resolveMeshHostname(host, mesh?.nodes, sshConfig?.hosts),
-    [host, mesh, sshConfig],
-  );
-  const { data: meshHistory } = useSWR(
-    // One node's page needs one node's history. Unfiltered, this pulled the
-    // whole fleet's timeline every LIVE_MS and threw all but one host away.
-    `/api/mesh/history?hours=${chartHours}&hostname=${encodeURIComponent(meshHost)}`,
-    fetcher,
-    {
-      refreshInterval: LIVE_MS,
-      focusThrottleInterval: LIVE_MS,
-      keepPreviousData: true,
-    },
-  );
+}
 
-  const { data: probe, isLoading: probeLoading } = useSWR(
-    `/api/mesh/node?host=${encodeURIComponent(host)}`,
-    fetcher,
-    { refreshInterval: LIVE_MS, focusThrottleInterval: LIVE_MS },
-  );
-  const { data: settings } = useSWR('/api/settings', fetcher, { revalidateOnFocus: false });
+function updateDragRects(aPx: number | null, bPx: number | null): void {
+  const els = document.querySelectorAll<HTMLElement>('[data-chart-drag="node-detail"]');
+  if (aPx == null || bPx == null) {
+    els.forEach(el => { el.style.opacity = '0'; });
+    return;
+  }
+  const lo = Math.min(aPx, bPx);
+  const w = Math.abs(bPx - aPx);
+  els.forEach(el => {
+    el.style.transform = `translate3d(${lo}px, 0, 0)`;
+    el.style.width = `${w}px`;
+    el.style.opacity = '1';
+  });
+}
 
-  // Per-node tunables
+function computeNodePower(
+  node: any,
+  kwhRate: number,
+  ispCost: number,
+  diskOverride: number | undefined,
+  wattsOverride: number | undefined,
+): NodePowerSummary {
+  let systemWatts = wattsOverride || node?.powerWatts || 0;
+  if (!wattsOverride && diskOverride !== undefined && node) {
+    const extraDisks = Math.max(0, diskOverride - (node.spinningDisks ?? 0));
+    systemWatts += extraDisks * 8;
+  }
+  const gpuWatts = node?.gpuPowerWatts ?? 0;
+  const totalWatts = systemWatts + gpuWatts;
+  const kwhPerMonth = (totalWatts * 24 * 30) / 1000;
+  const elecPerMonth = kwhPerMonth * kwhRate;
+  return { systemWatts, gpuWatts, totalWatts, kwhPerMonth, elecPerMonth, totalPerMonth: elecPerMonth + ispCost };
+}
+
+function formatHarnessCounts(node: any): string {
+  const counts: Record<string, number> = node.harnessCounts ?? {};
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (total > 0) {
+    return Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+  }
+  return `${node.claudeProcesses ?? 0} claudes`;
+}
+
+function useNodeTunables(settings: Record<string, string> | undefined, host: string) {
   const [kwhRate, setKwhRate] = useState(DEFAULT_KWH_RATE);
   const [ispCost, setIspCost] = useState(0);
   const [diskOverride, setDiskOverride] = useState<number | undefined>();
   const [wattsOverride, setWattsOverride] = useState<number | undefined>();
 
+  /* eslint-disable react-hooks/set-state-in-effect -- hydrate per-node tunables from SWR settings */
   useEffect(() => {
     if (!settings) return;
     const r = settings[`electricity_rate_${host}`];
@@ -91,22 +134,19 @@ export default function NodeDetailPage() {
     const w = settings[`watts_override_${host}`];
     if (r) setKwhRate(parseFloat(r) || DEFAULT_KWH_RATE);
     if (i) setIspCost(parseFloat(i) || 0);
-    if (d) setDiskOverride(parseInt(d) || undefined);
-    if (w) setWattsOverride(parseFloat(w) || undefined);
+    if (d) setDiskOverride(parseInt(d) || 0);
+    if (w) setWattsOverride(parseFloat(w) || 0);
   }, [settings, host]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
-  // Determine the SSH host to use for booting (localhost if this is the local machine)
-  const isLocal = mesh?.localHostname === host || host === 'localhost';
-  const bootHost = isLocal ? 'localhost' : host;
+  return { kwhRate, setKwhRate, ispCost, setIspCost, diskOverride, setDiskOverride, wattsOverride, setWattsOverride };
+}
 
-  const { data: tmuxData } = useSWR(
-    activeTab === 'Harnesses'
-      ? `/api/tmux/stream${!isLocal ? `?host=${encodeURIComponent(host)}` : ''}`
-      : null,
-    fetcher,
-    { refreshInterval: 5000 },
-  );
-
+function useChartSyncZoom(
+  range: string,
+  setRange: (r: string) => void,
+  chartDataRef: React.MutableRefObject<any[]>,
+) {
   // Click-and-drag zoom — select x1→x2 on any chart, all charts zoom together.
   // We keep ALL mouse-driven visuals out of React. Native event listeners
   // attached at the document level (in useEffect below) run synchronously with
@@ -120,13 +160,9 @@ export default function NodeDetailPage() {
   const dragStartTsRef = useRef<number | null>(null);
   const dragEndTsRef = useRef<number | null>(null);
   const dragStartPxRef = useRef<number | null>(null);
-  // chartData ref — native handler needs it to look up nearest data point
-  // for the hover-details row. Render syncs this to the latest memoized array.
-  const chartDataRef = useRef<any[]>([]);
-  // Hover details — only state update from mouse activity, debounced 200ms.
-  // null = mouse not over any chart (hide).
   const [, setHoverInfo] = useState<any | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const scheduleHover = useCallback((ts: number) => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = setTimeout(() => {
@@ -142,58 +178,20 @@ export default function NodeDetailPage() {
       const nearest = Math.abs(cand.tsMs - ts) < Math.abs(prev.tsMs - ts) ? cand : prev;
       setHoverInfo(nearest);
     }, 80);
-  }, []);
-  // Direct-DOM updaters. querySelectorAll finds every overlay across all 8
-  // charts in one shot; transform/translateX is GPU-composited (no reflow).
-  const updateCursors = useCallback((xPx: number | null) => {
-    const els = document.querySelectorAll<HTMLElement>('[data-chart-cursor="node-detail"]');
-    if (xPx == null) {
-      els.forEach(el => { el.style.opacity = '0'; });
-      return;
-    }
-    els.forEach(el => {
-      el.style.transform = `translate3d(${xPx}px, 0, 0)`;
-      el.style.opacity = '1';
-    });
-  }, []);
-  const updateDragRects = useCallback((aPx: number | null, bPx: number | null) => {
-    const els = document.querySelectorAll<HTMLElement>('[data-chart-drag="node-detail"]');
-    if (aPx == null || bPx == null) {
-      els.forEach(el => { el.style.opacity = '0'; });
-      return;
-    }
-    const lo = Math.min(aPx, bPx);
-    const w = Math.abs(bPx - aPx);
-    els.forEach(el => {
-      el.style.transform = `translate3d(${lo}px, 0, 0)`;
-      el.style.width = `${w}px`;
-      el.style.opacity = '1';
-    });
-  }, []);
+  }, [chartDataRef]);
+
   // Snap range dropdown to the smallest option that covers the zoom span.
-  // When a drag-zoom (or zoom button) snaps the dropdown, we want the new
-  // SWR window to take effect WITHOUT also clearing the active zoom (which
-  // is what the [range] effect normally does). The ref below marks the
-  // upcoming range change as zoom-driven so the reset is skipped once.
   const rangeRef = useRef(range);
   rangeRef.current = range;
   const zoomDrivenRangeRef = useRef(false);
-  const closestRangeForZoom = (spanMs: number): string => {
-    for (const opt of TIME_RANGE_OPTIONS) {
-      if (opt.ms > 0 && opt.ms >= spanMs) return opt.value;
-    }
-    return TIME_RANGE_OPTIONS[TIME_RANGE_OPTIONS.length - 2].value;
-  };
+
   const applyZoom = useCallback((a: number, b: number) => {
     const lo = Math.min(a, b);
     const hi = Math.max(a, b);
     if (hi - lo < 1000) return;
     setZoomDomain([lo, hi]);
     // Range must cover from the zoom's LEFT edge all the way to dataMax,
-    // not just the zoom span. If we snap on span alone, a drag-zoom into
-    // an old window (e.g. yesterday in a 28d view) snaps range to '24h'
-    // = last 24h, SWR refetches recent-only data, and the zoom region is
-    // outside the fetched data → blank chart.
+    // not just the zoom span.
     const cd = chartDataRef.current;
     const dataMaxMs = cd && cd.length > 0 ? cd[cd.length - 1].tsMs : hi;
     const required = Math.max(dataMaxMs - lo, hi - lo);
@@ -204,6 +202,7 @@ export default function NodeDetailPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
   // Reset zoom when outer history range changes — UNLESS this range change
   // was triggered by a zoom snap (in which case we want the zoom to stick).
   useEffect(() => {
@@ -215,10 +214,6 @@ export default function NodeDetailPage() {
   }, [range]);
 
   // Native mouse listeners — bypass React's synthetic event system entirely.
-  // Mouse hover on ANY chart updates the cursor on ALL charts via the shared
-  // querySelectorAll. Mouse pixel→time conversion uses an approximate plot
-  // inset (Y-axis takes ~40px, right margin ~10px) to map drag bounds back
-  // to timestamps for the zoom commit.
   useEffect(() => {
     const PLOT_LEFT_INSET = 40;
     const PLOT_RIGHT_INSET = 10;
@@ -238,9 +233,6 @@ export default function NodeDetailPage() {
     const onMove = (e: MouseEvent) => {
       const wrapper = findWrapper(e.target);
       if (!wrapper) {
-        // Mouse is briefly outside every chart wrapper — could be the gap
-        // between two cards, or a re-render flash. Don't hide instantly;
-        // wait 80ms so quick traversals don't flicker the cursor.
         if (dragStartPxRef.current == null && hideTimer == null) {
           hideTimer = setTimeout(() => {
             hideTimer = null;
@@ -295,24 +287,36 @@ export default function NodeDetailPage() {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('mouseup', onUp);
     };
-  }, [updateCursors, updateDragRects, scheduleHover, applyZoom]);
+  }, [scheduleHover, applyZoom]);
 
-  // Bootstrap harness state
-  const [bootStatuses, setBootStatuses] = useState<Record<string, BootStatus>>({});
-  const [bootFilter, setBootFilter] = useState('');
+  return {
+    zoomDomain, setZoomDomain, viewMinRef, viewMaxRef,
+    hoverTimerRef, setHoverInfo, rangeRef, zoomDrivenRangeRef, applyZoom,
+  };
+}
+
+function useHarnessStreams(isLocal: boolean, host: string) {
   // Harness preview state
   const [previewSession, setPreviewSession] = useState<string | null>(null);
   const [previewContent, setPreviewContent] = useState('');
   const previewRef = useRef<HTMLPreElement>(null);
   // A harness session's live tail — the JSONL a bare (non-tmux) agent is
   // writing. Keyed on the file path, which the probe resolved per process.
-  const [tailPath, setTailPath] = useState<string | null>(null);
+  const [tailPath, setTailPathState] = useState<string | null>(null);
   const [tailContent, setTailContent] = useState('');
   // Whether a frame has arrived for the current tail. "Connecting" shows only
   // before the first frame; after that the last content stays put, even across
   // a reconnect, so the pane never flashes back to "Connecting".
   const [tailReady, setTailReady] = useState(false);
   const tailRef = useRef<HTMLPreElement>(null);
+
+  const setTailPath = useCallback((next: string | null) => {
+    setTailPathState(next);
+    if (next) {
+      setTailContent('');
+      setTailReady(false);
+    }
+  }, []);
 
   // SSE connection for inline tmux preview (local or remote via SSH)
   useEffect(() => {
@@ -344,8 +348,6 @@ export default function NodeDetailPage() {
   // agent's JSONL at once, and they key on different things.
   useEffect(() => {
     if (!tailPath) return;
-    setTailContent('');
-    setTailReady(false);
     let alive = true;
     let es: EventSource;
     const hostParam = !isLocal ? `&host=${encodeURIComponent(host)}` : '';
@@ -370,6 +372,13 @@ export default function NodeDetailPage() {
     return () => { alive = false; es?.close(); };
   }, [tailPath, isLocal, host]);
 
+  return {
+    previewSession, setPreviewSession, previewContent, previewRef,
+    tailPath, setTailPath, tailContent, tailReady, tailRef,
+  };
+}
+
+function useSshHostEditor(sshConfig: any, host: string, mutateSsh: () => Promise<any>) {
   const [sshEditing, setSshEditing] = useState(false);
   const [sshForm, setSshForm] = useState<{ name: string; hostname?: string; port?: string; user?: string; identityFile?: string; forwardAgent?: string }>({ name: host });
   const [sshSaving, setSshSaving] = useState(false);
@@ -377,12 +386,14 @@ export default function NodeDetailPage() {
   // Hydrate SSH form from config — never while editing, or every SWR
   // revalidation clobbers in-progress changes mid-keystroke.
   const sshOriginalName = useRef<string | undefined>(undefined);
+  /* eslint-disable react-hooks/set-state-in-effect -- hydrate SSH form from SWR config when not editing */
   useEffect(() => {
     if (sshEditing) return;
     if (!sshConfig?.hosts) return;
     const found = sshConfig.hosts.find((h: any) => h.name === host || h.hostname === host);
     if (found) { setSshForm(found); sshOriginalName.current = found.name; }
   }, [sshConfig, host, sshEditing]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   const saveSshHost = async () => {
     setSshSaving(true);
@@ -408,6 +419,13 @@ export default function NodeDetailPage() {
     setSshSaving(false);
   };
 
+  return { sshEditing, setSshEditing, sshForm, setSshForm, sshSaving, saveSshHost };
+}
+
+function useBootHarness(bootHost: string) {
+  const [bootStatuses, setBootStatuses] = useState<Record<string, BootStatus>>({});
+  const [bootFilter, setBootFilter] = useState('');
+
   const bootHarness = useCallback(async (harness: Harness) => {
     setBootStatuses(prev => ({ ...prev, [harness.id]: { state: 'verifying' } }));
     try {
@@ -432,86 +450,12 @@ export default function NodeDetailPage() {
     }
   }, [bootHost]);
 
-  useEffect(() => {
-    if (!settings) return;
-    if (settings[`electricity_rate_${host}`]) setKwhRate(parseFloat(settings[`electricity_rate_${host}`]) || DEFAULT_KWH_RATE);
-    if (settings[`isp_cost_${host}`]) setIspCost(parseFloat(settings[`isp_cost_${host}`]) || 0);
-    if (settings[`disk_override_${host}`]) setDiskOverride(parseInt(settings[`disk_override_${host}`]) || 0);
-    if (settings[`watts_override_${host}`]) setWattsOverride(parseFloat(settings[`watts_override_${host}`]) || 0);
-  }, [settings, host]);
+  return { bootStatuses, bootFilter, setBootFilter, bootHarness };
+}
 
-  const saveSetting = (key: string, value: string) => {
-    postSetting(key, value);
-  };
-
-  // Find this node in mesh data
-  const node = mesh?.nodes?.find((n: any) => n.hostname === meshHost);
-
-  // Power calculation
-  let systemWatts = wattsOverride || node?.powerWatts || 0;
-  if (!wattsOverride && diskOverride !== undefined && node) {
-    const extraDisks = Math.max(0, diskOverride - (node.spinningDisks ?? 0));
-    systemWatts += extraDisks * 8;
-  }
-  const gpuWatts = node?.gpuPowerWatts ?? 0;
-  const totalWatts = systemWatts + gpuWatts;
-  const kwhPerMonth = (totalWatts * 24 * 30) / 1000;
-  const elecPerMonth = kwhPerMonth * kwhRate;
-  const totalPerMonth = elecPerMonth + ispCost;
-
-  const sys = probe?.system;
-  const mem = probe?.memory;
-  const loadPerCore = sys?.cpuCores > 0 && probe?.loadAvg ? probe.loadAvg[0] / sys.cpuCores : 0;
-  const memPct = mem ? ((mem.totalGB - mem.availableGB) / mem.totalGB) * 100 : 0;
-
-  // probe.memory exposes totalGB directly (the node probe API converts
-  // /proc/meminfo MemTotal to GB before responding). The previous read
-  // for `totalKB` evaluated to 0 since that field doesn't exist on this
-  // endpoint, which is why memCapGB ended up 0 and the watermark line
-  // never drew.
-  const memTotalGB = useMemo(
-    () => probe?.memory?.totalGB ?? 0,
-    [probe?.memory?.totalGB],
-  );
-  // Hardware DIMM cap for the Memory chart's watermark. Same rounding the
-  // mesh probe applies, from the same place, rather than a third copy.
-  const memCapGB = useMemo(() => hardwareMemCapGB(memTotalGB), [memTotalGB]);
-  // useDeferredValue makes the timeline a low-priority input: when SWR polls
-  // new mesh data every 6s, React renders the chart subtree with the OLD
-  // timeline immediately (so the parent re-render is cheap) and schedules a
-  // re-render with the new timeline at low priority. Mouse moves during that
-  // low-priority work INTERRUPT it — React yields the main thread back to
-  // input, so our native listener keeps firing and the cursor stays smooth.
-  const timeline = meshHistory?.timeline;
-  const nodeEnergy = (meshHistory?.energy?.hosts ?? [])[0] as
-    | { idleWatts: number | null; standingMonthlyUSD: number | null; attributedUSD: number; unattributedUSD: number }
-    | undefined;
-  const deferredTimeline = useDeferredValue(timeline);
-  // Live (non-deferred) data bounds for pan/zoom decisions. useDeferredValue
-  // intentionally lags so the chart renders smoothly during SWR polls, but
-  // pan logic must see the latest known dataMin so it doesn't falsely think
-  // we ran out of data and trigger a range-bump.
-  const liveDataMinMaxRef = useRef<{ min: number; max: number }>({ min: 0, max: 0 });
-  useEffect(() => {
-    if (!Array.isArray(timeline) || timeline.length === 0) return;
-    const bounds = seriesBounds(toNodeSeries(timeline, host, { memTotalGB: 0, memCapGB: 0, kwhRate: 0 }));
-    if (bounds) liveDataMinMaxRef.current = bounds;
-  }, [timeline, host]);
-  // History rows are keyed by the alias the sampler probed under, not by
-  // the SSH HostName the URL carries — same reason the fetch above asks for
-  // meshHost. Reading them under `host` left a box like ryu (alias
-  // ai-3060.foxhop.net) with no chart rows at all.
-  const chartData = useMemo(
-    () => toNodeSeries(deferredTimeline, meshHost, { memTotalGB, memCapGB, kwhRate }),
-    [deferredTimeline, meshHost, memTotalGB, memCapGB, kwhRate],
-  );
-
-  // One bag rather than twenty-four props on each tab: these are the
-  // page's state, and every tab reads some of it.
-  const tabProps = { applyZoom, bootFilter, bootHarness, bootHost, bootStatuses, chartData, chartDataRef, closestRangeForZoom, diskOverride, host, hoverTimerRef, isLocal, ispCost, kwhRate, liveDataMinMaxRef, loadPerCore, mem, memPct, node, previewContent, previewRef, previewSession, tailPath, setTailPath, tailContent, tailReady, tailRef, probe, probeLoading, range, rangeRef, saveSetting, saveSshHost, setBootFilter, setDiskOverride, setHoverInfo, setIspCost, setKwhRate, setPreviewSession, setRange, setSshEditing, setSshForm, setWattsOverride, setZoomDomain, sshEditing, sshForm, sshSaving, sys, tmuxData, viewMaxRef, viewMinRef, wattsOverride, zoomDomain, zoomDrivenRangeRef };
-
+function NodeHeader({ host, node }: { host: string; node: any }) {
   return (
-    <div className="p-6 w-full">
+    <>
       {/* Breadcrumb */}
       <div className="flex items-center gap-2 text-sm text-[var(--color-muted)] mb-4">
         <Link href="/permacomputer" className="hover:text-[var(--color-foreground)]">&larr; Permacomputer</Link>
@@ -525,95 +469,206 @@ export default function NodeDetailPage() {
         <h1 className="text-2xl font-bold">{host}</h1>
         {node && (
           <span className="text-sm text-[var(--color-muted)]">
-            up {node.uptime} &middot;{' '}
-            {(() => {
-              const counts: Record<string, number> = node.harnessCounts ?? {};
-              const total = Object.values(counts).reduce((a, b) => a + b, 0);
-              if (total > 0) {
-                return Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
-              }
-              return `${node.claudeProcesses ?? 0} claudes`;
-            })()}
+            up {node.uptime} &middot; {formatHarnessCounts(node)}
           </span>
         )}
       </div>
+    </>
+  );
+}
 
-      {/* Cost hero */}
-      {node && (
-        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 mb-6">
-          <div className="flex items-baseline gap-6 flex-wrap">
-            <div>
-              <span className="text-3xl font-bold text-[var(--color-accent)]">${totalPerMonth.toFixed(0)}</span>
-              <span className="text-sm text-[var(--color-muted)]">/mo total</span>
-            </div>
-            <div className="text-sm text-[var(--color-muted)]">
-              {systemWatts.toFixed(0)}W sys
-              {gpuWatts > 0 && <> + {gpuWatts.toFixed(0)}W gpu</>}
-              {' = '}{totalWatts.toFixed(0)}W
-              {' '}
-              <span className={`text-xs ${wattsOverride ? 'text-yellow-400' : 'text-[var(--color-accent)]'}`}>
-                [{wattsOverride ? 'override' : node.powerSource ?? 'n/a'}
-                {!wattsOverride && node.cpuTdpWatts && ` ${node.cpuTdpWatts}W`}]
-              </span>
-              {gpuWatts > 0 && <span className="text-xs text-green-400"> [gpu nvidia-smi]</span>}
-            </div>
-            <div className="text-sm text-[var(--color-muted)]">
-              {kwhPerMonth.toFixed(1)} kWh/mo &middot; ${elecPerMonth.toFixed(0)} elec &middot; ${ispCost.toFixed(0)} isp
-            </div>
-            {/* Measured and attributed by our sampler (ticket 4004): what this
-                node burns switched on, and what its draw above that went to.
-                Absent until it has been sampled; no empty state of its own. */}
-            {nodeEnergy && (
-              <div
-                className="text-sm text-[var(--color-muted)]"
-                data-node-standing
-                title="Idle is the 10th percentile of this node's whole draw over the seven days before each day. Standing cost is that draw held for a month. Above it, our sessions on this node are split by GPU-seconds; the rest is other work."
-              >
-                idle ~{Math.round(nodeEnergy.idleWatts ?? 0)}W &middot; ${(nodeEnergy.standingMonthlyUSD ?? 0).toFixed(0)}/mo standing
-                &middot; this range ${nodeEnergy.attributedUSD.toFixed(2)} our sessions, ${nodeEnergy.unattributedUSD.toFixed(2)} other work
-              </div>
-            )}
-          </div>
+function NodeCostHero({
+  node,
+  power,
+  wattsOverride,
+  ispCost,
+  nodeEnergy,
+}: {
+  node: any;
+  power: NodePowerSummary;
+  wattsOverride: number | undefined;
+  ispCost: number;
+  nodeEnergy: NodeEnergySummary | undefined;
+}) {
+  if (!node) return null;
+  const { systemWatts, gpuWatts, totalWatts, kwhPerMonth, elecPerMonth, totalPerMonth } = power;
+  return (
+    <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 mb-6">
+      <div className="flex items-baseline gap-6 flex-wrap">
+        <div>
+          <span className="text-3xl font-bold text-[var(--color-accent)]">${totalPerMonth.toFixed(0)}</span>
+          <span className="text-sm text-[var(--color-muted)]">/mo total</span>
         </div>
-      )}
-
-      {/* Tabs */}
-      <div role="tablist" aria-label="Node sections" className="flex gap-1 mb-6 border-b border-[var(--color-border)]">
-        {TABS.map(tab => (
-          <button
-            key={tab}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab}
-            tabIndex={activeTab === tab ? 0 : -1}
-            onClick={() => setActiveTab(tab)}
-            onKeyDown={(e) => handleTabKeyDown(e, TABS, activeTab, setActiveTab)}
-            className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
-              activeTab === tab
-                ? 'border-b-2 border-[var(--color-accent)] text-[var(--color-accent)]'
-                : 'text-[var(--color-muted)] hover:text-[var(--color-foreground)]'
-            }`}
+        <div className="text-sm text-[var(--color-muted)]">
+          {systemWatts.toFixed(0)}W sys
+          {gpuWatts > 0 && <> + {gpuWatts.toFixed(0)}W gpu</>}
+          {' = '}{totalWatts.toFixed(0)}W
+          {' '}
+          <span className={`text-xs ${wattsOverride ? 'text-yellow-400' : 'text-[var(--color-accent)]'}`}>
+            [{wattsOverride ? 'override' : node.powerSource ?? 'n/a'}
+            {!wattsOverride && node.cpuTdpWatts && ` ${node.cpuTdpWatts}W`}]
+          </span>
+          {gpuWatts > 0 && <span className="text-xs text-green-400"> [gpu nvidia-smi]</span>}
+        </div>
+        <div className="text-sm text-[var(--color-muted)]">
+          {kwhPerMonth.toFixed(1)} kWh/mo &middot; ${elecPerMonth.toFixed(0)} elec &middot; ${ispCost.toFixed(0)} isp
+        </div>
+        {/* Measured and attributed by our sampler (ticket 4004): what this
+            node burns switched on, and what its draw above that went to.
+            Absent until it has been sampled; no empty state of its own. */}
+        {nodeEnergy && (
+          <div
+            className="text-sm text-[var(--color-muted)]"
+            data-node-standing
+            title="Idle is the 10th percentile of this node's whole draw over the seven days before each day. Standing cost is that draw held for a month. Above it, our sessions on this node are split by GPU-seconds; the rest is other work."
           >
-            {tab}
-          </button>
-        ))}
+            idle ~{Math.round(nodeEnergy.idleWatts ?? 0)}W &middot; ${(nodeEnergy.standingMonthlyUSD ?? 0).toFixed(0)}/mo standing
+            &middot; this range ${nodeEnergy.attributedUSD.toFixed(2)} our sessions, ${nodeEnergy.unattributedUSD.toFixed(2)} other work
+          </div>
+        )}
       </div>
+    </div>
+  );
+}
 
-      {/* ===== OVERVIEW TAB ===== */}
-      {/* space-y-6 matches our grid's own gap-6, so the seam between the
-          grid, our thermal panel and our charts is the same gutter as the
-          one between two cards inside the grid. As a bare fragment these
-          blocks butted straight against each other. */}
-      {activeTab === 'Overview' && <OverviewTab {...tabProps} />}
-      {activeTab === 'Harnesses' && <HarnessesTab {...tabProps} />}
-      {activeTab === 'Processes' && <ProcessesTab {...tabProps} />}
-      {activeTab === 'Containers' && <ContainersTab {...tabProps} />}
+function NodeTabBar({ activeTab, setActiveTab }: { activeTab: Tab; setActiveTab: (tab: Tab) => void }) {
+  return (
+    <div role="tablist" aria-label="Node sections" className="flex gap-1 mb-6 border-b border-[var(--color-border)]">
+      {TABS.map(tab => (
+        <button
+          key={tab}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === tab}
+          tabIndex={activeTab === tab ? 0 : -1}
+          onClick={() => setActiveTab(tab)}
+          onKeyDown={(e) => handleTabKeyDown(e, TABS, activeTab, setActiveTab)}
+          className={`px-4 py-2 text-sm font-medium transition-colors cursor-pointer -mb-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
+            activeTab === tab
+              ? 'border-b-2 border-[var(--color-accent)] text-[var(--color-accent)]'
+              : 'text-[var(--color-muted)] hover:text-[var(--color-foreground)]'
+          }`}
+        >
+          {tab}
+        </button>
+      ))}
+    </div>
+  );
+}
 
-      {/* ===== BOOTSTRAP TAB ===== */}
-      {activeTab === 'Bootstrap' && <BootstrapTab {...tabProps} />}
+export default function NodeDetailPage() {
+  const { node: nodeParam } = useParams<{ node: string }>();
+  const host = decodeURIComponent(nodeParam);
+  const [activeTab, setActiveTab] = useHashTab<Tab>(TABS, 'Overview');
 
-      {/* ===== SETTINGS TAB ===== */}
-      {activeTab === 'Settings' && <SettingsTab {...tabProps} />}
+  const [range, setRange] = useTimeRange('node_chart_range', '24h');
+  const chartHours = (() => {
+    const mins = getTimeRangeMinutes(range);
+    return mins === 0 ? 720 : Math.max(1, Math.ceil(mins / 60));
+  })();
+
+  // Live-chart cadence — when a chart is on screen we want smooth lines.
+  const LIVE_MS = 6000;
+  const { data: mesh } = useSWR('/api/mesh', fetcher, {
+    refreshInterval: LIVE_MS,
+    focusThrottleInterval: LIVE_MS,
+  });
+  const { data: sshConfig, mutate: mutateSsh } = useSWR('/api/ssh-config', fetcher, { revalidateOnFocus: false });
+  // What the mesh calls this machine — the URL carries the SSH HostName,
+  // which can differ from the alias the mesh probed under.
+  const meshHost = useMemo(
+    () => resolveMeshHostname(host, mesh?.nodes, sshConfig?.hosts),
+    [host, mesh, sshConfig],
+  );
+  const { data: meshHistory } = useSWR(
+    // One node's page needs one node's history. Unfiltered, this pulled the
+    // whole fleet's timeline every LIVE_MS and threw all but one host away.
+    `/api/mesh/history?hours=${chartHours}&hostname=${encodeURIComponent(meshHost)}`,
+    fetcher,
+    {
+      refreshInterval: LIVE_MS,
+      focusThrottleInterval: LIVE_MS,
+      keepPreviousData: true,
+    },
+  );
+
+  const { data: probe, isLoading: probeLoading } = useSWR(
+    `/api/mesh/node?host=${encodeURIComponent(host)}`,
+    fetcher,
+    { refreshInterval: LIVE_MS, focusThrottleInterval: LIVE_MS },
+  );
+  const { data: settings } = useSWR('/api/settings', fetcher, { revalidateOnFocus: false });
+
+  const tunables = useNodeTunables(settings, host);
+  const isLocal = mesh?.localHostname === host || host === 'localhost';
+  const bootHost = isLocal ? 'localhost' : host;
+
+  const { data: tmuxData } = useSWR(
+    activeTab === 'Harnesses'
+      ? `/api/tmux/stream${!isLocal ? `?host=${encodeURIComponent(host)}` : ''}`
+      : null,
+    fetcher,
+    { refreshInterval: 5000 },
+  );
+
+  const chartDataRef = useRef<any[]>([]);
+  const zoom = useChartSyncZoom(range, setRange, chartDataRef);
+  const streams = useHarnessStreams(isLocal, host);
+  const ssh = useSshHostEditor(sshConfig, host, mutateSsh);
+  const boot = useBootHarness(bootHost);
+
+  const saveSetting = (key: string, value: string) => { postSetting(key, value); };
+
+  // Find this node in mesh data
+  const node = mesh?.nodes?.find((n: any) => n.hostname === meshHost);
+  const power = computeNodePower(node, tunables.kwhRate, tunables.ispCost, tunables.diskOverride, tunables.wattsOverride);
+
+  const sys = probe?.system;
+  const mem = probe?.memory;
+  const loadPerCore = sys?.cpuCores > 0 && probe?.loadAvg ? probe.loadAvg[0] / sys.cpuCores : 0;
+  const memPct = mem ? ((mem.totalGB - mem.availableGB) / mem.totalGB) * 100 : 0;
+
+  const memTotalGB = useMemo(() => probe?.memory?.totalGB ?? 0, [probe?.memory?.totalGB]);
+  const memCapGB = useMemo(() => hardwareMemCapGB(memTotalGB), [memTotalGB]);
+  const timeline = meshHistory?.timeline;
+  const nodeEnergy = (meshHistory?.energy?.hosts ?? [])[0] as NodeEnergySummary | undefined;
+  const deferredTimeline = useDeferredValue(timeline);
+
+  // Live (non-deferred) data bounds for pan/zoom decisions.
+  const liveDataMinMaxRef = useRef<{ min: number; max: number }>({ min: 0, max: 0 });
+  useEffect(() => {
+    if (!Array.isArray(timeline) || timeline.length === 0) return;
+    const bounds = seriesBounds(toNodeSeries(timeline, host, { memTotalGB: 0, memCapGB: 0, kwhRate: 0 }));
+    if (bounds) liveDataMinMaxRef.current = bounds;
+  }, [timeline, host]);
+
+  const chartData = useMemo(
+    () => toNodeSeries(deferredTimeline, meshHost, { memTotalGB, memCapGB, kwhRate: tunables.kwhRate }),
+    [deferredTimeline, meshHost, memTotalGB, memCapGB, tunables.kwhRate],
+  );
+
+  // One bag rather than twenty-four props on each tab: these are the
+  // page's state, and every tab reads some of it.
+  const tabProps = {
+    ...tunables, ...zoom, ...streams, ...ssh, ...boot,
+    bootHost, chartData, chartDataRef, closestRangeForZoom, host, isLocal,
+    liveDataMinMaxRef, loadPerCore, mem, memPct, node, probe, probeLoading,
+    range, saveSetting, setRange, sys, tmuxData,
+  };
+  const ActiveTab = NODE_TAB_COMPONENTS[activeTab];
+
+  return (
+    <div className="p-6 w-full">
+      <NodeHeader host={host} node={node} />
+      <NodeCostHero
+        node={node}
+        power={power}
+        wattsOverride={tunables.wattsOverride}
+        ispCost={tunables.ispCost}
+        nodeEnergy={nodeEnergy}
+      />
+      <NodeTabBar activeTab={activeTab} setActiveTab={setActiveTab} />
+      <ActiveTab {...tabProps} />
     </div>
   );
 }

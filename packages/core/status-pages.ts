@@ -131,12 +131,17 @@ function ipv4Octets(host: string): [number, number, number, number] | null {
   return nums as [number, number, number, number];
 }
 
+const BLOCKED_V4_FIRST = new Set([0, 10, 127]);
+const BLOCKED_V4_RANGES: ReadonlyArray<readonly [number, number, number]> = [
+  [169, 254, 254], // link-local / IMDS
+  [172, 16, 31],   // RFC 1918
+  [192, 168, 168], // RFC 1918
+  [100, 64, 127],  // CGNAT (RFC 6598)
+];
+
 function isBlockedIpv4(a: number, b: number): boolean {
-  return a === 0 || a === 10 || a === 127 || a >= 224
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168)
-    || (a === 100 && b >= 64 && b <= 127);
+  if (BLOCKED_V4_FIRST.has(a) || a >= 224) return true;
+  return BLOCKED_V4_RANGES.some(([first, lo, hi]) => a === first && b >= lo && b <= hi);
 }
 
 function ipv4FromMappedV6(ip: string): [number, number, number, number] | null {
@@ -449,6 +454,126 @@ export function inferIndicator(incidents: StatusIncident[]): { indicator: Status
 
 // ------------------------------------------------------------------ polling
 
+type PollBase = { targetId: string; timestamp: string; incidents: StatusIncident[] };
+
+function countProbeModels(body: string): number | null {
+  try {
+    const j = JSON.parse(body);
+    const list = Array.isArray(j?.data)
+      ? j.data
+      : Array.isArray(j?.models)
+        ? j.models
+        : Array.isArray(j)
+          ? j
+          : null;
+    return list ? list.length : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatProbeDetail(status: number, latencyMs: number, models: number | null, slow: boolean): string {
+  return [
+    `HTTP ${status} in ${latencyMs}ms`,
+    models !== null ? `${models} model${models === 1 ? '' : 's'} listed` : null,
+    slow ? 'slow' : null,
+  ].filter(Boolean).join(' · ');
+}
+
+async function evaluateHttpProbe(
+  base: PollBase,
+  target: StatusTarget,
+  pathname: string,
+  res: FetchResponse,
+  latencyMs: number,
+): Promise<StatusPoll> {
+  const ok = (target.expect ?? [200]).includes(res.status);
+  if (!ok) {
+    await res.body?.cancel?.().catch(() => {});
+    const indicator: StatusIndicator = res.status === 429 ? 'minor' : 'major';
+    return { ...base, indicator, description: `GET ${pathname} → HTTP ${res.status} in ${latencyMs}ms`, httpStatus: res.status, latencyMs };
+  }
+  // A model list with nothing in it is a gateway with nothing behind it.
+  const models = countProbeModels(await readCappedText(res));
+  const slow = latencyMs > PROBE_SLOW_MS;
+  const indicator: StatusIndicator = models === 0 ? 'major' : slow ? 'minor' : 'none';
+  const detail = formatProbeDetail(res.status, latencyMs, models, slow);
+  return { ...base, indicator, description: `GET ${pathname} → ${detail}`, httpStatus: res.status, latencyMs };
+}
+
+function inferDatadogComponentAlert(body: string): { indicator: StatusIndicator; description: string } | null {
+  const lit = datadogComponents(body).filter((c) => c.status !== 'operational' && c.status !== 'under_maintenance');
+  if (lit.length === 0) return null;
+  const sev = worstComponentSeverity(lit.map((c) => c.status));
+  const more = lit.length > 1 ? ` (+${lit.length - 1} more)` : '';
+  return {
+    indicator: sev === 'outage' ? 'major' : 'minor',
+    description: `${lit[0].status.replace(/_/g, ' ')}: ${lit[0].name}${more}`,
+  };
+}
+
+function evaluateDatadogResponse(
+  base: PollBase,
+  target: StatusTarget,
+  body: string,
+  httpStatus: number,
+  latencyMs: number,
+): StatusPoll {
+  if (!/^\s*\{/.test(body)) {
+    return { ...base, indicator: 'unknown', description: 'Response is not a Datadog status config', httpStatus, latencyMs };
+  }
+  const incidents = parseDatadogConfig(body, target.url).slice(0, 20);
+  const inferred = inferIndicator(incidents);
+  // A component the vendor has marked down with no incident written up
+  // yet is still a light worth showing.
+  const resolved = inferred.indicator === 'none'
+    ? (inferDatadogComponentAlert(body) ?? inferred)
+    : inferred;
+  return { ...base, ...resolved, incidents, httpStatus, latencyMs };
+}
+
+function evaluateFeedResponse(
+  base: PollBase,
+  body: string,
+  httpStatus: number,
+  latencyMs: number,
+): StatusPoll {
+  if (!/<(?:feed|rss)[\s>]/i.test(body)) {
+    return { ...base, indicator: 'unknown', description: 'Response is not an Atom or RSS feed', httpStatus, latencyMs };
+  }
+  const incidents = parseStatuspageFeed(body).slice(0, 20);
+  const { indicator, description } = inferIndicator(incidents);
+  return { ...base, indicator, description, incidents, httpStatus, latencyMs };
+}
+
+async function evaluatePollResponse(
+  base: PollBase,
+  target: StatusTarget,
+  pathname: string,
+  res: FetchResponse,
+  latencyMs: number,
+): Promise<StatusPoll> {
+  if (target.kind === 'http-probe') {
+    return evaluateHttpProbe(base, target, pathname, res, latencyMs);
+  }
+  if (res.status < 200 || res.status >= 300) {
+    await res.body?.cancel?.().catch(() => {});
+    return { ...base, indicator: 'unreachable', description: `HTTP ${res.status}`, httpStatus: res.status, latencyMs };
+  }
+  const body = await readCappedText(res);
+  if (target.kind === 'datadog-config') {
+    return evaluateDatadogResponse(base, target, body, res.status, latencyMs);
+  }
+  return evaluateFeedResponse(base, body, res.status, latencyMs);
+}
+
+function describePollError(err: unknown, timeoutMs: number): string {
+  if (err instanceof Error && err.name === 'AbortError') {
+    return `timeout after ${timeoutMs}ms`;
+  }
+  return String(err instanceof Error ? err.message : err).slice(0, 200);
+}
+
 export async function pollStatusTarget(
   target: StatusTarget,
   opts: { fetchImpl?: Fetcher; timeoutMs?: number; now?: Date } = {},
@@ -456,7 +581,7 @@ export async function pollStatusTarget(
   const fetchImpl: Fetcher = opts.fetchImpl ?? (globalThis.fetch as unknown as Fetcher);
   const timeoutMs = opts.timeoutMs ?? 8000;
   const timestamp = (opts.now ?? new Date()).toISOString();
-  const base = { targetId: target.id, timestamp, incidents: [] as StatusIncident[] };
+  const base: PollBase = { targetId: target.id, timestamp, incidents: [] };
 
   const validated = validateStatusTargetUrl(target.feed);
   if (!validated.url) {
@@ -474,60 +599,9 @@ export async function pollStatusTarget(
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const res = await fetchImpl(target.feed, { signal: ctl.signal, headers: UA, redirect: 'manual' });
-    const latencyMs = Date.now() - t0;
-    if (target.kind !== 'http-probe' && (res.status < 200 || res.status >= 300)) {
-      await res.body?.cancel?.().catch(() => {});
-      return { ...base, indicator: 'unreachable', description: `HTTP ${res.status}`, httpStatus: res.status, latencyMs };
-    }
-    if (target.kind === 'http-probe') {
-      const ok = (target.expect ?? [200]).includes(res.status);
-      if (!ok) {
-        await res.body?.cancel?.().catch(() => {});
-        const kind: StatusIndicator = res.status === 429 ? 'minor' : 'major';
-        return { ...base, indicator: kind, description: `GET ${u.pathname} → HTTP ${res.status} in ${latencyMs}ms`, httpStatus: res.status, latencyMs };
-      }
-      // A model list with nothing in it is a gateway with nothing behind it.
-      let models: number | null = null;
-      try {
-        const j = JSON.parse(await readCappedText(res));
-        const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : null;
-        models = list ? list.length : null;
-      } catch { models = null; }
-      const slow = latencyMs > PROBE_SLOW_MS;
-      const empty = models === 0;
-      const indicator: StatusIndicator = empty ? 'major' : slow ? 'minor' : 'none';
-      const detail = [`HTTP ${res.status} in ${latencyMs}ms`, models !== null ? `${models} model${models === 1 ? '' : 's'} listed` : null, slow ? 'slow' : null]
-        .filter(Boolean).join(' · ');
-      return { ...base, indicator, description: `GET ${u.pathname} → ${detail}`, httpStatus: res.status, latencyMs };
-    }
-    const body = await readCappedText(res);
-    if (target.kind === 'datadog-config') {
-      if (!/^\s*\{/.test(body)) {
-        return { ...base, indicator: 'unknown', description: 'Response is not a Datadog status config', httpStatus: res.status, latencyMs };
-      }
-      const incidents = parseDatadogConfig(body, target.url).slice(0, 20);
-      let { indicator, description } = inferIndicator(incidents);
-      // A component the vendor has marked down with no incident written up
-      // yet is still a light worth showing.
-      if (indicator === 'none') {
-        const lit = datadogComponents(body).filter((c) => c.status !== 'operational' && c.status !== 'under_maintenance');
-        if (lit.length > 0) {
-          const sev = worstComponentSeverity(lit.map((c) => c.status));
-          indicator = sev === 'outage' ? 'major' : 'minor';
-          description = `${lit[0].status.replace(/_/g, ' ')}: ${lit[0].name}${lit.length > 1 ? ` (+${lit.length - 1} more)` : ''}`;
-        }
-      }
-      return { ...base, indicator, description, incidents, httpStatus: res.status, latencyMs };
-    }
-    if (!/<(?:feed|rss)[\s>]/i.test(body)) {
-      return { ...base, indicator: 'unknown', description: 'Response is not an Atom or RSS feed', httpStatus: res.status, latencyMs };
-    }
-    const incidents = parseStatuspageFeed(body).slice(0, 20);
-    const { indicator, description } = inferIndicator(incidents);
-    return { ...base, indicator, description, incidents, httpStatus: res.status, latencyMs };
+    return await evaluatePollResponse(base, target, u.pathname, res, Date.now() - t0);
   } catch (err) {
-    const aborted = err instanceof Error && err.name === 'AbortError';
-    return { ...base, indicator: 'unreachable', description: aborted ? `timeout after ${timeoutMs}ms` : String(err instanceof Error ? err.message : err).slice(0, 200), httpStatus: null, latencyMs: Date.now() - t0 };
+    return { ...base, indicator: 'unreachable', description: describePollError(err, timeoutMs), httpStatus: null, latencyMs: Date.now() - t0 };
   } finally {
     clearTimeout(t);
   }

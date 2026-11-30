@@ -12,7 +12,7 @@ import { EnergyProviderNodes } from './EnergyProviderNodes';
 import { resetCoachMarks } from '@/components/CoachMarks';
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, type ReactNode } from 'react';
 import { HexColorPicker } from '@/components/HexColorPicker';
 import useSWR from 'swr';
 import { PageContext } from '@unturf/unfirehose-ui/PageContext';
@@ -39,29 +39,16 @@ const SETTINGS_KEYS = {
   displayCurrency: 'display_currency',
 };
 
-export default function SettingsPage() {
-  const { data: settings, mutate } = useSWR('/api/settings', fetcher);
-  const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+const TABS = ['General', 'Harnesses', 'Database', 'Appearance', 'Mesh', 'Connection', 'Alerts', 'API Keys', 'Phone', 'Integrations'] as const;
+type SettingsTab = (typeof TABS)[number];
+type SettingsMap = Record<string, string> | undefined;
+type SaveSetting = (key: string, value: string) => void;
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3000);
-  };
+function readSetting(settings: SettingsMap, key: string, fallback = ''): string {
+  return settings?.[key] ?? fallback;
+}
 
-  const saveSetting = useCallback(
-    async (key: string, value: string) => {
-      setSaving(true);
-      // Optimistic update — merge into SWR cache without refetch to avoid resetting inputs
-      await writeSetting(mutate, key, value);
-      setSaving(false);
-      showToast('Saved');
-    },
-    [mutate]
-  );
-
-  const accentColor = settings?.[SETTINGS_KEYS.accentColor] ?? '#d40000';
-  const systemUser = settings?._system_username ?? '';
+function useLightMode() {
   const [lightMode, setLightMode] = useState(false);
 
   /* eslint-disable react-hooks/set-state-in-effect -- sync from localStorage on mount */
@@ -75,45 +62,79 @@ export default function SettingsPage() {
   }, []);
   /* eslint-enable react-hooks/set-state-in-effect */
 
-  function toggleTheme() {
-    const next = !lightMode;
-    setLightMode(next);
-    localStorage.setItem('unfirehose_light_mode', String(next));
-    document.documentElement.classList.toggle('light', next);
-    document.documentElement.classList.toggle('dark', !next);
-  }
-  const displayName = settings?.[SETTINGS_KEYS.displayName] ?? '';
-  const handle = settings?.[SETTINGS_KEYS.handle] ?? '';
-  const bio = settings?.[SETTINGS_KEYS.bio] ?? '';
-  const firehoseKey = settings?.[SETTINGS_KEYS.firehoseKey] ?? '';
-  const firehosePublicKey = settings?.[SETTINGS_KEYS.firehosePublicKey] ?? '';
-  const firehoseEndpoint =
-    settings?.[SETTINGS_KEYS.firehoseEndpoint] ?? 'https://api.unfirehose.org';
-  const firehoseEnabled = settings?.[SETTINGS_KEYS.firehoseEnabled] === 'true';
-  const scrobbleEnabled = settings?.[SETTINGS_KEYS.scrobbleEnabled] === 'true';
+  const toggleTheme = useCallback(() => {
+    setLightMode((prev) => {
+      const next = !prev;
+      localStorage.setItem('unfirehose_light_mode', String(next));
+      document.documentElement.classList.toggle('light', next);
+      document.documentElement.classList.toggle('dark', !next);
+      return next;
+    });
+  }, []);
 
+  return { lightMode, toggleTheme };
+}
+
+export default function SettingsPage() {
+  const { data: settings, mutate } = useSWR('/api/settings', fetcher);
   const { data: activity } = useSWR('/api/projects/activity?days=30', fetcher);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const { lightMode, toggleTheme } = useLightMode();
+  const [activeTab, setActiveTab] = useHashTab<SettingsTab>(TABS, 'General');
+  const vault = useVault();
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3000);
+  }, []);
+
+  const saveSetting = useCallback(
+    async (key: string, value: string) => {
+      setSaving(true);
+      // Optimistic update — merge into SWR cache without refetch to avoid resetting inputs
+      await writeSetting(mutate, key, value);
+      setSaving(false);
+      showToast('Saved');
+    },
+    [mutate, showToast]
+  );
+
+  const handle = readSetting(settings, SETTINGS_KEYS.handle);
+  const scrobbleEnabled = readSetting(settings, SETTINGS_KEYS.scrobbleEnabled) === 'true';
   const projectCount = activity?.length ?? 0;
   const totalPrompts = activity
     ? activity.reduce((s: number, p: { user_messages?: number }) => s + (p.user_messages ?? 0), 0)
     : 0;
 
-  // LLM commit message generation — endpoints/models in SQLite, keys in vault
-  const llmEndpoint = settings?.llm_commit_endpoint ?? '';
-  const llmModel = settings?.llm_commit_model ?? '';
-
-  // Mesh defaults
-  const meshDefaultIspCost = settings?.[SETTINGS_KEYS.meshDefaultIspCost] ?? '110';
-  const meshDefaultElectricity = settings?.[SETTINGS_KEYS.meshDefaultElectricity] ?? '0.12';
-  const meshDefaultProvider = settings?.[SETTINGS_KEYS.meshDefaultProvider] ?? 'home';
-  const meshDefaultLinkMbps = settings?.[SETTINGS_KEYS.meshDefaultLinkMbps] ?? '100';
-  const meshCurrencyOracle = settings?.[SETTINGS_KEYS.meshCurrencyOracle] !== 'false';
-  const meshGeoipAuto = settings?.[SETTINGS_KEYS.meshGeoipAuto] !== 'false';
-
-  const TABS = ['General', 'Harnesses', 'Database', 'Appearance', 'Mesh', 'Connection', 'Alerts', 'API Keys', 'Phone', 'Integrations'] as const;
-  type SettingsTab = (typeof TABS)[number];
-  const [activeTab, setActiveTab] = useHashTab<SettingsTab>(TABS, 'General');
-  const vault = useVault();
+  const tabRenderers: Record<SettingsTab, () => ReactNode> = {
+    General: () => (
+      <GeneralTab
+        settings={settings}
+        projectCount={projectCount}
+        totalPrompts={totalPrompts}
+        onSave={saveSetting}
+        onOpenHarnesses={() => setActiveTab('Harnesses')}
+        onShowToast={showToast}
+      />
+    ),
+    Harnesses: () => <HarnessHealth />,
+    Database: () => <DatabaseHealth />,
+    Appearance: () => (
+      <AppearanceTab
+        settings={settings}
+        lightMode={lightMode}
+        onToggleTheme={toggleTheme}
+        onSave={saveSetting}
+      />
+    ),
+    Mesh: () => <MeshTab settings={settings} onSave={saveSetting} />,
+    Connection: () => <ConnectionTab settings={settings} onSave={saveSetting} />,
+    Alerts: () => <AlertDelivery />,
+    'API Keys': () => <ApiKeysTab settings={settings} unlocked={vault.unlocked} onSave={saveSetting} />,
+    Phone: () => <PhoneAccess />,
+    Integrations: () => <IntegrationsSettings />,
+  };
 
   return (
     <div className="space-y-6">
@@ -151,341 +172,392 @@ export default function SettingsPage() {
         ))}
       </div>
 
-      {activeTab === 'Harnesses' && <HarnessHealth />}
-      {activeTab === 'Alerts' && <AlertDelivery />}
-      {activeTab === 'Database' && <DatabaseHealth />}
-
-      {activeTab === 'Integrations' && <IntegrationsSettings />}
-      {activeTab === 'Phone' && <PhoneAccess />}
-
-      {/* ===== GENERAL TAB ===== */}
-      {activeTab === 'General' && (
-        <div className="space-y-6">
-          {/* Profile + Local Data + Git */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Profile */}
-            <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
-              <h3 className="text-base font-bold text-[var(--color-muted)]">Profile</h3>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-base text-[var(--color-muted)] block mb-1">Display Name</label>
-                  <input
-                    type="text"
-                    defaultValue={displayName}
-                    placeholder={systemUser}
-                    className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
-                    onBlur={(e) => {
-                      if (e.target.value !== displayName) saveSetting(SETTINGS_KEYS.displayName, e.target.value);
-                    }}
-                  />
-                </div>
-                <div>
-                  <label className="text-base text-[var(--color-muted)] block mb-1">Handle</label>
-                  <div className="flex items-center">
-                    <span className="text-[var(--color-muted)] text-base mr-1">@</span>
-                    <input
-                      type="text"
-                      defaultValue={handle}
-                      placeholder={systemUser}
-                      className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                      onBlur={(e) => {
-                        if (e.target.value !== handle) saveSetting(SETTINGS_KEYS.handle, e.target.value);
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">Bio</label>
-                <textarea
-                  defaultValue={bio}
-                  placeholder="building things with machines"
-                  rows={2}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base resize-none"
-                  onBlur={(e) => {
-                    if (e.target.value !== bio) saveSetting(SETTINGS_KEYS.bio, e.target.value);
-                  }}
-                />
-              </div>
-              {projectCount > 0 && (
-                <div className="text-base text-[var(--color-muted)]">
-                  {projectCount} projects — {totalPrompts.toLocaleString()} prompts (30d)
-                </div>
-              )}
-            </div>
-
-            <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
-              <h3 className="text-base font-bold text-[var(--color-muted)]">Local Data</h3>
-              <div className="text-base text-[var(--color-muted)] space-y-1">
-                <div>Database: <span className="text-[var(--color-foreground)] font-mono">~/.unfirehose/unfirehose.db</span></div>
-                <div>Sessions: every harness on the <button type="button" className="text-[var(--color-accent)] hover:underline cursor-pointer" onClick={() => setActiveTab('Harnesses')}>Harnesses</button> tab</div>
-              </div>
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--color-border)]">
-                <span className="text-base text-[var(--color-muted)]">Page hints (Dashboard, Tokens, Projects, Permacomputer)</span>
-                <button
-                  type="button"
-                  className="px-3 py-1 text-sm rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] cursor-pointer"
-                  onClick={() => { resetCoachMarks(); showToast('Hints will show again on each page'); }}
-                >
-                  Show hints again
-                </button>
-              </div>
-            </div>
-
-            <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
-              <h3 className="text-base font-bold text-[var(--color-muted)]">Git</h3>
-              <label className="flex items-center gap-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={(settings?.git_auto_push ?? 'true') !== 'false'}
-                  onChange={(e) => saveSetting('git_auto_push', e.target.checked ? 'true' : 'false')}
-                  className="accent-[var(--color-accent)]"
-                />
-                <span className="text-sm">Auto-push after commit</span>
-                <span className="text-xs text-[var(--color-muted)]">When committing from the app, automatically push to remote</span>
-              </label>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ===== APPEARANCE TAB ===== */}
-      {activeTab === 'Appearance' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-base font-bold text-[var(--color-muted)]">Accent Color</h3>
-                <button
-                  onClick={toggleTheme}
-                  className="px-3 py-1.5 text-sm font-bold rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors cursor-pointer"
-                >
-                  {lightMode ? 'Light Mode' : 'Dark Mode'}
-                </button>
-              </div>
-              <HexColorPicker value={accentColor} settingKey={SETTINGS_KEYS.accentColor} />
-            </div>
-
-            <CurrencyPicker
-              selected={(settings?.[SETTINGS_KEYS.displayCurrency] ?? 'USD').split(',').filter(Boolean)}
-              onChange={(codes) => saveSetting(SETTINGS_KEYS.displayCurrency, codes.join(','))}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* ===== MESH TAB ===== */}
-      {activeTab === 'Mesh' && (
-        <div className="space-y-6">
-          <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
-            <h3 className="text-base font-bold text-[var(--color-muted)]">Mesh Defaults</h3>
-            <p className="text-base text-[var(--color-muted)]">
-              Default values for new nodes. Per-node overrides in Permacomputer → node Economics tab.
-            </p>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">ISP Cost ($/mo)</label>
-                <input
-                  type="number"
-                  defaultValue={meshDefaultIspCost}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                  onBlur={(e) => {
-                    if (e.target.value !== meshDefaultIspCost) saveSetting(SETTINGS_KEYS.meshDefaultIspCost, e.target.value);
-                  }}
-                />
-              </div>
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">Electricity ($/kWh)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  defaultValue={meshDefaultElectricity}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                  onBlur={(e) => {
-                    if (e.target.value !== meshDefaultElectricity) saveSetting(SETTINGS_KEYS.meshDefaultElectricity, e.target.value);
-                  }}
-                />
-              </div>
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">Default Provider</label>
-                <select
-                  defaultValue={meshDefaultProvider}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
-                  onChange={(e) => saveSetting(SETTINGS_KEYS.meshDefaultProvider, e.target.value)}
-                >
-                  {MESH_PROVIDERS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">Link Speed (Mbps)</label>
-                <input
-                  type="number"
-                  defaultValue={meshDefaultLinkMbps}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                  onBlur={(e) => {
-                    if (e.target.value !== meshDefaultLinkMbps) saveSetting(SETTINGS_KEYS.meshDefaultLinkMbps, e.target.value);
-                  }}
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center gap-6">
-              <label className="flex items-center gap-2 text-base">
-                <input
-                  type="checkbox"
-                  checked={meshGeoipAuto}
-                  className="accent-[var(--color-accent)]"
-                  onChange={(e) => saveSetting(SETTINGS_KEYS.meshGeoipAuto, String(e.target.checked))}
-                />
-                <span className={meshGeoipAuto ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
-                  Auto GeoIP from egress
-                </span>
-              </label>
-              <label className="flex items-center gap-2 text-base">
-                <input
-                  type="checkbox"
-                  checked={meshCurrencyOracle}
-                  className="accent-[var(--color-accent)]"
-                  onChange={(e) => saveSetting(SETTINGS_KEYS.meshCurrencyOracle, String(e.target.checked))}
-                />
-                <span className={meshCurrencyOracle ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
-                  Currency Oracle
-                </span>
-              </label>
-            </div>
-
-            <GeoRegionOverrides settings={settings} saveSetting={saveSetting} />
-          </div>
-
-          <EnergyProviderNodes settings={settings} onSave={saveSetting} />
-        </div>
-      )}
-
-      {/* ===== CONNECTION TAB ===== */}
-      {activeTab === 'Connection' && (
-        <div className="space-y-6">
-          <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-[var(--color-muted)]">Connection</h3>
-              <label className="flex items-center gap-2 text-base">
-                <input
-                  type="checkbox"
-                  checked={firehoseEnabled}
-                  className="accent-[var(--color-accent)]"
-                  onChange={(e) =>
-                    saveSetting(SETTINGS_KEYS.firehoseEnabled, String(e.target.checked))
-                  }
-                />
-                <span className={firehoseEnabled ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
-                  {firehoseEnabled ? 'Connected' : 'Disconnected'}
-                </span>
-              </label>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="text-base text-[var(--color-muted)] block mb-1">Endpoint</label>
-                <input
-                  type="url"
-                  defaultValue={firehoseEndpoint}
-                  placeholder="https://api.unfirehose.org"
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
-                  onBlur={(e) => {
-                    if (e.target.value && e.target.value !== firehoseEndpoint) {
-                      saveSetting(SETTINGS_KEYS.firehoseEndpoint, e.target.value);
-                    }
-                  }}
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-base text-[var(--color-muted)] block mb-1">Public Key</label>
-                  <input
-                    type="text"
-                    defaultValue={firehosePublicKey}
-                    placeholder="unfh-pk-..."
-                    className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                    onBlur={(e) => {
-                      if (e.target.value && e.target.value !== firehosePublicKey) {
-                        saveSetting(SETTINGS_KEYS.firehosePublicKey, e.target.value);
-                      }
-                    }}
-                  />
-                </div>
-                <div>
-                  <label className="text-base text-[var(--color-muted)] block mb-1">Secret Key</label>
-                  <input
-                    type="password"
-                    defaultValue={firehoseKey}
-                    placeholder="unfh-sk-..."
-                    className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
-                    onBlur={(e) => {
-                      if (e.target.value && e.target.value !== firehoseKey) {
-                        saveSetting(SETTINGS_KEYS.firehoseKey, e.target.value);
-                      }
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {firehoseEnabled && firehoseKey && (
-              <div className="space-y-2">
-                <div className="text-base font-bold text-[var(--color-muted)]">Hoses</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <HoseToggle
-                    label="Social Timeline"
-                    desc="Posts, status, blogs from network"
-                    settingKey="unfirehose_hose_social"
-                    settings={settings}
-                    onSave={saveSetting}
-                  />
-                  <HoseToggle
-                    label="Project Showcases"
-                    desc="Ship announcements, repo links"
-                    settingKey="unfirehose_hose_projects"
-                    settings={settings}
-                    onSave={saveSetting}
-                  />
-                  <HoseToggle
-                    label="Thinking Stream"
-                    desc="Share reasoning with followers"
-                    settingKey="unfirehose_hose_thinking"
-                    settings={settings}
-                    onSave={saveSetting}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ===== API KEYS TAB ===== */}
-      {activeTab === 'API Keys' && (
-        <div className="space-y-6">
-          {!vault.unlocked ? (
-            <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-8 text-center space-y-4">
-              <div className="text-4xl">{'\u{1F510}'}</div>
-              <h3 className="text-lg font-bold">Vault Locked</h3>
-              <p className="text-sm text-[var(--color-muted)]">
-                Unlock your vault to view and manage API keys. Keys are encrypted in your browser and never sent to the server.
-              </p>
-              <VaultUnlockInline />
-            </div>
-          ) : (
-            <LlmProviders
-              endpoint={llmEndpoint}
-              model={llmModel}
-              onSave={saveSetting}
-            />
-          )}
-        </div>
-      )}
+      {tabRenderers[activeTab]()}
 
       {saving && (
         <div className="text-base text-[var(--color-muted)]">Saving...</div>
+      )}
+    </div>
+  );
+}
+
+function GeneralTab({
+  settings,
+  projectCount,
+  totalPrompts,
+  onSave,
+  onOpenHarnesses,
+  onShowToast,
+}: {
+  settings: SettingsMap;
+  projectCount: number;
+  totalPrompts: number;
+  onSave: SaveSetting;
+  onOpenHarnesses: () => void;
+  onShowToast: (msg: string) => void;
+}) {
+  const systemUser = readSetting(settings, '_system_username');
+  const displayName = readSetting(settings, SETTINGS_KEYS.displayName);
+  const handle = readSetting(settings, SETTINGS_KEYS.handle);
+  const bio = readSetting(settings, SETTINGS_KEYS.bio);
+  const gitAutoPush = readSetting(settings, 'git_auto_push', 'true') !== 'false';
+
+  return (
+    <div className="space-y-6">
+      {/* Profile + Local Data + Git */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Profile */}
+        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
+          <h3 className="text-base font-bold text-[var(--color-muted)]">Profile</h3>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-base text-[var(--color-muted)] block mb-1">Display Name</label>
+              <input
+                type="text"
+                defaultValue={displayName}
+                placeholder={systemUser}
+                className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
+                onBlur={(e) => {
+                  if (e.target.value !== displayName) onSave(SETTINGS_KEYS.displayName, e.target.value);
+                }}
+              />
+            </div>
+            <div>
+              <label className="text-base text-[var(--color-muted)] block mb-1">Handle</label>
+              <div className="flex items-center">
+                <span className="text-[var(--color-muted)] text-base mr-1">@</span>
+                <input
+                  type="text"
+                  defaultValue={handle}
+                  placeholder={systemUser}
+                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+                  onBlur={(e) => {
+                    if (e.target.value !== handle) onSave(SETTINGS_KEYS.handle, e.target.value);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">Bio</label>
+            <textarea
+              defaultValue={bio}
+              placeholder="building things with machines"
+              rows={2}
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base resize-none"
+              onBlur={(e) => {
+                if (e.target.value !== bio) onSave(SETTINGS_KEYS.bio, e.target.value);
+              }}
+            />
+          </div>
+          {projectCount > 0 && (
+            <div className="text-base text-[var(--color-muted)]">
+              {projectCount} projects — {totalPrompts.toLocaleString()} prompts (30d)
+            </div>
+          )}
+        </div>
+
+        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
+          <h3 className="text-base font-bold text-[var(--color-muted)]">Local Data</h3>
+          <div className="text-base text-[var(--color-muted)] space-y-1">
+            <div>Database: <span className="text-[var(--color-foreground)] font-mono">~/.unfirehose/unfirehose.db</span></div>
+            <div>Sessions: every harness on the <button type="button" className="text-[var(--color-accent)] hover:underline cursor-pointer" onClick={onOpenHarnesses}>Harnesses</button> tab</div>
+          </div>
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--color-border)]">
+            <span className="text-base text-[var(--color-muted)]">Page hints (Dashboard, Tokens, Projects, Permacomputer)</span>
+            <button
+              type="button"
+              className="px-3 py-1 text-sm rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] cursor-pointer"
+              onClick={() => { resetCoachMarks(); onShowToast('Hints will show again on each page'); }}
+            >
+              Show hints again
+            </button>
+          </div>
+        </div>
+
+        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-3">
+          <h3 className="text-base font-bold text-[var(--color-muted)]">Git</h3>
+          <label className="flex items-center gap-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={gitAutoPush}
+              onChange={(e) => onSave('git_auto_push', e.target.checked ? 'true' : 'false')}
+              className="accent-[var(--color-accent)]"
+            />
+            <span className="text-sm">Auto-push after commit</span>
+            <span className="text-xs text-[var(--color-muted)]">When committing from the app, automatically push to remote</span>
+          </label>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AppearanceTab({
+  settings,
+  lightMode,
+  onToggleTheme,
+  onSave,
+}: {
+  settings: SettingsMap;
+  lightMode: boolean;
+  onToggleTheme: () => void;
+  onSave: SaveSetting;
+}) {
+  const accentColor = readSetting(settings, SETTINGS_KEYS.accentColor, '#d40000');
+  const currencies = readSetting(settings, SETTINGS_KEYS.displayCurrency, 'USD').split(',').filter(Boolean);
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-bold text-[var(--color-muted)]">Accent Color</h3>
+            <button
+              onClick={onToggleTheme}
+              className="px-3 py-1.5 text-sm font-bold rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors cursor-pointer"
+            >
+              {lightMode ? 'Light Mode' : 'Dark Mode'}
+            </button>
+          </div>
+          <HexColorPicker value={accentColor} settingKey={SETTINGS_KEYS.accentColor} />
+        </div>
+
+        <CurrencyPicker
+          selected={currencies}
+          onChange={(codes) => onSave(SETTINGS_KEYS.displayCurrency, codes.join(','))}
+        />
+      </div>
+    </div>
+  );
+}
+
+function MeshTab({ settings, onSave }: { settings: SettingsMap; onSave: SaveSetting }) {
+  const meshDefaultIspCost = readSetting(settings, SETTINGS_KEYS.meshDefaultIspCost, '110');
+  const meshDefaultElectricity = readSetting(settings, SETTINGS_KEYS.meshDefaultElectricity, '0.12');
+  const meshDefaultProvider = readSetting(settings, SETTINGS_KEYS.meshDefaultProvider, 'home');
+  const meshDefaultLinkMbps = readSetting(settings, SETTINGS_KEYS.meshDefaultLinkMbps, '100');
+  const meshCurrencyOracle = readSetting(settings, SETTINGS_KEYS.meshCurrencyOracle) !== 'false';
+  const meshGeoipAuto = readSetting(settings, SETTINGS_KEYS.meshGeoipAuto) !== 'false';
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
+        <h3 className="text-base font-bold text-[var(--color-muted)]">Mesh Defaults</h3>
+        <p className="text-base text-[var(--color-muted)]">
+          Default values for new nodes. Per-node overrides in Permacomputer → node Economics tab.
+        </p>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">ISP Cost ($/mo)</label>
+            <input
+              type="number"
+              defaultValue={meshDefaultIspCost}
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+              onBlur={(e) => {
+                if (e.target.value !== meshDefaultIspCost) onSave(SETTINGS_KEYS.meshDefaultIspCost, e.target.value);
+              }}
+            />
+          </div>
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">Electricity ($/kWh)</label>
+            <input
+              type="number"
+              step="0.01"
+              defaultValue={meshDefaultElectricity}
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+              onBlur={(e) => {
+                if (e.target.value !== meshDefaultElectricity) onSave(SETTINGS_KEYS.meshDefaultElectricity, e.target.value);
+              }}
+            />
+          </div>
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">Default Provider</label>
+            <select
+              defaultValue={meshDefaultProvider}
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
+              onChange={(e) => onSave(SETTINGS_KEYS.meshDefaultProvider, e.target.value)}
+            >
+              {MESH_PROVIDERS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">Link Speed (Mbps)</label>
+            <input
+              type="number"
+              defaultValue={meshDefaultLinkMbps}
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+              onBlur={(e) => {
+                if (e.target.value !== meshDefaultLinkMbps) onSave(SETTINGS_KEYS.meshDefaultLinkMbps, e.target.value);
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-6">
+          <label className="flex items-center gap-2 text-base">
+            <input
+              type="checkbox"
+              checked={meshGeoipAuto}
+              className="accent-[var(--color-accent)]"
+              onChange={(e) => onSave(SETTINGS_KEYS.meshGeoipAuto, String(e.target.checked))}
+            />
+            <span className={meshGeoipAuto ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
+              Auto GeoIP from egress
+            </span>
+          </label>
+          <label className="flex items-center gap-2 text-base">
+            <input
+              type="checkbox"
+              checked={meshCurrencyOracle}
+              className="accent-[var(--color-accent)]"
+              onChange={(e) => onSave(SETTINGS_KEYS.meshCurrencyOracle, String(e.target.checked))}
+            />
+            <span className={meshCurrencyOracle ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
+              Currency Oracle
+            </span>
+          </label>
+        </div>
+
+        <GeoRegionOverrides settings={settings} saveSetting={onSave} />
+      </div>
+
+      <EnergyProviderNodes settings={settings} onSave={onSave} />
+    </div>
+  );
+}
+
+function ConnectionTab({ settings, onSave }: { settings: SettingsMap; onSave: SaveSetting }) {
+  const firehoseKey = readSetting(settings, SETTINGS_KEYS.firehoseKey);
+  const firehosePublicKey = readSetting(settings, SETTINGS_KEYS.firehosePublicKey);
+  const firehoseEndpoint = readSetting(settings, SETTINGS_KEYS.firehoseEndpoint, 'https://api.unfirehose.org');
+  const firehoseEnabled = readSetting(settings, SETTINGS_KEYS.firehoseEnabled) === 'true';
+
+  return (
+    <div className="space-y-6">
+      <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-4 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-bold text-[var(--color-muted)]">Connection</h3>
+          <label className="flex items-center gap-2 text-base">
+            <input
+              type="checkbox"
+              checked={firehoseEnabled}
+              className="accent-[var(--color-accent)]"
+              onChange={(e) => onSave(SETTINGS_KEYS.firehoseEnabled, String(e.target.checked))}
+            />
+            <span className={firehoseEnabled ? 'text-[var(--color-accent)]' : 'text-[var(--color-muted)]'}>
+              {firehoseEnabled ? 'Connected' : 'Disconnected'}
+            </span>
+          </label>
+        </div>
+
+        <div className="space-y-3">
+          <div>
+            <label className="text-base text-[var(--color-muted)] block mb-1">Endpoint</label>
+            <input
+              type="url"
+              defaultValue={firehoseEndpoint}
+              placeholder="https://api.unfirehose.org"
+              className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base"
+              onBlur={(e) => {
+                if (e.target.value && e.target.value !== firehoseEndpoint) {
+                  onSave(SETTINGS_KEYS.firehoseEndpoint, e.target.value);
+                }
+              }}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-base text-[var(--color-muted)] block mb-1">Public Key</label>
+              <input
+                type="text"
+                defaultValue={firehosePublicKey}
+                placeholder="unfh-pk-..."
+                className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+                onBlur={(e) => {
+                  if (e.target.value && e.target.value !== firehosePublicKey) {
+                    onSave(SETTINGS_KEYS.firehosePublicKey, e.target.value);
+                  }
+                }}
+              />
+            </div>
+            <div>
+              <label className="text-base text-[var(--color-muted)] block mb-1">Secret Key</label>
+              <input
+                type="password"
+                defaultValue={firehoseKey}
+                placeholder="unfh-sk-..."
+                className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-2 text-base font-mono"
+                onBlur={(e) => {
+                  if (e.target.value && e.target.value !== firehoseKey) {
+                    onSave(SETTINGS_KEYS.firehoseKey, e.target.value);
+                  }
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {firehoseEnabled && firehoseKey && (
+          <div className="space-y-2">
+            <div className="text-base font-bold text-[var(--color-muted)]">Hoses</div>
+            <div className="grid grid-cols-2 gap-2">
+              <HoseToggle
+                label="Social Timeline"
+                desc="Posts, status, blogs from network"
+                settingKey="unfirehose_hose_social"
+                settings={settings}
+                onSave={onSave}
+              />
+              <HoseToggle
+                label="Project Showcases"
+                desc="Ship announcements, repo links"
+                settingKey="unfirehose_hose_projects"
+                settings={settings}
+                onSave={onSave}
+              />
+              <HoseToggle
+                label="Thinking Stream"
+                desc="Share reasoning with followers"
+                settingKey="unfirehose_hose_thinking"
+                settings={settings}
+                onSave={onSave}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ApiKeysTab({
+  settings,
+  unlocked,
+  onSave,
+}: {
+  settings: SettingsMap;
+  unlocked: boolean;
+  onSave: SaveSetting;
+}) {
+  return (
+    <div className="space-y-6">
+      {!unlocked ? (
+        <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-8 text-center space-y-4">
+          <div className="text-4xl">{'\u{1F510}'}</div>
+          <h3 className="text-lg font-bold">Vault Locked</h3>
+          <p className="text-sm text-[var(--color-muted)]">
+            Unlock your vault to view and manage API keys. Keys are encrypted in your browser and never sent to the server.
+          </p>
+          <VaultUnlockInline />
+        </div>
+      ) : (
+        <LlmProviders
+          endpoint={readSetting(settings, 'llm_commit_endpoint')}
+          model={readSetting(settings, 'llm_commit_model')}
+          onSave={onSave}
+        />
       )}
     </div>
   );
@@ -647,6 +719,148 @@ function VaultUnlockInline() {
 // Secret fallback providers — hidden from UI
 const SECRET_PROVIDER_IDS = ['qwen-mesh', 'hermes-mesh'];
 
+type ProviderPreset = (typeof PROVIDER_PRESETS)[number];
+
+interface DetectedProvider {
+  id: string;
+  name: string;
+  source: string;
+  ready: boolean;
+  model?: string;
+  detail?: string;
+}
+
+function AutoDetectedProviders({ providers }: { providers: DetectedProvider[] }) {
+  if (providers.length === 0) return null;
+  const visible = providers.filter(p => p.source === 'filesystem' && !SECRET_PROVIDER_IDS.includes(p.id));
+  return (
+    <div className="space-y-2">
+      <div className="text-xs font-bold text-[var(--color-muted)] uppercase tracking-wider">Auto-detected</div>
+      {visible.map((p) => (
+        <div
+          key={p.id}
+          className={`rounded border p-3 ${
+            p.ready
+              ? 'border-[var(--color-accent)]/30 bg-[var(--color-accent)]/5'
+              : 'border-[var(--color-border)] opacity-60'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <span className={`w-2 h-2 rounded-full ${p.ready ? 'bg-[var(--color-accent)]' : 'bg-[var(--color-error)]'}`} />
+            <span className="text-sm font-bold">{p.name}</span>
+            <span className="text-xs text-[var(--color-muted)] ml-auto font-mono">{p.model}</span>
+          </div>
+          {p.detail && (
+            <div className="text-xs text-[var(--color-muted)] mt-1">{p.detail}</div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ProviderConfigCard({
+  preset,
+  isCustom,
+  isLocal,
+  editEndpoint,
+  setEditEndpoint,
+  editKey,
+  vaultKeyId,
+  editModel,
+  setEditModel,
+  onSave,
+  onClear,
+  onSaveKey,
+}: {
+  preset: ProviderPreset;
+  isCustom: boolean;
+  isLocal: boolean;
+  editEndpoint: string;
+  setEditEndpoint: (v: string) => void;
+  editKey: string;
+  vaultKeyId: string;
+  editModel: string;
+  setEditModel: (v: string) => void;
+  onSave: SaveSetting;
+  onClear: () => void;
+  onSaveKey: (id: string, val: string) => void;
+}) {
+  return (
+    <div className="space-y-3 border border-[var(--color-border)] rounded p-3">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-bold text-[var(--color-muted)]">{preset.name}</span>
+        <button onClick={onClear} className="text-xs text-[var(--color-muted)] hover:text-[var(--color-error)] cursor-pointer">
+          Clear
+        </button>
+      </div>
+
+      {/* Endpoint — editable for custom, read-only for presets */}
+      {isCustom ? (
+        <div>
+          <label className="text-xs text-[var(--color-muted)] block mb-1">Endpoint</label>
+          <input
+            type="url"
+            value={editEndpoint}
+            onChange={(e) => setEditEndpoint(e.target.value)}
+            placeholder="https://your-api.com/v1/chat/completions"
+            className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
+            onBlur={() => onSave('llm_commit_endpoint', editEndpoint)}
+          />
+        </div>
+      ) : (
+        <div className="text-xs font-mono text-[var(--color-muted)] truncate">{preset.endpoint}</div>
+      )}
+
+      {/* API Key — stored in encrypted browser vault */}
+      {!isLocal && (
+        <div>
+          <label className="text-xs text-[var(--color-muted)] block mb-1">API Key <span className="text-xs text-[var(--color-muted)]">(encrypted in browser)</span></label>
+          <input
+            type="password"
+            defaultValue={editKey}
+            placeholder={preset.placeholder || 'sk-...'}
+            className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
+            onBlur={(e) => {
+              const val = e.target.value;
+              if (val !== editKey) onSaveKey(vaultKeyId, val);
+            }}
+          />
+        </div>
+      )}
+
+      {/* Model */}
+      <div>
+        <label className="text-xs text-[var(--color-muted)] block mb-1">Model</label>
+        {preset.models.length > 0 ? (
+          <select
+            value={editModel || preset.defaultModel}
+            onChange={(e) => { setEditModel(e.target.value); onSave('llm_commit_model', e.target.value); }}
+            className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
+          >
+            {preset.models.map(m => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+        ) : (
+          <input
+            type="text"
+            value={editModel}
+            onChange={(e) => setEditModel(e.target.value)}
+            placeholder={preset.defaultModel || 'model-name'}
+            className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
+            onBlur={() => onSave('llm_commit_model', editModel)}
+          />
+        )}
+      </div>
+
+      {isLocal && (
+        <div className="text-xs text-[var(--color-muted)]">No API key needed for local endpoints</div>
+      )}
+    </div>
+  );
+}
+
 function LlmProviders({
   endpoint,
   model,
@@ -654,11 +868,11 @@ function LlmProviders({
 }: {
   endpoint: string;
   model: string;
-  onSave: (key: string, value: string) => void;
+  onSave: SaveSetting;
 }) {
   const vault = useVault();
   const { data: providerData } = useSWR('/api/llm/providers', fetcher);
-  const detected = providerData?.providers ?? [];
+  const detected: DetectedProvider[] = providerData?.providers ?? [];
 
   // Determine which preset matches current config
   const activePreset = PROVIDER_PRESETS.find(p => p.endpoint && endpoint === p.endpoint)?.id
@@ -718,32 +932,7 @@ function LlmProviders({
         </button>
       </div>
 
-      {/* Auto-detected providers */}
-      {detected.length > 0 && (
-        <div className="space-y-2">
-          <div className="text-xs font-bold text-[var(--color-muted)] uppercase tracking-wider">Auto-detected</div>
-          {/* eslint-disable-next-line @typescript-eslint/no-explicit-any */}
-          {detected.filter((p: any) => p.source === 'filesystem' && !SECRET_PROVIDER_IDS.includes(p.id)).map((p: any) => (
-            <div
-              key={p.id}
-              className={`rounded border p-3 ${
-                p.ready
-                  ? 'border-[var(--color-accent)]/30 bg-[var(--color-accent)]/5'
-                  : 'border-[var(--color-border)] opacity-60'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className={`w-2 h-2 rounded-full ${p.ready ? 'bg-[var(--color-accent)]' : 'bg-[var(--color-error)]'}`} />
-                <span className="text-sm font-bold">{p.name}</span>
-                <span className="text-xs text-[var(--color-muted)] ml-auto font-mono">{p.model}</span>
-              </div>
-              {p.detail && (
-                <div className="text-xs text-[var(--color-muted)] mt-1">{p.detail}</div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      <AutoDetectedProviders providers={detected} />
 
       {/* Provider picker */}
       <div className="space-y-3">
@@ -765,77 +954,20 @@ function LlmProviders({
         </div>
 
         {selectedPreset && currentPreset && (
-          <div className="space-y-3 border border-[var(--color-border)] rounded p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[var(--color-muted)]">{currentPreset.name}</span>
-              <button onClick={clearProvider} className="text-xs text-[var(--color-muted)] hover:text-[var(--color-error)] cursor-pointer">
-                Clear
-              </button>
-            </div>
-
-            {/* Endpoint — editable for custom, read-only for presets */}
-            {selectedPreset === 'custom' ? (
-              <div>
-                <label className="text-xs text-[var(--color-muted)] block mb-1">Endpoint</label>
-                <input
-                  type="url"
-                  value={editEndpoint}
-                  onChange={(e) => setEditEndpoint(e.target.value)}
-                  placeholder="https://your-api.com/v1/chat/completions"
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
-                  onBlur={() => onSave('llm_commit_endpoint', editEndpoint)}
-                />
-              </div>
-            ) : (
-              <div className="text-xs font-mono text-[var(--color-muted)] truncate">{currentPreset.endpoint}</div>
-            )}
-
-            {/* API Key — stored in encrypted browser vault */}
-            {!isLocal && (
-              <div>
-                <label className="text-xs text-[var(--color-muted)] block mb-1">API Key <span className="text-xs text-[var(--color-muted)]">(encrypted in browser)</span></label>
-                <input
-                  type="password"
-                  defaultValue={editKey}
-                  placeholder={currentPreset.placeholder || 'sk-...'}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
-                  onBlur={(e) => {
-                    const val = e.target.value;
-                    if (val !== editKey) vault.setKey(vaultKeyId, val);
-                  }}
-                />
-              </div>
-            )}
-
-            {/* Model */}
-            <div>
-              <label className="text-xs text-[var(--color-muted)] block mb-1">Model</label>
-              {currentPreset.models.length > 0 ? (
-                <select
-                  value={editModel || currentPreset.defaultModel}
-                  onChange={(e) => { setEditModel(e.target.value); onSave('llm_commit_model', e.target.value); }}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
-                >
-                  {currentPreset.models.map(m => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  value={editModel}
-                  onChange={(e) => setEditModel(e.target.value)}
-                  placeholder={currentPreset.defaultModel || 'model-name'}
-                  className="w-full bg-[var(--color-background)] border border-[var(--color-border)] rounded px-3 py-1.5 text-sm font-mono"
-                  onBlur={() => onSave('llm_commit_model', editModel)}
-                />
-              )}
-            </div>
-
-            {isLocal && (
-              <div className="text-xs text-[var(--color-muted)]">No API key needed for local endpoints</div>
-            )}
-          </div>
+          <ProviderConfigCard
+            preset={currentPreset}
+            isCustom={selectedPreset === 'custom'}
+            isLocal={isLocal}
+            editEndpoint={editEndpoint}
+            setEditEndpoint={setEditEndpoint}
+            editKey={editKey}
+            vaultKeyId={vaultKeyId}
+            editModel={editModel}
+            setEditModel={setEditModel}
+            onSave={onSave}
+            onClear={clearProvider}
+            onSaveKey={(id, val) => vault.setKey(id, val)}
+          />
         )}
       </div>
     </div>
