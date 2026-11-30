@@ -58,8 +58,8 @@ describe('GET /api/reports/monthly', () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ date: '2026-09-30', rates: { EUR: 0.9 } })));
     const first = await (await get('month=2026-09&tz=UTC&format=csv')).text();
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('https://api.frankfurter.dev/v1/2026-09-30?base=USD&symbols=EUR'), expect.anything());
-    expect(first).toContain('amount_eur');
-    expect(first).toContain('2026-09,Total,,closed month,,207.00,230.00,yes');
+    expect(first).toContain('energy_grade,amount_eur');
+    expect(first).toContain('2026-09,Total,,closed month,,,207.00,230.00,yes');
 
     // The ledger moves and the rate moves; the filed month does not.
     tier = 'default_claude_pro';
