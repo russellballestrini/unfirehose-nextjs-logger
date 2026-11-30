@@ -330,6 +330,35 @@ export function checkHarnesses(list: HarnessFacts[], now: number, docRoot = 'pac
   });
 }
 
+// ---------------------------------------------------------------- backup
+
+export const BACKUP_WARN_DAYS = 7;
+
+export interface BackupFacts {
+  /** Epoch ms of the most recent backup (from settings, metadata, or latest archive), or null if none. */
+  lastBackupAt: number | null;
+}
+
+/**
+ * Green when a backup ran within the last 7 days, yellow when older or missing.
+ */
+export function checkBackup(f: BackupFacts, now: number): Check {
+  const name = 'backup';
+  if (f.lastBackupAt === null || !Number.isFinite(f.lastBackupAt)) {
+    return { name, level: 'yellow', detail: 'no backup recorded', fix: 'make backup' };
+  }
+  const ageMs = Math.max(0, now - f.lastBackupAt);
+  if (ageMs > BACKUP_WARN_DAYS * 86_400_000) {
+    return {
+      name,
+      level: 'yellow',
+      detail: `last backup ${ageWords(ageMs)} (over ${BACKUP_WARN_DAYS}d old)`,
+      fix: 'make backup',
+    };
+  }
+  return { name, level: 'green', detail: `last backup ${ageWords(ageMs)}` };
+}
+
 // ---------------------------------------------------------------- report
 
 const MARK: Record<Level, string> = { green: ' ok ', yellow: 'warn', red: 'FAIL', skip: ' -- ' };

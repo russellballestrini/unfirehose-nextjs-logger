@@ -8,7 +8,8 @@ vi.mock('./db/schema', () => ({ getDb: () => db }));
 vi.mock('./pricing-sync', () => ({ ensurePricingHydrated: () => {} }));
 
 const {
-  buildMonthlyCostReport, monthBounds, previousMonth, costReportCsv, isValidMonth, isValidTimeZone,
+  buildMonthlyCostReport, monthBounds, previousMonth, costReportCsv, costReportMarkdown, costReportHtml,
+  isValidMonth, isValidTimeZone, lowestEnergyGrade,
 } = await import('./cost-report');
 const { nodeEconKey } = await import('./mesh-econ');
 const { refreshEnergyAttribution } = await import('./energy-attribution');
@@ -209,10 +210,105 @@ describe('CSV', () => {
       currency: { code: 'EUR', rate: 0.9, rateDate: '2026-10-30', source: 'ECB via Frankfurter' },
     });
     const rows = costReportCsv(r).trimEnd().split('\r\n');
-    expect(rows[0]).toBe('month,category,item,detail,basis,amount_eur,amount_usd,counted');
-    expect(rows[1]).toBe('2026-10,Subscriptions,Claude Max 20x,monthly plan price for the detected subscription tier,flat,180.00,200.00,yes');
-    expect(rows[2]).toMatch(/^2026-10,Memo,Claude Code usage covered by Claude Max 20x,".*",,27\.00,30\.00,no$/);
-    expect(rows[3]).toBe('2026-10,Total,,closed month,,180.00,200.00,yes');
-    expect(rows[4]).toBe('2026-10,Rate,1 USD = 0.9 EUR,ECB via Frankfurter rate for 2026-10-30,,,,no');
+    expect(rows[0]).toBe('month,category,item,detail,basis,energy_grade,amount_eur,amount_usd,counted');
+    expect(rows[1]).toBe('2026-10,Subscriptions,Claude Max 20x,monthly plan price for the detected subscription tier,flat,,180.00,200.00,yes');
+    expect(rows[2]).toMatch(/^2026-10,Memo,Claude Code usage covered by Claude Max 20x,".*",,,27\.00,30\.00,no$/);
+    expect(rows[3]).toBe('2026-10,Total,,closed month,,,180.00,200.00,yes');
+    expect(rows[4]).toBe('2026-10,Rate,1 USD = 0.9 EUR,ECB via Frankfurter rate for 2026-10-30,,,,,no');
+  });
+});
+
+describe('energy grade (ticket 4013)', () => {
+  const settings = {
+    [nodeEconKey('box-b')]: JSON.stringify({ electricityCostKwh: 0.5, ispCostMonthly: 0 }),
+    [nodeEconKey('box-c')]: JSON.stringify({ electricityCostKwh: 0.5, ispCostMonthly: 0 }),
+  };
+
+  function seedGradeBHost(host: string) {
+    // 1 hour of 15s samples at 100 W + matching grade B buckets in node_energy_15m.
+    const start = Date.parse('2026-10-10T00:00:00Z');
+    for (let i = 0; i <= 240; i++) sample(host, new Date(start + i * 15_000).toISOString(), 100, 0);
+    for (let b = 0; b < 4; b++) {
+      const bucket = new Date(start + b * 15 * 60_000).toISOString().replace('T', ' ').slice(0, 19);
+      db.prepare(`
+        INSERT INTO node_energy_15m (bucket, hostname, sampled_hours, total_wh, gpu_wh, idle_wh, active_wh, attributed_wh, idle_watts, measured_wh, grade)
+        VALUES (?, ?, 0.25, 25, 0, 15, 10, 0, 60, 25, 'B')
+      `).run(bucket, host);
+    }
+  }
+
+  function seedGradeCHost(host: string) {
+    const start = Date.parse('2026-10-10T00:00:00Z');
+    for (let i = 0; i <= 240; i++) sample(host, new Date(start + i * 15_000).toISOString(), 100, 0);
+  }
+
+  it('picks the lowest grade present across mixed inputs', () => {
+    expect(lowestEnergyGrade([])).toBeUndefined();
+    expect(lowestEnergyGrade(['B'])).toBe('B');
+    expect(lowestEnergyGrade(['B', 'C'])).toBe('C');
+    expect(lowestEnergyGrade(['B', 'C', 'D'])).toBe('D');
+    expect(lowestEnergyGrade(['C', 'B'])).toBe('C');
+  });
+
+  it('reports grade B when counters cover a host, and puts it in CSV, Markdown and HTML', () => {
+    seedGradeBHost('box-b');
+    const r = buildMonthlyCostReport(db, { ...base, settings });
+    expect(r.energyGrade).toBe('B');
+    const elec = r.lines.find((l) => l.category === 'electricity')!;
+    expect(elec.energyGrade).toBe('B');
+    expect(elec.detail).toContain('grade B');
+    expect(r.notes.some((n) => n.includes('grade B'))).toBe(true);
+
+    const csv = costReportCsv(r);
+    expect(csv).toContain(',box-b,');
+    expect(csv).toContain(',measured,B,');
+    expect(csv).toContain(',Total,,closed month,,B,');
+
+    const md = costReportMarkdown(r);
+    expect(md).toContain('# Monthly Cost Report — 2026-10');
+    expect(md).toContain('**Energy grade:** grade B (RAPL/NVML counters)');
+    expect(md).toContain('| Electricity (self-hosted) | box-b |');
+    expect(md).toContain('| measured | B |');
+
+    const html = costReportHtml(r);
+    expect(html).toContain('<!doctype html>');
+    expect(html).toContain('<strong>Energy grade:</strong> grade B (RAPL/NVML counters)');
+    expect(html).toContain('<td>measured</td><td>B</td>');
+    expect(html).toContain('<th>B</th>');
+  });
+
+  it('reports the lowest grade present when grade B and grade C hosts mix', () => {
+    seedGradeBHost('box-b');
+    seedGradeCHost('box-c');
+    const r = buildMonthlyCostReport(db, { ...base, settings });
+    expect(r.energyGrade).toBe('C');
+    const byItem = new Map(r.lines.filter((l) => l.category === 'electricity').map((l) => [l.item, l.energyGrade]));
+    expect(byItem.get('box-b')).toBe('B');
+    expect(byItem.get('box-c')).toBe('C');
+    const csv = costReportCsv(r);
+    expect(csv).toContain(',measured,B,');
+    expect(csv).toContain(',measured,C,');
+    expect(csv).toContain(',Total,,closed month,,C,');
+    expect(costReportMarkdown(r)).toContain('**Energy grade:** grade C (integrated watts samples)');
+    expect(costReportHtml(r)).toContain('grade C (integrated watts samples)');
+  });
+
+  it('reports grade D when self-hosted usage has no power samples, and omits grade when no energy figures exist', () => {
+    const s = session('-home-fox-git-acme', 'uncloseai');
+    const id = seedMessage(db, s, { timestamp: '2026-10-03T10:00:00.000Z', model: 'qwen3-coder', inputTokens: 1000, outputTokens: 2000 });
+    db.prepare(`UPDATE messages SET endpoint = 'https://ai.foxhop.net/v1', provider = 'qwen' WHERE id = ?`).run(id);
+    const dReport = buildMonthlyCostReport(db, base);
+    expect(dReport.energyGrade).toBe('D');
+    expect(costReportCsv(dReport)).toContain(',Total,,closed month,,D,');
+    expect(costReportMarkdown(dReport)).toContain('grade D');
+    expect(costReportHtml(dReport)).toContain('grade D');
+
+    // Pure API report without self-hosted models or power snapshots has no energy grade.
+    db.prepare('DELETE FROM messages').run();
+    msg(s, '2026-10-03T10:00:00.000Z', 'claude-opus-5', 1000, 1000, { provider: 'anthropic' });
+    const apiOnly = buildMonthlyCostReport(db, base);
+    expect(apiOnly.energyGrade).toBeUndefined();
+    expect(costReportMarkdown(apiOnly)).not.toContain('**Energy grade:**');
+    expect(costReportHtml(apiOnly)).not.toContain('<strong>Energy grade:</strong>');
   });
 });

@@ -123,76 +123,163 @@ describe('report-orphans', () => {
   }, REPORT_DEADLINE_MS);
 });
 
+function createCrapFixture(baseDir: string) {
+  const fixtureRoot = path.join(baseDir, 'crap-fixture');
+  const pkgDir = path.join(fixtureRoot, 'pkg');
+  const covDir = path.join(pkgDir, 'coverage');
+  fs.mkdirSync(covDir, { recursive: true });
+  const srcFile = path.join(pkgDir, 'sample.ts');
+  fs.writeFileSync(srcFile, [
+    'export function covered(x: number): number {',
+    '  if (x > 10) return x * 2;',
+    '  if (x > 0) return x + 1;',
+    '  return 0;',
+    '}',
+    '',
+    'export function partial(a: boolean, b: boolean, c: boolean): number {',
+    '  let n = 0;',
+    '  if (a) n += 1;',
+    '  if (b) n += 2;',
+    '  if (c) n += 4;',
+    '  return n;',
+    '}',
+    '',
+    'export function uncovered(x: number): string {',
+    '  if (x === 1) return "a";',
+    '  if (x === 2) return "b";',
+    '  if (x === 3) return "c";',
+    '  if (x === 4) return "d";',
+    '  return "other";',
+    '}',
+  ].join('\n'));
+  const covFile = path.join(covDir, 'coverage-final.json');
+  fs.writeFileSync(covFile, JSON.stringify({
+    [srcFile]: {
+      path: srcFile,
+      statementMap: {
+        '0': { start: { line: 2 }, end: { line: 2 } },
+        '1': { start: { line: 3 }, end: { line: 3 } },
+        '2': { start: { line: 4 }, end: { line: 4 } },
+        '3': { start: { line: 8 }, end: { line: 8 } },
+        '4': { start: { line: 9 }, end: { line: 9 } },
+        '5': { start: { line: 10 }, end: { line: 10 } },
+        '6': { start: { line: 11 }, end: { line: 11 } },
+        '7': { start: { line: 12 }, end: { line: 12 } },
+        '8': { start: { line: 16 }, end: { line: 16 } },
+        '9': { start: { line: 17 }, end: { line: 17 } },
+        '10': { start: { line: 18 }, end: { line: 18 } },
+        '11': { start: { line: 19 }, end: { line: 19 } },
+        '12': { start: { line: 20 }, end: { line: 20 } },
+      },
+      s: {
+        '0': 2, '1': 2, '2': 1,
+        '3': 1, '4': 1, '5': 0, '6': 0, '7': 1,
+        '8': 0, '9': 0, '10': 0, '11': 0, '12': 0,
+      },
+      branchMap: {},
+      b: {},
+      fnMap: {},
+      f: {},
+    },
+  }));
+  const tSrc = new Date('2026-10-01T00:00:00Z');
+  const tCov = new Date('2026-10-01T00:05:00Z');
+  fs.utimesSync(srcFile, tSrc, tSrc);
+  fs.utimesSync(covFile, tCov, tCov);
+  return {
+    root: fixtureRoot,
+    srcFile,
+    covFile,
+    workspaces: [{ name: 'fixture-pkg', dir: 'pkg', src: ['.'], tested: true }],
+  };
+}
+
 describe('report-crap', () => {
-  withCoverage('scores every function it measured and writes them worst first', async () => {
+  it('scores every function in a self-contained fixture and writes them worst first', async () => {
+    const fixture = createCrapFixture(out);
     const { main } = await import('./report-crap.ts');
-    main(['--json', jsonAt('crap.json')]);
+    main(['--json', jsonAt('crap.json')], { root: fixture.root, workspaces: fixture.workspaces });
     const r = read('crap.json');
-    expect(r.functions.length).toBeGreaterThan(1000);
+    expect(r.functions.map((f: { name: string }) => f.name)).toEqual(['uncovered', 'partial', 'covered']);
     const craps = r.functions.map((f: { crap: number }) => f.crap);
     expect([...craps].sort((a: number, b: number) => b - a)).toEqual(craps);
-  }, REPORT_DEADLINE_MS);
-
-  withCoverage('scores a fully covered function at exactly its complexity', () => {
-    // This is the property the whole metric rests on, and it is why the
-    // total can never fall below the sum of our complexity. Asserted against
-    // the real report rather than a fixture, so a change to the formula that
-    // breaks it is caught here.
-    const r = read('crap.json');
-    const covered = r.functions.filter((f: { coverage: number }) => f.coverage === 1);
-    expect(covered.length).toBeGreaterThan(100);
-    for (const f of covered.slice(0, 200)) expect(f.crap).toBe(f.complexity);
+    expect(r.stale).toEqual([]);
   });
 
-  withCoverage('never scores a function below its own complexity', () => {
+  it('scores a fully covered function at exactly its complexity', () => {
+    const r = read('crap.json');
+    const covered = r.functions.filter((f: { coverage: number }) => f.coverage === 1);
+    expect(covered).toHaveLength(1);
+    expect(covered[0].crap).toBe(covered[0].complexity);
+  });
+
+  it('never scores a function below its own complexity', () => {
     const r = read('crap.json');
     for (const f of r.functions) expect(f.crap).toBeGreaterThanOrEqual(f.complexity);
   });
 
-  withCoverage('carries the threshold it judged by, and counts what failed it', () => {
-    // The number is meaningless without the threshold that produced it.
+  it('carries the threshold it judged by, and counts what failed it', () => {
     const r = read('crap.json');
     expect(typeof r.threshold).toBe('number');
     expect(r.over).toBe(r.functions.filter((f: { crap: number }) => f.crap > r.threshold).length);
   });
 
-  withCoverage('reports a total that is the sum of what it wrote', async () => {
-    const { main } = await import('./report-crap.ts');
-    main(['--json', jsonAt('crap-total.json')]);
-    const r = read('crap-total.json');
+  it('reports a total that is the sum of what it wrote', () => {
+    const r = read('crap.json');
     const sum = r.functions.reduce((a: number, f: { crap: number }) => a + f.crap, 0);
     expect(r.total).toBeCloseTo(sum, 6);
-  }, REPORT_DEADLINE_MS);
+  });
 
-  withCoverage('honours a threshold given on the command line', async () => {
+  it('honours a threshold given on the command line without reading live repo coverage', async () => {
+    const fixture = createCrapFixture(out);
     const { main } = await import('./report-crap.ts');
-    main(['--threshold', '9999', '--json', jsonAt('crap-high.json')]);
-    expect(read('crap-high.json').threshold).toBe(9999);
+    main(['--threshold', '10', '--json', jsonAt('crap-low.json')], { root: fixture.root, workspaces: fixture.workspaces });
+    expect(read('crap-low.json').threshold).toBe(10);
+    expect(read('crap-low.json').over).toBe(1);
+
+    main(['--threshold', '50', '--json', jsonAt('crap-high.json')], { root: fixture.root, workspaces: fixture.workspaces });
+    expect(read('crap-high.json').threshold).toBe(50);
     expect(read('crap-high.json').over).toBe(0);
-  }, REPORT_DEADLINE_MS);
+  });
 
-  withCoverage('refuses a budget when a workspace was not measured', async () => {
-    // A workspace with no report on disk is silently not scored, and its
-    // complexity leaves the total with it — which reads as an improvement.
-    // This report once showed 9,778 instead of 10,366 because one of four
-    // suites had not finished writing when `make -j4` reached it. A gate
-    // that passes because it measured less is worse than no gate.
+  it('warns when coverage-final.json is older than the newest source file it scores', async () => {
+    const fixture = createCrapFixture(out);
     const { main } = await import('./report-crap.ts');
-    const coverage = await import('./coverage.ts');
-    const real = coverage.loadCoverage();
-    const spy = vi.spyOn(coverage, 'loadCoverage').mockReturnValue({
-      ...real, missing: [{ dir: 'packages/core', tested: true } as never],
-    });
+    const errSpy = vi.mocked(console.error);
+    errSpy.mockClear();
+
+    // Fresh coverage: no staleness warning.
+    main(['--json', jsonAt('crap-fresh.json')], { root: fixture.root, workspaces: fixture.workspaces });
+    expect(errSpy.mock.calls.flat().join('\n')).not.toMatch(/stale coverage/i);
+    expect(read('crap-fresh.json').stale).toEqual([]);
+
+    // Touch source newer than coverage-final.json: emits clear staleness warning.
+    const newer = new Date('2026-10-01T01:00:00Z');
+    fs.utimesSync(fixture.srcFile, newer, newer);
+    errSpy.mockClear();
+    main(['--json', jsonAt('crap-stale.json')], { root: fixture.root, workspaces: fixture.workspaces });
+    const stderr = errSpy.mock.calls.flat().join('\n');
+    expect(stderr).toMatch(/stale coverage/i);
+    expect(stderr).toContain('pkg/sample.ts');
+    expect(read('crap-stale.json').stale).toEqual([{ workspace: 'pkg', newestFile: 'pkg/sample.ts' }]);
+  });
+
+  it('refuses a budget when a workspace was not measured', async () => {
+    const fixture = createCrapFixture(out);
+    const { main } = await import('./report-crap.ts');
+    const withMissing = [
+      ...fixture.workspaces,
+      { name: 'missing-pkg', dir: 'missing', src: ['.'], tested: true },
+    ];
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
-    expect(() => main(['--budget', '999999'])).toThrow('exit');
+    expect(() => main(['--budget', '999999'], { root: fixture.root, workspaces: withMissing })).toThrow('exit');
     // Without a budget it warns and carries on, since a partial number is
     // still worth reading when nothing depends on it.
     exit.mockClear();
-    expect(() => main([])).not.toThrow();
+    expect(() => main([], { root: fixture.root, workspaces: withMissing })).not.toThrow();
     expect(exit).not.toHaveBeenCalled();
-    spy.mockRestore();
     exit.mockRestore();
-  }, REPORT_DEADLINE_MS);
+  });
 
   it('refuses rather than reporting zeros when there is no coverage', async () => {
     // A report of 0% coverage and a report of no measurement look identical
@@ -200,13 +287,13 @@ describe('report-crap', () => {
     const { main } = await import('./report-crap.ts');
     const { loadCoverage } = await import('./coverage.ts');
     const spy = vi.spyOn(await import('./coverage.ts'), 'loadCoverage')
-      .mockReturnValue({ found: [], files: new Map() } as ReturnType<typeof loadCoverage>);
+      .mockReturnValue({ found: [], missing: [], files: new Map(), mtimes: new Map() } as ReturnType<typeof loadCoverage>);
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
     expect(() => main([])).toThrow('exit');
     expect(exit).toHaveBeenCalledWith(1);
     spy.mockRestore();
     exit.mockRestore();
-  }, REPORT_DEADLINE_MS);
+  });
 });
 
 describe('report-coverage', () => {
@@ -269,34 +356,25 @@ describe('budgets', () => {
     return { code: res.status, out: (res.stdout ?? '') + (res.stderr ?? '') };
   };
 
-  // The crap budget is checked in-process rather than by spawning. Under
-  // `make coverage -j4` and inside this suite's own coverage run, one
-  // workspace's report is legitimately absent from disk for a few seconds,
-  // and report-crap now refuses a budget against a partial measurement —
-  // correctly. Spawning here would be a race, not a test.
-  const crapWithFullCoverage = async () => {
-    const coverage = await import('./coverage.ts');
-    const real = coverage.loadCoverage();
-    return vi.spyOn(coverage, 'loadCoverage').mockReturnValue({ ...real, missing: [] });
-  };
-
-  withCoverage('fails the build when crap is over its budget', async () => {
+  // Checked in-process against our own fixture so neither stale coverage on
+  // disk nor parallel workspace coverage runs can flake or mask a regression.
+  it('fails the build when crap is over its budget', async () => {
+    const fixture = createCrapFixture(out);
     const { main } = await import('./report-crap.ts');
-    const spy = await crapWithFullCoverage();
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
-    expect(() => main(['--budget', '1'])).toThrow('exit');
+    expect(() => main(['--budget', '1'], { root: fixture.root, workspaces: fixture.workspaces })).toThrow('exit');
     expect(exit).toHaveBeenCalledWith(1);
-    spy.mockRestore(); exit.mockRestore();
-  }, REPORT_DEADLINE_MS);
+    exit.mockRestore();
+  });
 
-  withCoverage('passes, and says so, when crap is under it', async () => {
+  it('passes, and says so, when crap is under it', async () => {
+    const fixture = createCrapFixture(out);
     const { main } = await import('./report-crap.ts');
-    const spy = await crapWithFullCoverage();
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
-    expect(() => main(['--budget', '999999'])).not.toThrow();
+    expect(() => main(['--budget', '1000'], { root: fixture.root, workspaces: fixture.workspaces })).not.toThrow();
     expect(exit).not.toHaveBeenCalled();
-    spy.mockRestore(); exit.mockRestore();
-  }, REPORT_DEADLINE_MS);
+    exit.mockRestore();
+  });
 
   it('fails the build when duplication is over its budget', () => {
     const r = run('report-dupes.ts', ['--budget', '1']);

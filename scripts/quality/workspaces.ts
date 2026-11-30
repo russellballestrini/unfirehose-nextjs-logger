@@ -85,9 +85,9 @@ export function walk(dir: string, out: string[] = []): string[] {
 }
 
 /** Absolute paths of every source file in a workspace. */
-export function sourcesOf(ws: Workspace, { tests = false } = {}): string[] {
+export function sourcesOf(ws: Workspace, { tests = false, root = ROOT } = {}): string[] {
   const files: string[] = [];
-  for (const rel of ws.src) walk(path.join(ROOT, ws.dir, rel), files);
+  for (const rel of ws.src) walk(path.join(root, ws.dir, rel), files);
   return files.filter((f) => (tests ? isSource(f) || isTest(f) : isSource(f))).sort();
 }
 

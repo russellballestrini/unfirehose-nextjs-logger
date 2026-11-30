@@ -20,10 +20,11 @@ import { knownProjectRoots } from '@unturf/unfirehose/db/project-roots';
 import { UNFIREHOSE_DIR } from '@unturf/unfirehose/db/data-dir';
 import {
   type Check, type PortOwner, type ProcessInfo,
-  checkNode, ciNodeVersion, dockerNodeVersion, checkSqlite, checkDataDir, checkDisk,
+  checkNode, ciNodeVersion, dockerNodeVersion, checkSqlite, checkDataDir, checkDisk, checkBackup,
   parseSs, parseLsof, classifyPort, findDevStack, classifyWorker, checkHarnesses,
   formatReport, exitCode,
 } from './doctor-checks';
+import { BACKUP_EXT, BACKUP_PREFIX, LAST_BACKUP_FILE, LAST_BACKUP_SETTING } from './backup';
 
 const PORT = 3000;
 
@@ -189,12 +190,56 @@ function workerCheck(): Check {
   return classifyWorker(known, findDevStack(processes(), process.pid));
 }
 
+function lastBackupMsFromDb(dbPath: string): number | null {
+  if (!existsSync(dbPath)) return null;
+  try {
+    const req = createRequire(path.join(repoRoot, 'packages/core/package.json'));
+    const Database = req('better-sqlite3');
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(LAST_BACKUP_SETTING) as { value: string } | undefined;
+      const ms = row ? Date.parse(row.value) : NaN;
+      return Number.isFinite(ms) ? ms : null;
+    } finally {
+      db.close();
+    }
+  } catch { return null; }
+}
+
+function lastBackupMsFromFiles(dir: string): number | null {
+  let newest: number | null = null;
+  const raw = readText(path.join(dir, LAST_BACKUP_FILE));
+  if (raw) {
+    try {
+      const ms = Date.parse(JSON.parse(raw).lastBackupAt ?? '');
+      if (Number.isFinite(ms)) newest = ms;
+    } catch { /* ignore */ }
+  }
+  const backupsDir = path.join(dir, 'backups');
+  if (existsSync(backupsDir)) {
+    try {
+      for (const name of readdirSync(backupsDir)) {
+        if (!name.startsWith(BACKUP_PREFIX) || !name.endsWith(BACKUP_EXT)) continue;
+        const m = statSync(path.join(backupsDir, name)).mtimeMs;
+        if (newest === null || m > newest) newest = m;
+      }
+    } catch { /* ignore */ }
+  }
+  return newest;
+}
+
+function backupCheck(dir: string, dbPath: string): Check {
+  const candidates = [lastBackupMsFromDb(dbPath), lastBackupMsFromFiles(dir)].filter((v): v is number => v !== null);
+  const lastBackupAt = candidates.length ? Math.max(...candidates) : null;
+  return checkBackup({ lastBackupAt }, Date.now());
+}
+
 // ---------------------------------------------------------------- main
 
 async function main() {
   const checks: Check[] = [nodeCheck(), sqliteCheck()];
   const { checks: dirChecks, dbPath } = dataDirChecks();
-  checks.push(...dirChecks, diskCheck(dbPath));
+  checks.push(...dirChecks, diskCheck(dbPath), backupCheck(UNFIREHOSE_DIR, dbPath));
   checks.push(classifyPort(PORT, await portInUse(PORT), portOwners(PORT)));
   checks.push(workerCheck());
   checks.push(...checkHarnesses(detectHarnesses({ projectRoots: projectRoots(dbPath) }), Date.now()));

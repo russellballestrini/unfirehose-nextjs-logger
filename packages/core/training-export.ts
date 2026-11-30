@@ -305,25 +305,17 @@ function closeTurn(turn: Turn): SftMessage[] {
   return out.slice(0, last + 1);
 }
 
-/**
- * Stream our sessions as SFT examples. `stats`, when given, is filled as the
- * generator runs; read it after the last example.
- */
-export function* exportTrainingSet(
-  db: Database.Database,
-  filters: TrainingExportFilters = {},
-  stats: TrainingExportStats = emptyTrainingExportStats(),
-): Generator<SftExample> {
-  const policy: ToolErrorPolicy = filters.toolErrors ?? 'turn';
-  const withTools = filters.tools !== false;
-  const withReasoning = filters.reasoning === true;
-  const limit = filters.limit && filters.limit > 0 ? filters.limit : Infinity;
+interface SessionQuery {
+  stmt: Database.Statement;
+  args: unknown[];
+}
 
+function buildSessionsQuery(db: Database.Database, filters: TrainingExportFilters): SessionQuery | null {
   const where: string[] = ['s.id > ?'];
   const args: unknown[] = [];
   if (filters.project) {
     const id = resolveProjectId(db, filters.project);
-    if (id === null) return;
+    if (id === null) return null;
     where.push('s.project_id = ?');
     args.push(id);
   }
@@ -344,13 +336,199 @@ export function* exportTrainingSet(
     where.push(`EXISTS (SELECT 1 FROM messages mm WHERE mm.session_id = s.id AND mm.type = 'assistant' AND mm.model = ?)`);
     args.push(filters.model);
   }
-  const sessionsStmt = db.prepare(
+  const stmt = db.prepare(
     `SELECT s.id, s.session_uuid, COALESCE(s.harness, 'claude-code') AS harness,
             COALESCE(s.created_at, s.updated_at) AS started_at, p.display_name AS project
        FROM sessions s JOIN projects p ON p.id = s.project_id
       WHERE ${where.join(' AND ')}
       ORDER BY s.id LIMIT ${PAGE}`,
   );
+  return { stmt, args };
+}
+
+interface CollectOptions {
+  policy: ToolErrorPolicy;
+  withTools: boolean;
+  withReasoning: boolean;
+  maxTurns?: number;
+}
+
+interface CollectedSession {
+  kept: SftMessage[][];
+  models: Set<string>;
+  tooMany: boolean;
+  sessionErrored: boolean;
+  droppedForErrors: number;
+}
+
+function lastOrNewAssistant(turn: Turn): Extract<SftMessage, { role: 'assistant' }> {
+  const last = turn.messages[turn.messages.length - 1];
+  if (last?.role === 'assistant') return last;
+  const m: SftMessage = { role: 'assistant', content: '' };
+  turn.messages.push(m);
+  return m;
+}
+
+function appendAssistantBlock(turn: Turn, row: BlockRow, opts: CollectOptions): void {
+  const bt = row.block_type!;
+  if (bt === 'text' && row.text_content) {
+    let a = lastOrNewAssistant(turn);
+    if (a.tool_calls?.length) { a = { role: 'assistant', content: '' }; turn.messages.push(a); }
+    a.content = a.content ? `${a.content}\n\n${row.text_content}` : row.text_content;
+    return;
+  }
+  if (isReasoning(bt) && opts.withReasoning && row.text_content) {
+    const a = lastOrNewAssistant(turn);
+    a.reasoning_content = a.reasoning_content ? `${a.reasoning_content}\n\n${row.text_content}` : row.text_content;
+    return;
+  }
+  if (isToolCall(bt) && opts.withTools && row.tool_use_id && row.tool_name) {
+    const a = lastOrNewAssistant(turn);
+    (a.tool_calls ??= []).push({
+      id: row.tool_use_id, type: 'function',
+      function: { name: row.tool_name, arguments: row.tool_input ?? '{}' },
+    });
+  }
+}
+
+function collectSessionTurns(rows: Iterable<BlockRow>, opts: CollectOptions): CollectedSession {
+  const kept: SftMessage[][] = [];
+  const models = new Set<string>();
+  let turn: Turn | null = null;
+  let lastMessageId = -1;
+  let userText: string[] | null = null;
+  let tooMany = false;
+  let sessionErrored = false;
+  let droppedForErrors = 0;
+
+  const flushUser = () => {
+    if (userText && userText.length && turn) turn.messages.unshift({ role: 'user', content: userText.join('\n\n') });
+    userText = null;
+  };
+  // A turn is judged as soon as the next one starts, so `kept` is exact
+  // while we read and a session past maxTurns stops being read.
+  const finishTurn = () => {
+    flushUser();
+    if (!turn) return;
+    const t = turn;
+    turn = null;
+    if (t.errored) sessionErrored = true;
+    if (opts.policy === 'turn' && t.errored) { droppedForErrors++; return; }
+    const msgs = closeTurn(t);
+    if (msgs.length >= 2 && msgs[0].role === 'user') kept.push(msgs);
+  };
+
+  // Raw strings first: redaction runs once a session is kept, so a
+  // skipped session never adds to the redaction counts.
+  for (const row of rows) {
+    const isNewMessage = row.message_id !== lastMessageId;
+    lastMessageId = row.message_id;
+    const bt = row.block_type;
+    if (!bt) continue;
+    if (row.type === 'user') {
+      if (bt === 'text' && row.text_content) {
+        if (isNewMessage || userText === null) {
+          finishTurn();
+          if (opts.maxTurns && kept.length > opts.maxTurns) { tooMany = true; break; }
+          if (opts.policy === 'session' && sessionErrored) break;
+          turn = { messages: [], errored: false };
+          userText = [];
+        }
+        userText.push(row.text_content);
+      } else if (isToolResult(bt) && turn) {
+        if (row.is_error) turn.errored = true;
+        if (opts.withTools && row.tool_use_id) {
+          turn.messages.push({ role: 'tool', tool_call_id: row.tool_use_id, content: row.text_content ?? '' });
+        }
+      }
+      continue;
+    }
+    if (!turn) continue; // a reply before any prompt has nothing to answer
+    flushUser();
+    if (row.model) models.add(row.model);
+    appendAssistantBlock(turn, row, opts);
+  }
+  finishTurn();
+  return { kept, models, tooMany, sessionErrored, droppedForErrors };
+}
+
+function recordSkipIfRejected(
+  collected: CollectedSession,
+  filters: TrainingExportFilters,
+  policy: ToolErrorPolicy,
+  stats: TrainingExportStats,
+): boolean {
+  if (collected.tooMany) { stats.skipped.tooManyTurns++; return true; }
+  if (policy === 'session' && collected.sessionErrored) { stats.skipped.toolErrors++; return true; }
+  if (collected.kept.length === 0) {
+    if (collected.droppedForErrors > 0) stats.skipped.toolErrors++;
+    else stats.skipped.empty++;
+    return true;
+  }
+  if (filters.minTurns && collected.kept.length < filters.minTurns) { stats.skipped.tooFewTurns++; return true; }
+  if (filters.maxTurns && collected.kept.length > filters.maxTurns) { stats.skipped.tooManyTurns++; return true; }
+  return false;
+}
+
+function redactToolCall(c: SftToolCall, redact: (s: string) => string): SftToolCall {
+  let args: string;
+  try { args = JSON.stringify(redactDeep(JSON.parse(c.function.arguments), redact)); }
+  catch { args = redact(c.function.arguments); }
+  return { id: redact(c.id), type: 'function', function: { name: redact(c.function.name), arguments: args } };
+}
+
+function redactMessage(
+  m: SftMessage,
+  toolResultMaxChars: number | undefined,
+  redact: (s: string) => string,
+  stats: TrainingExportStats,
+): SftMessage {
+  if (m.role === 'user') return { role: 'user', content: redact(m.content) };
+  if (m.role === 'tool') {
+    stats.toolResults++;
+    return { role: 'tool', tool_call_id: redact(m.tool_call_id), content: redact(truncate(m.content, toolResultMaxChars)) };
+  }
+  const out: SftMessage = { role: 'assistant', content: redact(m.content) };
+  if (m.reasoning_content) out.reasoning_content = redact(m.reasoning_content);
+  if (m.tool_calls) {
+    out.tool_calls = m.tool_calls.map((c) => redactToolCall(c, redact));
+    stats.toolCalls += out.tool_calls.length;
+  }
+  return out;
+}
+
+function createRedactor(stats: TrainingExportStats): (s: string) => string {
+  return (s: string): string => {
+    const { text, counts } = redactForExport(s);
+    for (const [k, n] of Object.entries(counts)) {
+      stats.redactions[k] = (stats.redactions[k] ?? 0) + n;
+      stats.redactionsTotal += n;
+    }
+    return text;
+  };
+}
+
+/**
+ * Stream our sessions as SFT examples. `stats`, when given, is filled as the
+ * generator runs; read it after the last example.
+ */
+export function* exportTrainingSet(
+  db: Database.Database,
+  filters: TrainingExportFilters = {},
+  stats: TrainingExportStats = emptyTrainingExportStats(),
+): Generator<SftExample> {
+  const policy: ToolErrorPolicy = filters.toolErrors ?? 'turn';
+  const collectOpts: CollectOptions = {
+    policy,
+    withTools: filters.tools !== false,
+    withReasoning: filters.reasoning === true,
+    maxTurns: filters.maxTurns,
+  };
+  const limit = filters.limit && filters.limit > 0 ? filters.limit : Infinity;
+
+  const query = buildSessionsQuery(db, filters);
+  if (!query) return;
+
   // Through the cold reader: with a retention window set, an older block's
   // text lives in content_blocks_cold and its own columns read NULL.
   const rowsStmt = db.prepare(
@@ -360,137 +538,22 @@ export function* exportTrainingSet(
       WHERE m.session_id = ? AND m.type IN ('user', 'assistant') AND COALESCE(m.is_sidechain, 0) = 0
       ORDER BY m.id, cb.position`,
   );
-
-  const redact = (s: string): string => {
-    const { text, counts } = redactForExport(s);
-    for (const [k, n] of Object.entries(counts)) {
-      stats.redactions[k] = (stats.redactions[k] ?? 0) + n;
-      stats.redactionsTotal += n;
-    }
-    return text;
-  };
+  const redact = createRedactor(stats);
 
   let cursor = 0;
   for (;;) {
-    const page = sessionsStmt.all(cursor, ...args) as SessionRow[];
+    const page = query.stmt.all(cursor, ...query.args) as SessionRow[];
     if (page.length === 0) return;
     cursor = page[page.length - 1].id;
 
     for (const session of page) {
       stats.sessionsScanned++;
-      const kept: SftMessage[][] = [];
-      const models = new Set<string>();
-      let turn: Turn | null = null;
-      let lastMessageId = -1;
-      let userText: string[] | null = null;
-      let tooMany = false;
-      let sessionErrored = false;
-      let droppedForErrors = 0;
-
-      const flushUser = () => {
-        if (userText && userText.length && turn) turn.messages.unshift({ role: 'user', content: userText.join('\n\n') });
-        userText = null;
-      };
-      // A turn is judged as soon as the next one starts, so `kept` is exact
-      // while we read and a session past maxTurns stops being read.
-      const finishTurn = () => {
-        flushUser();
-        if (!turn) return;
-        const t = turn;
-        turn = null;
-        if (t.errored) sessionErrored = true;
-        if (policy === 'turn' && t.errored) { droppedForErrors++; return; }
-        const msgs = closeTurn(t);
-        if (msgs.length >= 2 && msgs[0].role === 'user') kept.push(msgs);
-      };
-      const assistant = (): Extract<SftMessage, { role: 'assistant' }> => {
-        const last = turn!.messages[turn!.messages.length - 1];
-        if (last?.role === 'assistant') return last;
-        const m: SftMessage = { role: 'assistant', content: '' };
-        turn!.messages.push(m);
-        return m;
-      };
-
-      // Raw strings first: redaction runs once a session is kept, so a
-      // skipped session never adds to the redaction counts.
-      for (const row of rowsStmt.iterate(session.id) as Iterable<BlockRow>) {
-        const isNewMessage = row.message_id !== lastMessageId;
-        lastMessageId = row.message_id;
-        const bt = row.block_type;
-        if (!bt) continue;
-        if (row.type === 'user') {
-          if (bt === 'text' && row.text_content) {
-            if (isNewMessage || userText === null) {
-              // A user line with text starts a turn.
-              finishTurn();
-              if (filters.maxTurns && kept.length > filters.maxTurns) { tooMany = true; break; }
-              if (policy === 'session' && sessionErrored) break;
-              turn = { messages: [], errored: false };
-              userText = [];
-            }
-            userText!.push(row.text_content);
-          } else if (isToolResult(bt) && turn) {
-            if (row.is_error) turn.errored = true;
-            if (withTools && row.tool_use_id) {
-              turn.messages.push({ role: 'tool', tool_call_id: row.tool_use_id, content: row.text_content ?? '' });
-            }
-          }
-          continue;
-        }
-        // assistant
-        if (!turn) continue; // a reply before any prompt has nothing to answer
-        flushUser();
-        if (row.model) models.add(row.model);
-        if (bt === 'text' && row.text_content) {
-          let a = assistant();
-          if (a.tool_calls?.length) { a = { role: 'assistant', content: '' }; turn.messages.push(a); }
-          a.content = a.content ? `${a.content}\n\n${row.text_content}` : row.text_content;
-        } else if (isReasoning(bt) && withReasoning && row.text_content) {
-          const a = assistant();
-          a.reasoning_content = a.reasoning_content ? `${a.reasoning_content}\n\n${row.text_content}` : row.text_content;
-        } else if (isToolCall(bt) && withTools && row.tool_use_id && row.tool_name) {
-          const a = assistant();
-          (a.tool_calls ??= []).push({
-            id: row.tool_use_id, type: 'function',
-            function: { name: row.tool_name, arguments: row.tool_input ?? '{}' },
-          });
-        }
-      }
-      finishTurn();
-
-      if (tooMany) { stats.skipped.tooManyTurns++; continue; }
-      if (policy === 'session' && sessionErrored) { stats.skipped.toolErrors++; continue; }
-      if (kept.length === 0) {
-        if (droppedForErrors > 0) stats.skipped.toolErrors++;
-        else stats.skipped.empty++;
-        continue;
-      }
-      if (filters.minTurns && kept.length < filters.minTurns) { stats.skipped.tooFewTurns++; continue; }
-      if (filters.maxTurns && kept.length > filters.maxTurns) { stats.skipped.tooManyTurns++; continue; }
+      const collected = collectSessionTurns(rowsStmt.iterate(session.id) as Iterable<BlockRow>, collectOpts);
+      if (recordSkipIfRejected(collected, filters, policy, stats)) continue;
 
       const messages: SftMessage[] = [];
-      for (const msgs of kept) {
-        for (const m of msgs) {
-          if (m.role === 'user') {
-            messages.push({ role: 'user', content: redact(m.content) });
-          } else if (m.role === 'tool') {
-            messages.push({ role: 'tool', tool_call_id: redact(m.tool_call_id), content: redact(truncate(m.content, filters.toolResultMaxChars)) });
-            stats.toolResults++;
-          } else {
-            const out: SftMessage = { role: 'assistant', content: redact(m.content) };
-            if (m.reasoning_content) out.reasoning_content = redact(m.reasoning_content);
-            if (m.tool_calls) {
-              out.tool_calls = m.tool_calls.map((c) => {
-                let args: string;
-                try { args = JSON.stringify(redactDeep(JSON.parse(c.function.arguments), redact)); }
-                catch { args = redact(c.function.arguments); }
-                return { id: redact(c.id), type: 'function', function: { name: redact(c.function.name), arguments: args } };
-              });
-              stats.toolCalls += out.tool_calls.length;
-            }
-            messages.push(out);
-          }
-        }
+      for (const turnMsgs of collected.kept) {
+        for (const m of turnMsgs) messages.push(redactMessage(m, filters.toolResultMaxChars, redact, stats));
       }
 
       const example: SftExample = { messages };
@@ -499,14 +562,14 @@ export function* exportTrainingSet(
           session: session.session_uuid,
           project: redact(session.project),
           harness: session.harness,
-          models: [...models].sort(),
+          models: [...collected.models].sort(),
           startedAt: session.started_at,
-          turns: kept.length,
+          turns: collected.kept.length,
         };
       }
       stats.examples++;
-      stats.turnsDroppedForToolErrors += droppedForErrors;
-      stats.turns += kept.length;
+      stats.turnsDroppedForToolErrors += collected.droppedForErrors;
+      stats.turns += collected.kept.length;
       stats.messages += messages.length;
       yield example;
       if (stats.examples >= limit) return;

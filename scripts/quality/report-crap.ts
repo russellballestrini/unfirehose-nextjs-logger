@@ -20,19 +20,30 @@
  */
 
 import path from 'path';
-import { ROOT, WORKSPACES, sourcesOf, workspaceOf } from './workspaces.ts';
+import { ROOT, WORKSPACES, sourcesOf, type Workspace } from './workspaces.ts';
 import { complexityOfAll } from './complexity.ts';
-import { loadCoverage, coverageOfRange } from './coverage.ts';
+import { loadCoverage, coverageOfRange, findStaleCoverage } from './coverage.ts';
 import { crapScore, coverageNeeded, CRAP_THRESHOLD } from './crap.ts';
 import { args, table, heading, dim, bold, grade, writeJson, checkBudget } from './render.ts';
 
+export interface CrapMainOptions {
+  /** Alternate repo root (used by fixture tests so they never read live repo coverage). */
+  root?: string;
+  /** Workspaces under `root` to measure. */
+  workspaces?: Workspace[];
+}
+
 /** The report as a function — see `args` in render.ts for why. */
-export function main(argv: string[] = process.argv.slice(2)): void {
+export function main(argv: string[] = process.argv.slice(2), opts?: CrapMainOptions): void {
   const flags = args(argv);
   const top = flags.num('top', 30);
   const threshold = flags.num('threshold', CRAP_THRESHOLD);
+  const root = opts?.root ?? ROOT;
+  const allWorkspaces = opts?.workspaces ?? WORKSPACES;
 
-  const cov = loadCoverage();
+  const cov = opts?.root || opts?.workspaces
+    ? loadCoverage(allWorkspaces.filter((w) => w.tested), root)
+    : loadCoverage();
   if (cov.found.length === 0) {
     console.error('No coverage on disk — CRAP needs it. Run `make coverage` first.');
     process.exit(1);
@@ -54,8 +65,22 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     }
   }
 
-  const measured = WORKSPACES.filter((ws) => cov.found.some((f) => f.dir === ws.dir));
-  const files = measured.flatMap((ws) => sourcesOf(ws));
+  const measured = allWorkspaces.filter((ws) => cov.found.some((f) => f.dir === ws.dir));
+  const files = measured.flatMap((ws) => sourcesOf(ws, { root }));
+
+  const stale = findStaleCoverage(measured, files, cov.mtimes, root);
+  for (const s of stale) {
+    console.error(
+      `\n  warning: stale coverage for ${s.workspace} — coverage-final.json is older than ${s.newestFile}. Run \`make coverage\` to refresh.`,
+    );
+  }
+
+  const wsDirOf = (file: string) => {
+    const r = path.relative(root, file);
+    return measured
+      .filter((ws) => r === ws.dir || r.startsWith(`${ws.dir}/`))
+      .sort((a, b) => b.dir.length - a.dir.length)[0]?.dir;
+  };
 
   const scored = complexityOfAll(files)
     .map((fn) => {
@@ -80,7 +105,7 @@ export function main(argv: string[] = process.argv.slice(2)): void {
       { header: 'median', align: 'right' },
     ],
     measured.map((ws) => {
-      const mine = scored.filter((f) => workspaceOf(f.file)?.dir === ws.dir);
+      const mine = scored.filter((f) => wsDirOf(f.file) === ws.dir);
       if (mine.length === 0) return [ws.dir, dim('—'), '', '', ''];
       const over = mine.filter((f) => f.crap > threshold).length;
       const sorted = [...mine].map((f) => f.crap).sort((a, b) => a - b);
@@ -146,6 +171,7 @@ export function main(argv: string[] = process.argv.slice(2)): void {
       threshold,
       total,
       over: failing.length,
+      stale: stale.map((s) => ({ workspace: s.workspace, newestFile: s.newestFile })),
       functions: scored.map((f) => ({
         path: f.path, name: f.name, line: f.line,
         complexity: f.complexity, coverage: f.coverage, crap: f.crap,

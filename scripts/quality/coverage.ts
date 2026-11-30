@@ -34,13 +34,22 @@ export interface FileCoverage {
   raw: IstanbulFile;
 }
 
-interface CoverageSet {
+export interface CoverageSet {
   /** Keyed by path relative to our repo root. */
   files: Map<string, FileCoverage>;
   /** Workspaces whose report was found. */
   found: Workspace[];
   /** Workspaces that claim a suite but have no report on disk. */
   missing: Workspace[];
+  /** mtimeMs of each found workspace's coverage-final.json, keyed by ws.dir. */
+  mtimes: Map<string, number>;
+}
+
+export interface StaleCoverage {
+  workspace: string;
+  reportMtime: number;
+  newestFile: string;
+  newestMtime: number;
 }
 
 const pct = (c: { covered: number; total: number }) =>
@@ -48,8 +57,8 @@ const pct = (c: { covered: number; total: number }) =>
 
 export const percent = pct;
 
-export function reportPath(ws: Workspace): string {
-  return path.join(ROOT, ws.dir, 'coverage', 'coverage-final.json');
+export function reportPath(ws: Workspace, root = ROOT): string {
+  return path.join(root, ws.dir, 'coverage', 'coverage-final.json');
 }
 
 function readOne(file: string): IstanbulFile[] {
@@ -86,18 +95,20 @@ function summarise(f: IstanbulFile): FileCoverage {
 }
 
 /** Every coverage report on disk, merged into one lookup. */
-export function loadCoverage(only?: Workspace[]): CoverageSet {
+export function loadCoverage(only?: Workspace[], root = ROOT): CoverageSet {
   const files = new Map<string, FileCoverage>();
   const found: Workspace[] = [];
   const missing: Workspace[] = [];
+  const mtimes = new Map<string, number>();
 
   for (const ws of only ?? WORKSPACES.filter((w) => w.tested)) {
-    const report = reportPath(ws);
+    const report = reportPath(ws, root);
     if (!fs.existsSync(report)) {
       missing.push(ws);
       continue;
     }
     found.push(ws);
+    mtimes.set(ws.dir, fs.statSync(report).mtimeMs);
     for (const f of readOne(report)) {
       const summary = summarise(f);
       // A file measured by two suites keeps the more favourable reading:
@@ -109,7 +120,41 @@ export function loadCoverage(only?: Workspace[]): CoverageSet {
     }
   }
 
-  return { files, found, missing };
+  return { files, found, missing, mtimes };
+}
+
+/**
+ * Workspaces whose coverage-final.json is older than the newest source file
+ * scored in that workspace.
+ */
+export function findStaleCoverage(
+  workspaces: Workspace[],
+  files: string[],
+  mtimes: Map<string, number> | undefined,
+  root = ROOT,
+): StaleCoverage[] {
+  if (!mtimes || mtimes.size === 0) return [];
+  const stale: StaleCoverage[] = [];
+  for (const ws of workspaces) {
+    const reportMtime = mtimes.get(ws.dir);
+    if (reportMtime === undefined) continue;
+    let newestMtime = -1;
+    let newestFile = '';
+    for (const file of files) {
+      const r = path.relative(root, file);
+      if (r !== ws.dir && !r.startsWith(`${ws.dir}/`)) continue;
+      try {
+        const m = fs.statSync(file).mtimeMs;
+        if (m > newestMtime) { newestMtime = m; newestFile = r; }
+      } catch {
+        // file vanished mid-run
+      }
+    }
+    if (newestMtime > reportMtime) {
+      stale.push({ workspace: ws.dir, reportMtime, newestFile, newestMtime });
+    }
+  }
+  return stale;
 }
 
 /**

@@ -411,4 +411,30 @@ describe('target rules', () => {
       expect(classifyShell(cmd).flags, cmd).toContain('destructive');
     }
   });
+
+  it('covers git rule table and infrastructure/command branches', () => {
+    for (const cmd of [
+      'git filter-branch --tree-filter "rm -f k" HEAD',
+      'git filter-repo --path secret --invert-paths',
+      'git reflog expire --expire=now --all',
+      'git push --mirror origin',
+      'git push origin :stale-branch',
+      'git branch -d -f unmerged',
+      'git restore :/',
+      'rsync -av --delete ./ /etc',
+      'kubectl delete ns staging',
+      'podman volume prune -f',
+      'docker volume rm db_data',
+      'wipefs -a /dev/sdb',
+    ]) {
+      expect(classifyShell(cmd).flags, cmd).toContain('destructive');
+    }
+    expect(classifyShell('git push --force-if-includes origin main').flags).toContain('force-with-lease');
+    expect(classifyShell('pacman -Syu').kind).toBe('network');
+    expect(classifyShell('tar -xf archive.tar.gz').kind).toBe('fs-write');
+    expect(classifyShell('perl -pi -e "s/a/b/" app.txt').kind).toBe('fs-write');
+    expect(classifyShell('cat < input.txt')).toMatchObject({ kind: 'fs-read', paths: ['input.txt'] });
+    expect(classifyShell('tee -a /etc/hosts').flags).not.toContain('destructive');
+    expect(classifyShell('mosh fox@box.lan uptime').paths).toEqual(['fox@box.lan']);
+  });
 });

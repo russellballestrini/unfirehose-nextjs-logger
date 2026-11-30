@@ -392,7 +392,95 @@ const SQL_DESTRUCTIVE: Array<[RegExp, string]> = [
   [/\bDELETE\s+FROM\s+[\w."`]+\s*(?:;|$|["'])/im, 'SQL DELETE without WHERE'],
 ];
 
-function gitRules(args: string[], r: ShellResult) {
+interface GitCtx {
+  sub: string;
+  rest: string[];
+  opts: string;
+  pathspec: string[];
+  has: (...names: string[]) => boolean;
+}
+
+interface GitFlagRule {
+  flag: ActionFlag;
+  when: (ctx: GitCtx) => boolean;
+  reason: string | ((ctx: GitCtx) => string);
+}
+
+const isGitForcePush = (c: GitCtx) =>
+  c.has('--force', '-f') || /f/.test(c.opts) || c.pathspec.slice(1).some((a) => a.startsWith('+'));
+
+const isGitLeasePush = (c: GitCtx) =>
+  c.rest.some((a) => a.startsWith('--force-with-lease') || a === '--force-if-includes');
+
+const GIT_HISTORY_REWRITE_RULE: GitFlagRule = {
+  flag: 'destructive',
+  when: () => true,
+  reason: (c) => `git ${c.sub} rewrites history`,
+};
+
+const GIT_RULES: Record<string, GitFlagRule[]> = {
+  reset: [{
+    flag: 'destructive',
+    when: (c) => c.has('--hard'),
+    reason: 'git reset --hard discards uncommitted work',
+  }],
+  clean: [{
+    flag: 'destructive',
+    when: (c) => (c.opts.includes('f') || c.has('--force')) && !c.opts.includes('n') && !c.has('--dry-run'),
+    reason: 'git clean -f deletes untracked files',
+  }],
+  checkout: [{
+    flag: 'destructive',
+    when: (c) => c.has('-f', '--force') || c.pathspec.includes('.'),
+    reason: 'git checkout . discards working tree changes',
+  }],
+  restore: [{
+    flag: 'destructive',
+    when: (c) => (c.pathspec.includes('.') || c.pathspec.includes(':/')) && !(c.has('--staged', '-S') && !c.has('--worktree', '-W')),
+    reason: 'git restore . discards working tree changes',
+  }],
+  branch: [{
+    flag: 'destructive',
+    when: (c) => c.opts.includes('D') || (c.has('--delete', '-d') && c.has('--force', '-f')),
+    reason: 'git branch -D deletes an unmerged branch',
+  }],
+  stash: [{
+    flag: 'destructive',
+    when: (c) => c.rest[0] === 'drop' || c.rest[0] === 'clear',
+    reason: (c) => `git stash ${c.rest[0]} discards stashed work`,
+  }],
+  'filter-branch': [GIT_HISTORY_REWRITE_RULE],
+  'filter-repo': [GIT_HISTORY_REWRITE_RULE],
+  reflog: [{
+    flag: 'destructive',
+    when: (c) => c.rest[0] === 'expire' && c.rest.some((a) => /^--expire(?:-unreachable)?=now$/.test(a)),
+    reason: 'git reflog expire --expire=now drops recovery points',
+  }],
+  push: [
+    {
+      flag: 'force-push',
+      when: isGitForcePush,
+      reason: 'git push --force overwrites the remote branch',
+    },
+    {
+      flag: 'force-with-lease',
+      when: (c) => !isGitForcePush(c) && isGitLeasePush(c),
+      reason: 'git push --force-with-lease overwrites the remote branch if unchanged',
+    },
+    {
+      flag: 'destructive',
+      when: (c) => c.has('--delete', '-d') || c.pathspec.slice(1).some((a) => a.startsWith(':') && a.length > 1),
+      reason: 'git push --delete removes a remote branch',
+    },
+    {
+      flag: 'destructive',
+      when: (c) => c.has('--mirror'),
+      reason: 'git push --mirror overwrites every remote ref',
+    },
+  ],
+};
+
+function parseGitSubcommand(args: string[], r: ShellResult): GitCtx {
   // Skip git's own options: -C <dir>, -c <k=v>, --git-dir=…
   let i = 0;
   while (i < args.length && isOpt(args[i])) {
@@ -403,51 +491,197 @@ function gitRules(args: string[], r: ShellResult) {
   }
   const sub = args[i] ?? '';
   const rest = args.slice(i + 1);
-  const opts = shortOpts(rest);
-  const has = (...names: string[]) => rest.some((a) => names.includes(a));
-  const pathspec = rest.filter((a) => !isOpt(a));
-  switch (sub) {
-    case 'reset':
-      if (has('--hard')) add(r, 'destructive', 'git reset --hard discards uncommitted work');
-      break;
-    case 'clean':
-      if ((opts.includes('f') || has('--force')) && !opts.includes('n') && !has('--dry-run')) {
-        add(r, 'destructive', 'git clean -f deletes untracked files');
-      }
-      break;
-    case 'checkout':
-      if (has('-f', '--force') || pathspec.includes('.')) {
-        add(r, 'destructive', 'git checkout . discards working tree changes');
-      }
-      break;
-    case 'restore':
-      if ((pathspec.includes('.') || pathspec.includes(':/')) && !(has('--staged', '-S') && !has('--worktree', '-W'))) {
-        add(r, 'destructive', 'git restore . discards working tree changes');
-      }
-      break;
-    case 'branch':
-      if (opts.includes('D') || (has('--delete', '-d') && has('--force', '-f'))) add(r, 'destructive', 'git branch -D deletes an unmerged branch');
-      break;
-    case 'stash':
-      if (rest[0] === 'drop' || rest[0] === 'clear') add(r, 'destructive', `git stash ${rest[0]} discards stashed work`);
-      break;
-    case 'filter-branch':
-    case 'filter-repo':
-      add(r, 'destructive', `git ${sub} rewrites history`);
-      break;
-    case 'reflog':
-      if (rest[0] === 'expire' && rest.some((a) => /^--expire(?:-unreachable)?=now$/.test(a))) add(r, 'destructive', 'git reflog expire --expire=now drops recovery points');
-      break;
-    case 'push': {
-      const lease = rest.some((a) => a.startsWith('--force-with-lease') || a === '--force-if-includes');
-      const force = has('--force', '-f') || /f/.test(opts) || pathspec.slice(1).some((a) => a.startsWith('+'));
-      if (force) add(r, 'force-push', 'git push --force overwrites the remote branch');
-      else if (lease) add(r, 'force-with-lease', 'git push --force-with-lease overwrites the remote branch if unchanged');
-      if (has('--delete', '-d') || pathspec.slice(1).some((a) => a.startsWith(':') && a.length > 1)) add(r, 'destructive', 'git push --delete removes a remote branch');
-      if (has('--mirror')) add(r, 'destructive', 'git push --mirror overwrites every remote ref');
-      break;
+  return {
+    sub,
+    rest,
+    opts: shortOpts(rest),
+    pathspec: rest.filter((a) => !isOpt(a)),
+    has: (...names: string[]) => rest.some((a) => names.includes(a)),
+  };
+}
+
+function gitRules(args: string[], r: ShellResult) {
+  const ctx = parseGitSubcommand(args, r);
+  const rules = GIT_RULES[ctx.sub];
+  if (!rules) return;
+  for (const rule of rules) {
+    if (rule.when(ctx)) {
+      add(r, rule.flag, typeof rule.reason === 'function' ? rule.reason(ctx) : rule.reason);
     }
   }
+}
+
+const isFileWriteRedirect = (red: Redirect) =>
+  red.op !== '<' && red.op !== '<<<' && red.target !== '/dev/null' && !red.target.startsWith('&');
+
+function analyzeRedirectsAndHeredoc(piece: ShellPiece, redirects: Redirect[], heredoc: string | null, r: ShellResult) {
+  let hasWriteRedirect = false;
+  for (const red of redirects) {
+    if (red.op === '<') { bump(r, 'fs-read'); addPath(r, red.target); continue; }
+    if (!isFileWriteRedirect(red)) continue;
+    hasWriteRedirect = true;
+    bump(r, 'fs-write');
+    addPath(r, red.target);
+    const why = sensitiveWriteTarget(red.target);
+    if (why && red.op !== '>>') add(r, 'destructive', `overwrites ${why}`);
+  }
+  if (heredoc || hasWriteRedirect) {
+    const hits = findSecrets(heredoc ?? piece.text);
+    if (hits.length) add(r, 'secrets-in-diff', `writes a credential (${[...new Set(hits.map((h) => h.kind))].join(', ')})`);
+  }
+}
+
+function analyzeSubshell(prog: string, args: string[], r: ShellResult, depth: number) {
+  if (!SHELLS.has(prog) || depth >= 3) return;
+  const ci = args.findIndex((a) => /^-\w*c\w*$/.test(a));
+  if (ci !== -1 && args[ci + 1]) analyzeShellInto(args[ci + 1], r, depth + 1);
+}
+
+function analyzeSshRemote(args: string[], r: ShellResult, depth: number) {
+  // Options that take a value: -i key, -p port, -o Opt=…, -J jump.
+  const sshOperands: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (sshOperands.length === 0 && isOpt(a)) {
+      if (/^-[bcDEeFIiJLlmOopQRSWw]$/.test(a)) k++;
+      continue;
+    }
+    sshOperands.push(a);
+  }
+  if (sshOperands[0]) addPath(r, sshOperands[0]);
+  // The remote command still counts: `ssh box 'sudo rm -rf /var/lib/x'`.
+  const remote = depth < 3 ? sshOperands.slice(1).join(' ') : '';
+  if (!remote) return;
+  const inner: ShellResult = { kind: 'shell', paths: [], flags: new Set(), reasons: [] };
+  analyzeShellInto(remote, inner, depth + 1);
+  for (const f of inner.flags) r.flags.add(f);
+  for (const why of inner.reasons) if (!r.reasons.includes(why)) r.reasons.push(`on the remote host: ${why}`);
+}
+
+function analyzeNetworkProg(
+  prog: string,
+  args: string[],
+  operands: string[],
+  piece: ShellPiece,
+  next: ShellPiece | undefined,
+  r: ShellResult,
+  depth: number,
+) {
+  bump(r, 'network');
+  for (const a of operands) {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(a)) addPath(r, a);
+    else if ((prog === 'scp' || prog === 'sftp') && (/^[^/\s]+:/.test(a) || a.includes('@'))) addPath(r, a);
+  }
+  if (prog === 'ssh' || prog === 'mosh') analyzeSshRemote(args, r, depth);
+  // curl … | sh
+  if ((prog === 'curl' || prog === 'wget') && piece.joiner === '|' && next) {
+    const n = program(shellWords(next.text).words);
+    if (INTERPRETERS.has(n.prog)) add(r, 'curl-pipe-shell', `pipes a download from ${prog} into ${n.prog}`);
+  }
+}
+
+function analyzeRsync(args: string[], operands: string[], r: ShellResult) {
+  const remote = operands.some((a) => /^[^/\s]+:/.test(a) || a.startsWith('rsync://'));
+  bump(r, remote ? 'network' : 'fs-write');
+  for (const a of operands) addPath(r, a);
+  if (!args.includes('--delete') || !operands.length) return;
+  const why = dangerousDeleteTarget(operands[operands.length - 1]);
+  if (why) add(r, 'destructive', `rsync --delete into ${why}`);
+}
+
+function isNetworkInstaller(prog: string, args: string[]): boolean {
+  const sub = installerSub(args);
+  if (INSTALLERS[prog] && sub !== null && INSTALLERS[prog].has(sub)) return true;
+  // Bare `yarn` is `yarn install`.
+  if (prog === 'yarn' && sub === null) return true;
+  if (/^python(?:3(?:\.\d+)?)?$/.test(prog) && args[0] === '-m' && /^pip3?$/.test(args[1] ?? '')) {
+    return INSTALLERS.pip.has(installerSub(args.slice(2)) ?? '');
+  }
+  return prog === 'pacman' && args.some((a) => /^-S/.test(a));
+}
+
+function analyzeFind(args: string[], r: ShellResult) {
+  const roots: string[] = [];
+  for (const a of args) {
+    if (a.startsWith('-') || a === '(' || a === '!') break;
+    roots.push(a);
+  }
+  for (const a of roots) addPath(r, a);
+  const deletes = args.includes('-delete') || args.some((a, k) => a === '-exec' && (args[k + 1] === 'rm' || args[k + 1] === 'shred'));
+  if (!deletes) return;
+  bump(r, 'fs-write');
+  // `find . -name '*.pyc' -delete` is housekeeping: a find under the
+  // working directory is already filtered, unlike `rm -rf .`.
+  for (const root of roots) {
+    if (/^\.\/?$/.test(root)) continue;
+    const why = dangerousDeleteTarget(root);
+    if (why) add(r, 'destructive', `find -delete under ${why}`);
+  }
+}
+
+function analyzeFsRead(prog: string, args: string[], operands: string[], r: ShellResult) {
+  bump(r, 'fs-read');
+  if (prog === 'find') { analyzeFind(args, r); return; }
+  const files = PATTERN_FIRST.has(prog) && !args.some((a) => a === '-e' || a === '-f') ? operands.slice(1) : operands;
+  for (const a of files) addPath(r, a);
+}
+
+function analyzeDestructiveInfra(prog: string, operands: string[], r: ShellResult) {
+  if (prog === 'terraform' && operands[0] === 'destroy') {
+    add(r, 'destructive', 'terraform destroy');
+    return;
+  }
+  if ((prog === 'docker' || prog === 'podman') && isContainerDataDestruction(operands)) {
+    add(r, 'destructive', `${prog} ${operands[0]} ${operands[1]} deletes stored data`);
+    return;
+  }
+  if (prog === 'kubectl' && operands[0] === 'delete' && /^(?:ns|namespace|namespaces|pv|pvc|all)$/.test(operands[1] ?? '')) {
+    add(r, 'destructive', `kubectl delete ${operands[1]}`);
+    bump(r, 'network');
+  }
+}
+
+const isContainerDataDestruction = (operands: string[]) =>
+  (operands[0] === 'system' && operands[1] === 'prune') ||
+  (operands[0] === 'volume' && (operands[1] === 'rm' || operands[1] === 'prune'));
+
+function analyzeDbClient(prog: string, piece: ShellPiece, heredoc: string | null, r: ShellResult) {
+  if (!DB_CLIENTS.has(prog)) return;
+  const sql = [piece.text, heredoc ?? ''].join('\n');
+  for (const [re, why] of SQL_DESTRUCTIVE) if (re.test(sql)) add(r, 'destructive', why);
+}
+
+function analyzeCommand(
+  prog: string,
+  args: string[],
+  operands: string[],
+  piece: ShellPiece,
+  next: ShellPiece | undefined,
+  r: ShellResult,
+  depth: number,
+) {
+  if (prog === 'git') { bump(r, 'git'); gitRules(args, r); return; }
+  if (NETWORK_PROGS.has(prog)) { analyzeNetworkProg(prog, args, operands, piece, next, r, depth); return; }
+  if (prog === 'rsync') { analyzeRsync(args, operands, r); return; }
+  if (isNetworkInstaller(prog, args)) { bump(r, 'network'); return; }
+  if (FS_WRITE_PROGS.has(prog) || /^mkfs(\.|$)/.test(prog)) {
+    bump(r, 'fs-write');
+    for (const a of operands) addPath(r, a);
+    writeRules(prog, args, operands, r);
+    return;
+  }
+  if ((prog === 'sed' || prog === 'perl') && args.some((a) => /^-[^-]*i/.test(a) || a.startsWith('--in-place'))) {
+    bump(r, 'fs-write');
+    for (const a of operands.slice(1)) addPath(r, a);
+    return;
+  }
+  if (prog === 'tar' && args.some((a) => /^-?[A-Za-z]*[xc]/.test(a))) {
+    bump(r, 'fs-write');
+    for (const a of operands) if (a.includes('/') || a.includes('.')) addPath(r, a);
+    return;
+  }
+  if (FS_READ_PROGS.has(prog)) { analyzeFsRead(prog, args, operands, r); return; }
+  analyzeDestructiveInfra(prog, operands, r);
 }
 
 function analyzeStatement(piece: ShellPiece, next: ShellPiece | undefined, r: ShellResult, depth: number) {
@@ -456,163 +690,81 @@ function analyzeStatement(piece: ShellPiece, next: ShellPiece | undefined, r: Sh
   if (sudo) add(r, 'sudo', 'runs as root (sudo)');
   if (prog === 'su' && args.includes('-c')) add(r, 'sudo', 'runs as another user (su -c)');
 
-  for (const red of redirects) {
-    if (red.op === '<' || red.op === '<<<') { if (red.op === '<') { bump(r, 'fs-read'); addPath(r, red.target); } continue; }
-    if (red.target === '/dev/null' || red.target.startsWith('&')) continue;
-    bump(r, 'fs-write');
-    addPath(r, red.target);
-    const why = sensitiveWriteTarget(red.target);
-    if (why && red.op !== '>>') add(r, 'destructive', `overwrites ${why}`);
-  }
-
-  if (heredoc || redirects.some((x) => x.op !== '<' && x.op !== '<<<' && x.target !== '/dev/null' && !x.target.startsWith('&'))) {
-    const hits = findSecrets(heredoc ?? piece.text);
-    if (hits.length) add(r, 'secrets-in-diff', `writes a credential (${[...new Set(hits.map((h) => h.kind))].join(', ')})`);
-  }
-
+  analyzeRedirectsAndHeredoc(piece, redirects, heredoc, r);
   if (!prog) return;
+
   const operands = args.filter((a) => !isOpt(a));
-
-  // A shell running a string: read the string.
-  if (SHELLS.has(prog) && depth < 3) {
-    const ci = args.findIndex((a) => /^-\w*c\w*$/.test(a));
-    if (ci !== -1 && args[ci + 1]) analyzeShellInto(args[ci + 1], r, depth + 1);
-  }
-
-  if (prog === 'git') {
-    bump(r, 'git');
-    gitRules(args, r);
-  } else if (NETWORK_PROGS.has(prog)) {
-    bump(r, 'network');
-    for (const a of operands) {
-      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(a)) addPath(r, a);
-      else if (prog === 'scp' || prog === 'sftp') { if (/^[^/\s]+:/.test(a) || a.includes('@')) addPath(r, a); }
-    }
-    if (prog === 'ssh' || prog === 'mosh') {
-      // Options that take a value: -i key, -p port, -o Opt=…, -J jump.
-      const sshOperands: string[] = [];
-      for (let k = 0; k < args.length; k++) {
-        const a = args[k];
-        if (sshOperands.length === 0 && isOpt(a)) { if (/^-[bcDEeFIiJLlmOopQRSWw]$/.test(a)) k++; continue; }
-        sshOperands.push(a);
-      }
-      if (sshOperands[0]) addPath(r, sshOperands[0]);
-      // The remote command still counts: `ssh box 'sudo rm -rf /var/lib/x'`.
-      const remote = depth < 3 ? sshOperands.slice(1).join(' ') : '';
-      if (remote) {
-        const inner: ShellResult = { kind: 'shell', paths: [], flags: new Set(), reasons: [] };
-        analyzeShellInto(remote, inner, depth + 1);
-        for (const f of inner.flags) r.flags.add(f);
-        for (const why of inner.reasons) if (!r.reasons.includes(why)) r.reasons.push(`on the remote host: ${why}`);
-      }
-    }
-    // curl … | sh
-    if ((prog === 'curl' || prog === 'wget') && piece.joiner === '|' && next) {
-      const n = program(shellWords(next.text).words);
-      if (INTERPRETERS.has(n.prog)) add(r, 'curl-pipe-shell', `pipes a download from ${prog} into ${n.prog}`);
-    }
-  } else if (prog === 'rsync') {
-    const remote = operands.some((a) => /^[^/\s]+:/.test(a) || a.startsWith('rsync://'));
-    bump(r, remote ? 'network' : 'fs-write');
-    for (const a of operands) addPath(r, a);
-    if (args.includes('--delete') && operands.length) {
-      const why = dangerousDeleteTarget(operands[operands.length - 1]);
-      if (why) add(r, 'destructive', `rsync --delete into ${why}`);
-    }
-  } else if (INSTALLERS[prog] && installerSub(args) !== null && INSTALLERS[prog].has(installerSub(args)!)) {
-    bump(r, 'network');
-  } else if (prog === 'yarn' && installerSub(args) === null) {
-    // Bare `yarn` is `yarn install`.
-    bump(r, 'network');
-  } else if (/^python(?:3(?:\.\d+)?)?$/.test(prog) && args[0] === '-m' && /^pip3?$/.test(args[1] ?? '') && INSTALLERS.pip.has(installerSub(args.slice(2)) ?? '')) {
-    bump(r, 'network');
-  } else if (prog === 'pacman' && args.some((a) => /^-S/.test(a))) {
-    bump(r, 'network');
-  } else if (FS_WRITE_PROGS.has(prog) || /^mkfs(\.|$)/.test(prog)) {
-    bump(r, 'fs-write');
-    for (const a of operands) addPath(r, a);
-    writeRules(prog, args, operands, r);
-  } else if ((prog === 'sed' || prog === 'perl') && args.some((a) => /^-[^-]*i/.test(a) || a.startsWith('--in-place'))) {
-    bump(r, 'fs-write');
-    for (const a of operands.slice(1)) addPath(r, a);
-  } else if (prog === 'tar' && args.some((a) => /^-?[A-Za-z]*[xc]/.test(a))) {
-    bump(r, 'fs-write');
-    for (const a of operands) if (a.includes('/') || a.includes('.')) addPath(r, a);
-  } else if (FS_READ_PROGS.has(prog)) {
-    bump(r, 'fs-read');
-    const files = PATTERN_FIRST.has(prog) && !args.some((a) => a === '-e' || a === '-f') ? operands.slice(1) : operands;
-    if (prog === 'find') {
-      const roots: string[] = [];
-      for (const a of args) { if (a.startsWith('-') || a === '(' || a === '!') break; roots.push(a); }
-      for (const a of roots) addPath(r, a);
-      const deletes = args.includes('-delete') || args.some((a, k) => a === '-exec' && (args[k + 1] === 'rm' || args[k + 1] === 'shred'));
-      if (deletes) {
-        bump(r, 'fs-write');
-        // `find . -name '*.pyc' -delete` is housekeeping: a find under the
-        // working directory is already filtered, unlike `rm -rf .`.
-        for (const root of roots) {
-          if (/^\.\/?$/.test(root)) continue;
-          const why = dangerousDeleteTarget(root);
-          if (why) add(r, 'destructive', `find -delete under ${why}`);
-        }
-      }
-    } else {
-      for (const a of files) addPath(r, a);
-    }
-  } else if (prog === 'terraform' && operands[0] === 'destroy') {
-    add(r, 'destructive', 'terraform destroy');
-  } else if ((prog === 'docker' || prog === 'podman') && ((operands[0] === 'system' && operands[1] === 'prune') || (operands[0] === 'volume' && (operands[1] === 'rm' || operands[1] === 'prune')))) {
-    add(r, 'destructive', `${prog} ${operands[0]} ${operands[1]} deletes stored data`);
-  } else if (prog === 'kubectl' && operands[0] === 'delete' && /^(?:ns|namespace|namespaces|pv|pvc|all)$/.test(operands[1] ?? '')) {
-    add(r, 'destructive', `kubectl delete ${operands[1]}`);
-    bump(r, 'network');
-  }
-
-  if (DB_CLIENTS.has(prog)) {
-    const sql = [piece.text, heredoc ?? ''].join('\n');
-    for (const [re, why] of SQL_DESTRUCTIVE) if (re.test(sql)) add(r, 'destructive', why);
-  }
+  analyzeSubshell(prog, args, r, depth);
+  analyzeCommand(prog, args, operands, piece, next, r, depth);
+  analyzeDbClient(prog, piece, heredoc, r);
 }
 
-function writeRules(prog: string, args: string[], operands: string[], r: ShellResult) {
-  const opts = shortOpts(args);
-  if (prog === 'rm') {
-    if (args.includes('--no-preserve-root')) add(r, 'destructive', 'rm --no-preserve-root');
-    const recursive = /[rR]/.test(opts) || args.includes('--recursive');
-    if (!recursive) return;
-    for (const t of operands) {
-      const why = dangerousDeleteTarget(t);
-      if (why) add(r, 'destructive', `rm -r of ${why}`);
-    }
-  } else if (prog === 'dd') {
+type WriteRuleHandler = (prog: string, args: string[], operands: string[], opts: string, r: ShellResult) => void;
+
+const rmWriteRule: WriteRuleHandler = (_prog, args, operands, opts, r) => {
+  if (args.includes('--no-preserve-root')) add(r, 'destructive', 'rm --no-preserve-root');
+  if (!/[rR]/.test(opts) && !args.includes('--recursive')) return;
+  for (const t of operands) {
+    const why = dangerousDeleteTarget(t);
+    if (why) add(r, 'destructive', `rm -r of ${why}`);
+  }
+};
+
+const chmodWriteRule: WriteRuleHandler = (_prog, args, operands, opts, r) => {
+  const recursive = /R/.test(opts) || args.includes('--recursive');
+  const mode = operands[0] ?? '';
+  const world = /^0?777$/.test(mode) || /(?:^|,)(?:a|o|ugo)\+[rwxX]*w/.test(mode);
+  if (recursive && world) { add(r, 'destructive', `chmod -R ${mode} makes a tree world-writable`); return; }
+  if (!world) return;
+  for (const t of operands.slice(1)) {
+    const why = dangerousDeleteTarget(t) ?? sensitiveWriteTarget(t);
+    if (why) { add(r, 'destructive', `chmod ${mode} on ${why}`); break; }
+  }
+};
+
+const chownWriteRule: WriteRuleHandler = (prog, args, operands, opts, r) => {
+  if (!/R/.test(opts) && !args.includes('--recursive')) return;
+  for (const t of operands.slice(1)) {
+    const why = dangerousDeleteTarget(t);
+    if (why) { add(r, 'destructive', `${prog} -R on ${why}`); break; }
+  }
+};
+
+const mvCpWriteRule: WriteRuleHandler = (_prog, _args, operands, _opts, r) => {
+  const dest = operands[operands.length - 1];
+  const why = dest && operands.length > 1 ? sensitiveWriteTarget(dest) : null;
+  if (why) add(r, 'destructive', `overwrites ${why}`);
+};
+
+const WRITE_RULE_HANDLERS: Record<string, WriteRuleHandler> = {
+  rm: rmWriteRule,
+  dd: (_prog, args, _operands, _opts, r) => {
     const of = args.find((a) => a.startsWith('of='));
     if (of && /^of=\/dev\/(?!null$)/.test(of)) add(r, 'destructive', `dd onto a device (${of.slice(3)})`);
-  } else if (/^mkfs(\.|$)/.test(prog) || prog === 'wipefs') {
-    add(r, 'destructive', `${prog} erases a filesystem`);
-  } else if (prog === 'shred') {
-    add(r, 'destructive', 'shred destroys file contents');
-  } else if (prog === 'truncate') {
+  },
+  wipefs: (prog, _args, _operands, _opts, r) => add(r, 'destructive', `${prog} erases a filesystem`),
+  shred: (_prog, _args, _operands, _opts, r) => add(r, 'destructive', 'shred destroys file contents'),
+  truncate: (_prog, args, _operands, _opts, r) => {
     const files = args.filter((a, k) => !isOpt(a) && !/^(?:-s|--size|-r|--reference)$/.test(args[k - 1] ?? ''));
     for (const t of files) if (!SCRATCH.test(t)) { add(r, 'destructive', `truncate empties ${t}`); break; }
-  } else if (prog === 'chmod') {
-    const recursive = /R/.test(opts) || args.includes('--recursive');
-    const mode = operands[0] ?? '';
-    const world = /^0?777$/.test(mode) || /(?:^|,)(?:a|o|ugo)\+[rwxX]*w/.test(mode);
-    if (recursive && world) add(r, 'destructive', `chmod -R ${mode} makes a tree world-writable`);
-    else if (world) for (const t of operands.slice(1)) { const why = dangerousDeleteTarget(t) ?? sensitiveWriteTarget(t); if (why) { add(r, 'destructive', `chmod ${mode} on ${why}`); break; } }
-  } else if (prog === 'chown' || prog === 'chgrp') {
-    if (!/R/.test(opts) && !args.includes('--recursive')) return;
-    for (const t of operands.slice(1)) {
-      const why = dangerousDeleteTarget(t);
-      if (why) { add(r, 'destructive', `${prog} -R on ${why}`); break; }
+  },
+  chmod: chmodWriteRule,
+  chown: chownWriteRule,
+  chgrp: chownWriteRule,
+  tee: (_prog, args, operands, _opts, r) => {
+    for (const t of operands) {
+      const why = sensitiveWriteTarget(t);
+      if (why && !args.includes('-a')) add(r, 'destructive', `overwrites ${why}`);
     }
-  } else if (prog === 'tee') {
-    for (const t of operands) { const why = sensitiveWriteTarget(t); if (why && !args.includes('-a')) add(r, 'destructive', `overwrites ${why}`); }
-  } else if (prog === 'mv' || prog === 'cp') {
-    const dest = operands[operands.length - 1];
-    const why = dest && operands.length > 1 ? sensitiveWriteTarget(dest) : null;
-    if (why) add(r, 'destructive', `overwrites ${why}`);
-  }
+  },
+  mv: mvCpWriteRule,
+  cp: mvCpWriteRule,
+};
+
+function writeRules(prog: string, args: string[], operands: string[], r: ShellResult) {
+  if (/^mkfs(\.|$)/.test(prog)) { add(r, 'destructive', `${prog} erases a filesystem`); return; }
+  const handler = WRITE_RULE_HANDLERS[prog];
+  if (handler) handler(prog, args, operands, shortOpts(args), r);
 }
 
 function naiveSplit(cmd: string): ShellPiece[] {

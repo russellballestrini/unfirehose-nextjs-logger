@@ -4,7 +4,7 @@
         dev demo fix-watches persist-watches rescue-tool-results pricing pricing-report \
         build docker docker-run compose-up compose-down compose-logs typecheck publish publish-dry-run \
         service-install service-start service-stop service-restart service-status service-logs service-uninstall node-energy-prep \
-        doctor vacuum
+        doctor vacuum backup restore
 
 # Everything a change should pass before it is pushed.
 all: test
@@ -264,6 +264,21 @@ doctor:
 #   make vacuum FORCE=1        beside a running stack, knowingly
 vacuum:
 	@MIN_MB=$(MIN_MB) FORCE=$(FORCE) node_modules/.bin/tsx scripts/vacuum.ts
+
+# Online consistent SQLite backup + todo attachments + manifest into one dated
+# .tar.gz archive (default ~/.unfirehose/backups/). Safe beside a running worker.
+#   make backup
+#   make backup OUT=/mnt/nas/unfirehose-backup.tar.gz
+backup:
+	@node_modules/.bin/tsx scripts/backup.ts $(if $(OUT),--out "$(OUT)") $(ARGS)
+
+# Validate (Tar-Slip protection + SQLite PRAGMA quick_check) and restore a
+# backup archive. Backs up any existing DB before swapping into place.
+#   make restore FROM=~/.unfirehose/backups/unfirehose-backup-2026-11-30-120000.tar.gz
+#   make restore FROM=... DRY_RUN=1
+restore:
+	@test -n "$(FROM)" || { echo "usage: make restore FROM=<archive.tar.gz> [DRY_RUN=1]"; exit 1; }
+	@node_modules/.bin/tsx scripts/restore.ts --from "$(FROM)" $(if $(DRY_RUN),--dry-run) $(ARGS)
 
 # 4GB Node heap — the prior 1GB cap was OOM-killing next dev on this monorepo,
 # which presented as random "dev server crashed, hard restart" symptoms.

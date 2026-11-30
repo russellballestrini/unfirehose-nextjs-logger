@@ -7,7 +7,7 @@ import { describe, it, expect } from 'vitest';
 
 import {
   parseVersion, compareVersions, ciNodeVersion, dockerNodeVersion, checkNode,
-  checkSqlite, checkDataDir, checkDisk, GiB,
+  checkSqlite, checkDataDir, checkDisk, checkBackup, BACKUP_WARN_DAYS, GiB,
   parseSs, parseLsof, looksLikeNext, classifyPort,
   findDevStack, classifyWorker, checkHarnesses, formatReport, exitCode,
   type HarnessFacts,
@@ -223,6 +223,30 @@ describe('harnesses', () => {
     const cs = checkHarnesses([{ ...claude, found: true, readable: true, files: 1, newestMs: now }, h({ label: 'Fetch' })], now);
     expect(cs.map((c) => c.level)).toEqual(['green', 'skip']);
     expect(exitCode(cs)).toBe(0);
+  });
+});
+
+describe('backup age', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z');
+  const day = 86_400_000;
+
+  it('green within 7 days, yellow when missing or over 7 days old', () => {
+    const fresh = checkBackup({ lastBackupAt: now - 2 * day }, now);
+    expect(fresh.level).toBe('green');
+    expect(fresh.detail).toMatch(/last backup 2d ago/);
+
+    const boundary = checkBackup({ lastBackupAt: now - BACKUP_WARN_DAYS * day }, now);
+    expect(boundary.level).toBe('green');
+
+    const stale = checkBackup({ lastBackupAt: now - (BACKUP_WARN_DAYS + 2) * day }, now);
+    expect(stale.level).toBe('yellow');
+    expect(stale.detail).toMatch(/over 7d old/);
+    expect(stale.fix).toBe('make backup');
+
+    const missing = checkBackup({ lastBackupAt: null }, now);
+    expect(missing.level).toBe('yellow');
+    expect(missing.detail).toMatch(/no backup recorded/);
+    expect(missing.fix).toBe('make backup');
   });
 });
 

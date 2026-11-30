@@ -30,11 +30,30 @@ import { costForUsage } from './pricing';
 import { ensurePricingHydrated } from './pricing-sync';
 import { rollupTarget } from './project-rollup';
 import { nodeEconKey, parseExcludedHosts, kwhRateForHost, DEFAULT_ISP_COST_MONTHLY } from './mesh-econ';
-import { integrable, readEnergyAttribution } from './energy-attribution';
+import { integrable, readEnergyAttribution, type EnergyAttribution, type EnergyHost } from './energy-attribution';
+import { MEASURED_COVERAGE } from './energy-counters';
 import { readPayload, storePayload } from './precomputed';
 
 export type CostBasis = 'stated' | 'priced' | 'measured' | 'flat';
 export type CostCategory = 'model-api' | 'subscription' | 'extra-usage' | 'electricity' | 'connectivity';
+export type ReportEnergyGrade = 'B' | 'C' | 'D';
+
+export const ENERGY_GRADE_LABEL: Record<ReportEnergyGrade, string> = {
+  B: 'grade B (RAPL/NVML counters)',
+  C: 'grade C (integrated watts samples)',
+  D: 'grade D (throughput constants / unsampled)',
+};
+
+const ENERGY_GRADE_RANK: Record<ReportEnergyGrade, number> = { B: 3, C: 2, D: 1 };
+
+/** Lowest fidelity grade present across mixed inputs (D < C < B), or undefined if none. */
+export function lowestEnergyGrade(grades: Iterable<ReportEnergyGrade>): ReportEnergyGrade | undefined {
+  let lowest: ReportEnergyGrade | undefined;
+  for (const g of grades) {
+    if (!lowest || ENERGY_GRADE_RANK[g] < ENERGY_GRADE_RANK[lowest]) lowest = g;
+  }
+  return lowest;
+}
 
 export const CATEGORY_LABEL: Record<CostCategory, string> = {
   'model-api': 'Model API usage',
@@ -50,6 +69,8 @@ export interface CostLine {
   detail: string;
   basis: CostBasis;
   usd: number;
+  /** Energy measurement fidelity for electricity lines (ticket 4013). */
+  energyGrade?: ReportEnergyGrade;
 }
 
 /** Shown for context, never added to the total. */
@@ -94,6 +115,12 @@ export interface MonthlyCostReport {
    * says which client it served. Absent from reports filed before it.
    */
   electricityByProject?: { project: string; usd: number }[];
+  /**
+   * Lowest energy grade present across this report's energy inputs (ticket 4013):
+   * B from cumulative counters, C from integrated watts samples, D when self-hosted
+   * usage has no sampled power. Omitted when the report carries no energy figures.
+   */
+  energyGrade?: ReportEnergyGrade;
   totalUSD: number;
   notes: string[];
 }
@@ -265,37 +292,43 @@ function econFor(settings: Record<string, string>, host: string): Econ | null {
 
 // ── Builder ───────────────────────────────────────────────────────────────────
 
-export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInputs): MonthlyCostReport {
-  if (!isValidMonth(inp.month)) throw new Error(`not a month: ${inp.month}`);
-  if (!isValidTimeZone(inp.timeZone)) throw new Error(`not a time zone: ${inp.timeZone}`);
-  ensurePricingHydrated(db);
-  const now = inp.now ?? Date.now();
-  const { start, end } = monthBounds(inp.month, inp.timeZone);
-  const closed = now >= end;
-  const until = Math.min(end, now);
-  const from = new Date(start).toISOString();
-  const to = new Date(end).toISOString();
-  const settings = inp.settings;
-  const lines: CostLine[] = [];
-  const memo: MemoLine[] = [];
-  const notes: string[] = [];
-  const byProject = new Map<string, number>();
-  const byModel = new Map<string, { usd: number; tokens: number; basis: CostBasis }>();
+type ProjectLabeler = (name: string, display: string) => string;
 
+function makeProjectLabeler(inp: CostReportInputs): ProjectLabeler {
   const repoNames = inp.repoNames ? new Set(inp.repoNames) : null;
   // Folded onto its repo where the folded list knows one; otherwise kept
   // under its own name — a claim must still add up when a workspace was
   // never folded.
-  const projectLabel = (name: string, display: string) => {
+  return (name: string, display: string) => {
     const folded = repoNames && !repoNames.has(name) ? rollupTarget(name, repoNames) : null;
     if (folded) return inp.displayNames?.get(folded) ?? folded;
     return inp.displayNames?.get(name) ?? display;
   };
+}
 
-  // Model usage, one line per (model, basis).
+interface ModelUsageSummary {
+  lines: CostLine[];
+  memo: MemoLine[];
+  byProject: Map<string, number>;
+  byModel: Map<string, { usd: number; tokens: number; basis: CostBasis }>;
+  selfHostedTokens: number;
+}
+
+function collectModelUsage(
+  db: Database.Database,
+  from: string,
+  to: string,
+  claudePlan: CostReportInputs['claudePlan'],
+  projectLabel: ProjectLabeler,
+): ModelUsageSummary {
+  const lines: CostLine[] = [];
+  const memo: MemoLine[] = [];
+  const byProject = new Map<string, number>();
+  const byModel = new Map<string, { usd: number; tokens: number; basis: CostBasis }>();
   const modelLines = new Map<string, { model: string; basis: CostBasis; usd: number; tokens: number; messages: number }>();
   let coveredUSD = 0, coveredTokens = 0;
   let selfHostedUSD = 0, selfHostedTokens = 0;
+
   for (const g of readUsage(db, from, to)) {
     const tokens = g.input + g.output + g.cacheRead + g.cacheWrite;
     const c = costForUsage({
@@ -303,7 +336,7 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
       provider: g.provider, endpoint: g.endpoint, at: g.day, observedUSD: g.observed,
     });
     if (c.selfHosted) { selfHostedUSD += c.total; selfHostedTokens += tokens; continue; }
-    if (g.observed == null && inp.claudePlan && isClaudeCode(g.harness) && isAnthropicModel(g.model, g.provider)) {
+    if (g.observed == null && claudePlan && isClaudeCode(g.harness) && isAnthropicModel(g.model, g.provider)) {
       coveredUSD += c.total; coveredTokens += tokens;
       continue;
     }
@@ -319,6 +352,7 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
     if (basis === 'stated') bm.basis = 'stated';
     byModel.set(g.model, bm);
   }
+
   for (const ml of [...modelLines.values()].sort((a, b) => b.usd - a.usd)) {
     lines.push({
       category: 'model-api', item: ml.model, basis: ml.basis, usd: ml.usd,
@@ -327,7 +361,7 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
   }
   if (coveredTokens > 0) {
     memo.push({
-      item: `Claude Code usage covered by ${inp.claudePlan!.name}`,
+      item: `Claude Code usage covered by ${claudePlan!.name}`,
       detail: `${(coveredTokens / 1e6).toFixed(2)}M tokens; API-equivalent value, not charged — the subscription line is the charge`,
       usd: coveredUSD,
     });
@@ -339,27 +373,82 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
       usd: selfHostedUSD,
     });
   }
+  return { lines, memo, byProject, byModel, selfHostedTokens };
+}
 
-  // Subscriptions: a flat monthly charge, whole for the month it falls in.
-  if (inp.claudePlan) {
-    lines.push({
-      category: 'subscription', item: inp.claudePlan.name, basis: 'flat', usd: inp.claudePlan.monthlyUSD,
-      detail: 'monthly plan price for the detected subscription tier',
-    });
-  }
-
+function collectExtraUsageLine(settings: Record<string, string>, start: number, end: number): CostLine | null {
   // Extra usage: the last card-charge snapshot, when the billing period it
   // describes ends inside this month (or, for the running month, has not ended).
   const spent = parseFloat(String(settings.extra_usage_spent ?? '').replace(/[^0-9.]/g, ''));
   const updatedAt = Date.parse(settings.extra_usage_updated_at ?? '');
-  if (Number.isFinite(spent) && spent > 0 && Number.isFinite(updatedAt) && updatedAt >= start && updatedAt < end + 7 * 86400_000) {
-    lines.push({
-      category: 'extra-usage', item: 'Claude extra usage', basis: 'stated', usd: spent,
-      detail: `card charges as last read from claude.ai on ${new Date(updatedAt).toISOString().slice(0, 10)}${settings.extra_usage_reset_date ? `, period resetting ${settings.extra_usage_reset_date}` : ''}`,
-    });
-  }
+  if (!Number.isFinite(spent) || spent <= 0 || !Number.isFinite(updatedAt)) return null;
+  if (updatedAt < start || updatedAt >= end + 7 * 86400_000) return null;
+  const reset = settings.extra_usage_reset_date ? `, period resetting ${settings.extra_usage_reset_date}` : '';
+  return {
+    category: 'extra-usage', item: 'Claude extra usage', basis: 'stated', usd: spent,
+    detail: `card charges as last read from claude.ai on ${new Date(updatedAt).toISOString().slice(0, 10)}${reset}`,
+  };
+}
 
-  // Electricity and connectivity, per node the sampler saw this month.
+function gradeForHost(e: NodeEnergy, hs: EnergyHost | undefined): ReportEnergyGrade {
+  if (!(e.sampledHours > 0)) return 'D';
+  if (hs && hs.grade === 'B' && hs.sampledHours / e.sampledHours >= MEASURED_COVERAGE) return 'B';
+  return 'C';
+}
+
+function applyHostSplit(
+  host: string,
+  e: NodeEnergy,
+  rate: number,
+  hs: EnergyHost | undefined,
+  groups: EnergyAttribution['groups'],
+  projectLabel: ProjectLabeler,
+  electricityByProject: Map<string, number>,
+): string {
+  if (!hs || !(hs.totalKwh > 0)) return '';
+  const share = (kwh: number) => (kwh / hs.totalKwh) * e.kwh;
+  for (const g of groups) {
+    if (g.hostname !== host || !(g.kwh > 0)) continue;
+    const project = projectLabel(g.projectName, g.project);
+    electricityByProject.set(project, (electricityByProject.get(project) ?? 0) + share(g.kwh) * rate);
+  }
+  return `: ${share(hs.standingKwh).toFixed(1)} standing (idle ~${Math.round(hs.idleWatts ?? 0)} W), `
+    + `${share(hs.attributedKwh).toFixed(1)} serving our sessions, ${share(hs.unattributedKwh).toFixed(1)} other work`;
+}
+
+function recordHostConnection(
+  host: string,
+  econ: Econ,
+  connections: Map<string, { label: string; usd: number; hosts: string[] }>,
+): void {
+  // Machines behind one connection share one bill. A connection is the
+  // provider, place and ISP a node's saved economics name; nodes that
+  // agree on all three and on the price are one line, not one each.
+  const isp = econ.ispCostMonthly ?? DEFAULT_ISP_COST_MONTHLY;
+  if (!(isp > 0)) return;
+  const key = [econ.provider ?? '', econ.location ?? '', econ.notes ?? '', isp].join('\0');
+  const conn = connections.get(key) ?? {
+    label: [econ.provider, econ.location, econ.notes].filter(Boolean).join(' · ') || host,
+    usd: isp, hosts: [],
+  };
+  conn.hosts.push(host);
+  connections.set(key, conn);
+}
+
+interface FleetSummary {
+  lines: CostLine[];
+  electricityByProject: Map<string, number>;
+  electricityGrades: ReportEnergyGrade[];
+  unconfigured: number;
+}
+
+function collectFleetLines(
+  db: Database.Database,
+  start: number,
+  until: number,
+  settings: Record<string, string>,
+  projectLabel: ProjectLabeler,
+): FleetSummary {
   const excluded = parseExcludedHosts(settings);
   const hoursInPeriod = (until - start) / 3_600_000;
   const energy = readEnergy(db, start, until);
@@ -369,44 +458,27 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
   // line and the total are what they were before the split existed.
   const split = readEnergyAttribution(db, { from: start, to: until, settings });
   const splitByHost = new Map(split.hosts.map((h) => [h.hostname, h]));
+  const lines: CostLine[] = [];
   const electricityByProject = new Map<string, number>();
+  const electricityGrades: ReportEnergyGrade[] = [];
   const connections = new Map<string, { label: string; usd: number; hosts: string[] }>();
   let unconfigured = 0;
+
   for (const [host, e] of [...energy].sort(([a], [b]) => a.localeCompare(b))) {
     if (excluded.has(host)) continue;
     const econ = econFor(settings, host);
     const rate = kwhRateForHost(settings, host);
     const cover = hoursInPeriod > 0 ? Math.min(100, (e.sampledHours / hoursInPeriod) * 100) : 0;
     const hs = splitByHost.get(host);
-    let splitDetail = '';
-    if (hs && hs.totalKwh > 0) {
-      const share = (kwh: number) => (kwh / hs.totalKwh) * e.kwh;
-      splitDetail = `: ${share(hs.standingKwh).toFixed(1)} standing (idle ~${Math.round(hs.idleWatts ?? 0)} W), `
-        + `${share(hs.attributedKwh).toFixed(1)} serving our sessions, ${share(hs.unattributedKwh).toFixed(1)} other work`;
-      // Each project's share of this node, scaled the same way.
-      for (const g of split.groups) {
-        if (g.hostname !== host || !(g.kwh > 0)) continue;
-        const project = projectLabel(g.projectName, g.project);
-        electricityByProject.set(project, (electricityByProject.get(project) ?? 0) + share(g.kwh) * rate);
-      }
-    }
+    const energyGrade = gradeForHost(e, hs);
+    electricityGrades.push(energyGrade);
+    const splitDetail = applyHostSplit(host, e, rate, hs, split.groups, projectLabel, electricityByProject);
     lines.push({
-      category: 'electricity', item: host, basis: 'measured', usd: e.kwh * rate,
-      detail: `${e.kwh.toFixed(1)} kWh at $${rate.toFixed(3)}/kWh${splitDetail}; sampled ${cover.toFixed(0)}% of the period`,
+      category: 'electricity', item: host, basis: 'measured', usd: e.kwh * rate, energyGrade,
+      detail: `${e.kwh.toFixed(1)} kWh at $${rate.toFixed(3)}/kWh${splitDetail}; sampled ${cover.toFixed(0)}% of the period; grade ${energyGrade}`,
     });
     if (!econ) { unconfigured++; continue; }
-    // Machines behind one connection share one bill. A connection is the
-    // provider, place and ISP a node's saved economics name; nodes that
-    // agree on all three and on the price are one line, not one each.
-    const isp = econ.ispCostMonthly ?? DEFAULT_ISP_COST_MONTHLY;
-    if (!(isp > 0)) continue;
-    const key = [econ.provider ?? '', econ.location ?? '', econ.notes ?? '', isp].join('\0');
-    const conn = connections.get(key) ?? {
-      label: [econ.provider, econ.location, econ.notes].filter(Boolean).join(' · ') || host,
-      usd: isp, hosts: [],
-    };
-    conn.hosts.push(host);
-    connections.set(key, conn);
+    recordHostConnection(host, econ, connections);
   }
   for (const c of connections.values()) {
     lines.push({
@@ -414,20 +486,59 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
       detail: `monthly bill shared by ${c.hosts.join(', ')}`,
     });
   }
-  if (unconfigured > 0) {
-    notes.push(`${unconfigured} node(s) have no economics configured: their electricity is at the default rate and they add no connectivity line.`);
-  }
+  return { lines, electricityByProject, electricityGrades, unconfigured };
+}
 
-  const totalUSD = lines.reduce((a, l) => a + l.usd, 0);
-  const byCategory = (Object.keys(CATEGORY_LABEL) as CostCategory[])
-    .map((category) => ({ category, label: CATEGORY_LABEL[category], usd: lines.filter((l) => l.category === category).reduce((a, l) => a + l.usd, 0) }))
+function summarizeCategories(lines: CostLine[]): { category: CostCategory; label: string; usd: number }[] {
+  return (Object.keys(CATEGORY_LABEL) as CostCategory[])
+    .map((category) => ({
+      category,
+      label: CATEGORY_LABEL[category],
+      usd: round2Exact(lines.filter((l) => l.category === category).reduce((a, l) => a + l.usd, 0)),
+    }))
     .filter((c) => c.usd > 0);
+}
 
+export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInputs): MonthlyCostReport {
+  if (!isValidMonth(inp.month)) throw new Error(`not a month: ${inp.month}`);
+  if (!isValidTimeZone(inp.timeZone)) throw new Error(`not a time zone: ${inp.timeZone}`);
+  ensurePricingHydrated(db);
+
+  const now = inp.now ?? Date.now();
+  const { start, end } = monthBounds(inp.month, inp.timeZone);
+  const closed = now >= end;
+  const until = Math.min(end, now);
+  const from = new Date(start).toISOString();
+  const to = new Date(end).toISOString();
+  const projectLabel = makeProjectLabeler(inp);
+
+  const usage = collectModelUsage(db, from, to, inp.claudePlan, projectLabel);
+  const lines: CostLine[] = [...usage.lines];
+  if (inp.claudePlan) {
+    lines.push({
+      category: 'subscription', item: inp.claudePlan.name, basis: 'flat', usd: inp.claudePlan.monthlyUSD,
+      detail: 'monthly plan price for the detected subscription tier',
+    });
+  }
+  const extra = collectExtraUsageLine(inp.settings, start, end);
+  if (extra) lines.push(extra);
+
+  const fleet = collectFleetLines(db, start, until, inp.settings, projectLabel);
+  lines.push(...fleet.lines);
+
+  const energyGrade = fleet.electricityGrades.length > 0
+    ? lowestEnergyGrade(fleet.electricityGrades)
+    : usage.selfHostedTokens > 0 ? 'D' : undefined;
+
+  const notes: string[] = [];
+  if (fleet.unconfigured > 0) {
+    notes.push(`${fleet.unconfigured} node(s) have no economics configured: their electricity is at the default rate and they add no connectivity line.`);
+  }
   if (!closed) notes.push(`Month to date: figures run to ${new Date(until).toISOString().slice(0, 16).replace('T', ' ')} UTC.`);
   notes.push('Model API lines are booked at the price in force on the day the tokens were spent; a later price change does not move them.');
+  if (energyGrade) notes.push(`Energy inputs carry ${ENERGY_GRADE_LABEL[energyGrade]}.`);
 
-  const currency = inp.currency ?? USD;
-  return {
+  const report: MonthlyCostReport = {
     $schema: 'unfirehose-cost-report/1',
     month: inp.month,
     timeZone: inp.timeZone,
@@ -435,16 +546,18 @@ export function buildMonthlyCostReport(db: Database.Database, inp: CostReportInp
     periodEnd: to,
     closed,
     generatedAt: new Date(now).toISOString(),
-    currency,
+    currency: inp.currency ?? USD,
     lines: lines.map((l) => ({ ...l, usd: round2Exact(l.usd) })),
-    memo: memo.map((m) => ({ ...m, usd: round2Exact(m.usd) })),
-    byCategory: byCategory.map((c) => ({ ...c, usd: round2Exact(c.usd) })),
-    byProject: [...byProject].map(([project, v]) => ({ project, usd: round2Exact(v) })).filter((p) => p.usd > 0).sort((a, b) => b.usd - a.usd),
-    byModel: [...byModel].map(([model, v]) => ({ model, usd: round2Exact(v.usd), tokens: v.tokens, basis: v.basis })).sort((a, b) => b.usd - a.usd),
-    electricityByProject: [...electricityByProject].map(([project, v]) => ({ project, usd: round2Exact(v) })).filter((p) => p.usd > 0).sort((a, b) => b.usd - a.usd),
-    totalUSD: round2Exact(totalUSD),
+    memo: usage.memo.map((m) => ({ ...m, usd: round2Exact(m.usd) })),
+    byCategory: summarizeCategories(lines),
+    byProject: [...usage.byProject].map(([project, v]) => ({ project, usd: round2Exact(v) })).filter((p) => p.usd > 0).sort((a, b) => b.usd - a.usd),
+    byModel: [...usage.byModel].map(([model, v]) => ({ model, usd: round2Exact(v.usd), tokens: v.tokens, basis: v.basis })).sort((a, b) => b.usd - a.usd),
+    electricityByProject: [...fleet.electricityByProject].map(([project, v]) => ({ project, usd: round2Exact(v) })).filter((p) => p.usd > 0).sort((a, b) => b.usd - a.usd),
+    totalUSD: round2Exact(lines.reduce((a, l) => a + l.usd, 0)),
     notes,
   };
+  if (energyGrade) report.energyGrade = energyGrade;
+  return report;
 }
 
 /** Cents, carried to four places so sub-cent lines still sum to the total. */
@@ -470,15 +583,62 @@ const csvCell = (v: string | number) => {
 /** RFC 4180: one row per line, then memo rows, then the total. */
 export function costReportCsv(r: MonthlyCostReport): string {
   const cur = r.currency.code;
-  const head = ['month', 'category', 'item', 'detail', 'basis', `amount_${cur.toLowerCase()}`, 'amount_usd', 'counted'];
+  const head = ['month', 'category', 'item', 'detail', 'basis', 'energy_grade', `amount_${cur.toLowerCase()}`, 'amount_usd', 'counted'];
   const rows: (string | number)[][] = [head];
-  for (const l of r.lines) rows.push([r.month, CATEGORY_LABEL[l.category], l.item, l.detail, l.basis, inReportCurrency(r, l.usd), l.usd.toFixed(2), 'yes']);
-  for (const m of r.memo) rows.push([r.month, 'Memo', m.item, m.detail, '', inReportCurrency(r, m.usd), m.usd.toFixed(2), 'no']);
-  rows.push([r.month, 'Total', '', r.closed ? 'closed month' : 'month to date', '', inReportCurrency(r, r.totalUSD), r.totalUSD.toFixed(2), 'yes']);
+  for (const l of r.lines) {
+    rows.push([r.month, CATEGORY_LABEL[l.category], l.item, l.detail, l.basis, l.energyGrade ?? '', inReportCurrency(r, l.usd), l.usd.toFixed(2), 'yes']);
+  }
+  for (const m of r.memo) {
+    rows.push([r.month, 'Memo', m.item, m.detail, '', '', inReportCurrency(r, m.usd), m.usd.toFixed(2), 'no']);
+  }
+  rows.push([r.month, 'Total', '', r.closed ? 'closed month' : 'month to date', '', r.energyGrade ?? '', inReportCurrency(r, r.totalUSD), r.totalUSD.toFixed(2), 'yes']);
   if (r.currency.code !== 'USD') {
-    rows.push([r.month, 'Rate', `1 USD = ${r.currency.rate} ${cur}`, `${r.currency.source ?? ''} rate for ${r.currency.rateDate ?? ''}`, '', '', '', 'no']);
+    rows.push([r.month, 'Rate', `1 USD = ${r.currency.rate} ${cur}`, `${r.currency.source ?? ''} rate for ${r.currency.rateDate ?? ''}`, '', '', '', '', 'no']);
   }
   return rows.map((row) => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+const mdCell = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+
+/** Printable Markdown report carrying each line's basis and energy grade. */
+export function costReportMarkdown(r: MonthlyCostReport): string {
+  const cur = r.currency.code;
+  const out: string[] = [
+    `# Monthly Cost Report — ${r.month}`,
+    '',
+    `- **Period:** ${r.periodStart} to ${r.periodEnd} (${r.timeZone}, ${r.closed ? 'closed month' : 'month to date'})`,
+    `- **Currency:** ${cur}${cur !== 'USD' ? ` (1 USD = ${r.currency.rate} ${cur})` : ''}`,
+  ];
+  if (r.energyGrade) out.push(`- **Energy grade:** ${ENERGY_GRADE_LABEL[r.energyGrade]}`);
+  out.push('', `| Category | Item | Detail | Basis | Grade | Amount (${cur}) |`, '| --- | --- | --- | --- | --- | ---: |');
+  for (const l of r.lines) {
+    out.push(`| ${mdCell(CATEGORY_LABEL[l.category])} | ${mdCell(l.item)} | ${mdCell(l.detail)} | ${l.basis} | ${l.energyGrade ?? '—'} | ${inReportCurrency(r, l.usd)} |`);
+  }
+  out.push(`| **Total** | | ${r.closed ? 'closed month' : 'month to date'} | | ${r.energyGrade ?? '—'} | **${inReportCurrency(r, r.totalUSD)}** |`);
+  if (r.memo.length > 0) {
+    out.push('', '## Memo (not in total)', '', `| Item | Detail | Value (${cur}) |`, '| --- | --- | ---: |');
+    for (const m of r.memo) out.push(`| ${mdCell(m.item)} | ${mdCell(m.detail)} | ${inReportCurrency(r, m.usd)} |`);
+  }
+  if (r.notes.length > 0) {
+    out.push('', '## Notes', '');
+    for (const n of r.notes) out.push(`- ${n}`);
+  }
+  return out.join('\n') + '\n';
+}
+
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** Self-contained printable HTML document for the monthly cost report. */
+export function costReportHtml(r: MonthlyCostReport): string {
+  const cur = r.currency.code;
+  const lineRows = r.lines.map((l) =>
+    `<tr><td>${escapeHtml(CATEGORY_LABEL[l.category])}</td><td>${escapeHtml(l.item)}</td><td>${escapeHtml(l.detail)}</td><td>${l.basis}</td><td>${l.energyGrade ?? '—'}</td><td class="num">${inReportCurrency(r, l.usd)}</td></tr>`,
+  ).join('');
+  const memoSection = r.memo.length === 0 ? '' : `<h2>Memo (not in total)</h2><table><thead><tr><th>Item</th><th>Detail</th><th class="num">Value (${escapeHtml(cur)})</th></tr></thead><tbody>${r.memo.map((m) => `<tr><td>${escapeHtml(m.item)}</td><td>${escapeHtml(m.detail)}</td><td class="num">${inReportCurrency(r, m.usd)}</td></tr>`).join('')}</tbody></table>`;
+  const gradeMeta = r.energyGrade ? `<p><strong>Energy grade:</strong> ${escapeHtml(ENERGY_GRADE_LABEL[r.energyGrade])}</p>` : '';
+  const notesHtml = r.notes.length === 0 ? '' : `<h2>Notes</h2><ul>${r.notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('')}</ul>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Monthly Cost Report — ${escapeHtml(r.month)}</title><style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;color:#111}table{width:100%;border-collapse:collapse;margin:1rem 0}th,td{border-bottom:1px solid #ddd;padding:.4rem .5rem;text-align:left}th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}@media print{body{margin:0}}</style></head><body><h1>Monthly Cost Report — ${escapeHtml(r.month)}</h1><p>${escapeHtml(r.timeZone)} · ${r.closed ? 'closed month' : 'month to date'} · ${escapeHtml(cur)}</p>${gradeMeta}<table><thead><tr><th>Category</th><th>Item</th><th>Detail</th><th>Basis</th><th>Grade</th><th class="num">Amount (${escapeHtml(cur)})</th></tr></thead><tbody>${lineRows}</tbody><tfoot><tr><th colspan="4">Total</th><th>${r.energyGrade ?? '—'}</th><th class="num">${inReportCurrency(r, r.totalUSD)}</th></tr></tfoot></table>${memoSection}${notesHtml}</body></html>`;
 }
 
 // ── Filing ───────────────────────────────────────────────────────────────────
