@@ -24,7 +24,12 @@ export interface ToolCallBlock {
   toolCallId: string;
   toolName: string;
   input: Record<string, unknown>;
+  wasRepaired?: boolean;
+  repairKind?: string | null;
 }
+
+export type ToolResultStatus = "ok" | "error" | "timeout" | "blocked";
+export type SessionOutcome = "completed" | "aborted" | "loop_killed" | "timeout" | "failed" | "error";
 
 export interface ToolResultBlock {
   type: "tool-result";
@@ -32,6 +37,8 @@ export interface ToolResultBlock {
   toolName: string;
   output: unknown;
   isError?: boolean;
+  exitCode?: number | null;
+  status?: ToolResultStatus;
 }
 
 export interface ImageBlock {
@@ -104,6 +111,7 @@ export interface Message {
   provider?: "anthropic" | "google" | "openai" | "local" | "proxy";
   usage?: Usage;
   subtype?: string;
+  outcome?: SessionOutcome;
   durationMs?: number;
   sidechain?: boolean;
   cwd?: string;
@@ -126,6 +134,8 @@ export interface Session {
   firstPrompt?: string;
   summary?: string;
   gitBranch?: string;
+  gitOrigin?: string;
+  outcome?: SessionOutcome;
   cwd?: string;
   sidechain?: boolean;
   harness?: string;

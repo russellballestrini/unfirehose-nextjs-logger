@@ -31,7 +31,9 @@
         "type": { "const": "tool-call" },
         "toolCallId": { "type": "string" },
         "toolName": { "type": "string" },
-        "input": { "type": "object" }
+        "input": { "type": "object" },
+        "wasRepaired": { "type": "boolean" },
+        "repairKind": { "type": ["string", "null"] }
       },
       "required": ["type", "toolCallId", "toolName", "input"],
       "additionalProperties": false
@@ -44,7 +46,9 @@
         "toolCallId": { "type": "string" },
         "toolName": { "type": "string" },
         "output": {},
-        "isError": { "type": "boolean", "default": false }
+        "isError": { "type": "boolean", "default": false },
+        "exitCode": { "type": ["integer", "null"] },
+        "status": { "type": "string", "enum": ["ok", "error", "timeout", "blocked"] }
       },
       "required": ["type", "toolCallId", "toolName", "output"],
       "additionalProperties": false

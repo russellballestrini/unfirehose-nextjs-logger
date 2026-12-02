@@ -154,8 +154,8 @@ export function insertContentBlocks(
   if (!Array.isArray(content)) return 0;
 
   const stmt = db.prepare(
-    `INSERT INTO content_blocks (message_id, position, block_type, text_content, tool_name, tool_input, tool_use_id, is_error)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO content_blocks (message_id, position, block_type, text_content, tool_name, tool_input, tool_use_id, is_error, exit_code, tool_status, was_repaired, repair_kind)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const piiStmt = db.prepare(
     `INSERT INTO pii_replacements (original_hash, token, pii_type, message_id) VALUES (?, ?, ?, ?)`
@@ -171,6 +171,10 @@ export function insertContentBlocks(
     let toolInput: string | null = null;
     let toolUseId: string | null = null;
     let isError = 0;
+    let exitCode: number | null = null;
+    let toolStatus: string | null = null;
+    let wasRepaired: number | null = null;
+    let repairKind: string | null = null;
 
     switch (block.type) {
       case 'text':
@@ -183,6 +187,8 @@ export function insertContentBlocks(
         toolName = block.toolName ?? null;
         toolInput = block.input ? JSON.stringify(block.input) : null;
         toolUseId = block.toolCallId ?? null;
+        if (typeof block.wasRepaired === 'boolean') wasRepaired = block.wasRepaired ? 1 : 0;
+        if (typeof block.repairKind === 'string') repairKind = block.repairKind;
         break;
       case 'tool-result':
         textContent =
@@ -191,6 +197,8 @@ export function insertContentBlocks(
             : JSON.stringify(block.output);
         toolUseId = block.toolCallId ?? null;
         isError = block.isError ? 1 : 0;
+        if (typeof block.exitCode === 'number') exitCode = block.exitCode;
+        if (typeof block.status === 'string') toolStatus = block.status;
         break;
       default:
         textContent = JSON.stringify(block);
@@ -208,7 +216,7 @@ export function insertContentBlocks(
       }
     }
 
-    stmt.run(messageId, i, block.type, textContent, toolName, toolInput, toolUseId, isError);
+    stmt.run(messageId, i, block.type, textContent, toolName, toolInput, toolUseId, isError, exitCode, toolStatus, wasRepaired, repairKind);
     count++;
   }
   return count;

@@ -95,4 +95,18 @@ describe('normalizeNativeEntry', () => {
   it('treats missing content as no blocks, not as a crash', () => {
     expect(normalizeNativeEntry(message()).message.content).toEqual([]);
   });
+
+  it('preserves optional flywheel fields on tool-call, tool-result, and session_end', () => {
+    const e = normalizeNativeEntry(message({
+      subtype: 'session_end',
+      outcome: 'completed',
+      content: [
+        { type: 'tool-call', toolCallId: 't1', toolName: 'edit', input: { path: '/a.py' }, wasRepaired: true, repairKind: 'edit_body_followup' },
+        { type: 'tool-result', toolCallId: 't1', toolName: 'edit', output: 'ok', isError: false, exitCode: 0, status: 'ok' },
+      ],
+    }));
+    expect(e.outcome).toBe('completed');
+    expect(e.message.content[0]).toMatchObject({ type: 'tool_use', wasRepaired: true, repairKind: 'edit_body_followup' });
+    expect(e.message.content[1]).toMatchObject({ type: 'tool_result', exitCode: 0, status: 'ok', is_error: false });
+  });
 });

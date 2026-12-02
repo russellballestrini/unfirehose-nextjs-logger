@@ -122,20 +122,28 @@ export function normalizeNativeEntry(raw: any): any | null {
   const content = Array.isArray(raw.content)
     ? raw.content.map((block: any) => {
         switch (block.type) {
-          case 'tool-call':
-            return {
+          case 'tool-call': {
+            const out: Record<string, any> = {
               type: 'tool_use',
               id: block.toolCallId ?? null,
               name: block.toolName ?? 'unknown',
               input: block.input ?? {},
             };
-          case 'tool-result':
-            return {
+            if (typeof block.wasRepaired === 'boolean') out.wasRepaired = block.wasRepaired;
+            if (block.repairKind !== undefined) out.repairKind = block.repairKind;
+            return out;
+          }
+          case 'tool-result': {
+            const out: Record<string, any> = {
               type: 'tool_result',
               tool_use_id: block.toolCallId ?? null,
               content: block.output ?? '',
               is_error: block.isError ?? false,
             };
+            if (block.exitCode !== undefined) out.exitCode = block.exitCode;
+            if (block.status !== undefined) out.status = block.status;
+            return out;
+          }
           case 'reasoning':
             return {
               type: 'thinking',
@@ -162,7 +170,7 @@ export function normalizeNativeEntry(raw: any): any | null {
       }
     : { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, cost_usd: null };
 
-  return {
+  const normalized: Record<string, any> = {
     type: role,
     uuid: raw.id ?? null,
     parentUuid: raw.parentId ?? null,
@@ -177,4 +185,6 @@ export function normalizeNativeEntry(raw: any): any | null {
       usage,
     },
   };
+  if (raw.outcome !== undefined) normalized.outcome = raw.outcome;
+  return normalized;
 }

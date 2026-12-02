@@ -470,6 +470,12 @@ export function migrate(db: Database.Database) {
   addColumn('sessions', 'last_message_at', 'TEXT');
   addColumn('sessions', 'delegated_from', 'TEXT');  // parent session UUID for cross-harness dedup
   addColumn('sessions', 'harness', 'TEXT');          // originating harness (claude-code, fetch, uncloseai, hermes, agnt)
+  addColumn('sessions', 'git_origin', 'TEXT');       // sanitized git remote origin namespace (visibility audit)
+  addColumn('sessions', 'outcome', 'TEXT');          // terminal session outcome (completed, aborted, loop_killed, timeout)
+  addColumn('content_blocks', 'exit_code', 'INTEGER');     // structured tool-result exitCode
+  addColumn('content_blocks', 'tool_status', 'TEXT');      // structured tool-result status (ok, error, timeout, blocked)
+  addColumn('content_blocks', 'was_repaired', 'INTEGER');  // 1 if tool-call required harness repair
+  addColumn('content_blocks', 'repair_kind', 'TEXT');      // repair rule identifier when was_repaired=1
   // Project identity — survives renames. See docs/architecture/project-identity.md
   addColumn('projects', 'root_commit_hash', 'TEXT');   // git rev-list --max-parents=0 HEAD — stable across renames/clones
   addColumn('projects', 'origin_url', 'TEXT');         // git remote get-url origin — fork tiebreaker

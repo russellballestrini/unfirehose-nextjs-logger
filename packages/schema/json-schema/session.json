@@ -16,6 +16,8 @@
     "firstPrompt": { "type": "string" },
     "summary": { "type": "string" },
     "gitBranch": { "type": "string" },
+    "gitOrigin": { "type": "string", "description": "Sanitized git remote origin namespace (e.g. engineering/unturf/lumbda), credentials stripped" },
+    "outcome": { "type": "string", "enum": ["completed", "aborted", "loop_killed", "timeout", "failed", "error"], "description": "Terminal session outcome when closed" },
     "cwd": { "type": "string" },
     "sidechain": { "type": "boolean", "default": false },
     "harness": { "type": "string" },

@@ -287,6 +287,14 @@ export async function ingestJsonlSource(
                 updates.push('git_branch = ?');
                 params.push(entry.gitBranch);
               }
+              if (typeof entry.gitOrigin === 'string' && entry.gitOrigin) {
+                updates.push('git_origin = ?');
+                params.push(entry.gitOrigin);
+              }
+              if (typeof entry.outcome === 'string' && entry.outcome) {
+                updates.push('outcome = ?');
+                params.push(entry.outcome);
+              }
               if (typeof entry.sidechain === 'boolean') {
                 sessionIsSidechain = entry.sidechain;
                 updates.push('is_sidechain = ?');
@@ -351,13 +359,18 @@ export async function ingestJsonlSource(
               const closedAt =
                 (typeof message.timestamp === 'string' && message.timestamp) ||
                 new Date().toISOString();
+              const outcome =
+                (typeof entry.outcome === 'string' && entry.outcome) ||
+                (typeof (message as any).outcome === 'string' && (message as any).outcome) ||
+                null;
               db.prepare(
                 `UPDATE sessions
                    SET status = 'closed',
-                       closed_at = ?
+                       closed_at = ?,
+                       outcome = COALESCE(?, outcome)
                  WHERE session_uuid = ?
                    AND (status IS NULL OR status != 'closed')`
-              ).run(closedAt, sessionUuid);
+              ).run(closedAt, outcome, sessionUuid);
             }
 
             const messageId = insertMessage(db, sessionId, message);

@@ -21,6 +21,7 @@
     "provider": { "type": "string", "enum": ["anthropic", "google", "openai", "local", "proxy"] },
     "usage": { "$ref": "usage.json" },
     "subtype": { "type": "string", "description": "System message subtype" },
+    "outcome": { "type": "string", "enum": ["completed", "aborted", "loop_killed", "timeout", "failed", "error"], "description": "Terminal session outcome on subtype=session_end system messages" },
     "durationMs": { "type": "integer", "minimum": 0 },
     "sidechain": { "type": "boolean", "default": false },
     "cwd": { "type": "string" },
