@@ -7,6 +7,14 @@
  */
 import type { SftMessage, TrainingExportFormat, TrainingExportStats } from './training-export';
 
+export {
+  reconcileTraceBundle,
+  type ReconcileVerdict,
+  type ExpectedTraceRosterItem,
+  type TraceDiscrepancy,
+  type TraceReconcileReport,
+} from './trace-reconcile';
+
 export interface AgentTraceMetadata {
   project: string;
   git_branch: string | null;
