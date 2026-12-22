@@ -9,6 +9,7 @@ const { getOrCreateSession, insertMessage } = await import('./db/ingest-rows');
 const {
   exportTrainingSet, trainingExportLines, dryRunTrainingExport, emptyTrainingExportStats,
   parseTrainingExportQuery, resolveProjectId, trainingExportFacets, SFT_EXAMPLE_JSON_SCHEMA,
+  buildTraceIndexEntry, buildCc0DatasetCard, rankExportCandidates,
 } = await import('./training-export');
 type Filters = import('./training-export').TrainingExportFilters;
 
@@ -28,9 +29,13 @@ function addSession(
   projectId: number,
   uuid: string,
   lines: Array<{ role: 'user' | 'assistant'; model?: string; blocks: Array<Record<string, unknown>> }>,
-  opts: { harness?: string; createdAt?: string } = {},
+  opts: { harness?: string; createdAt?: string; gitBranch?: string } = {},
 ) {
-  const sessionId = getOrCreateSession(db, uuid, projectId, { harness: opts.harness, createdAt: opts.createdAt ?? '2026-10-20T10:00:00.000Z' });
+  const sessionId = getOrCreateSession(db, uuid, projectId, {
+    harness: opts.harness,
+    createdAt: opts.createdAt ?? '2026-10-20T10:00:00.000Z',
+    gitBranch: opts.gitBranch,
+  });
   const block = db.prepare(
     `INSERT INTO content_blocks (message_id, position, block_type, text_content, tool_name, tool_input, tool_use_id, is_error)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -328,5 +333,230 @@ describe('parseTrainingExportQuery', () => {
     expect(parse('from=yesterday')).toHaveProperty('error');
     expect(parse('toolErrors=maybe')).toHaveProperty('error');
     expect(parse('minTurns=-1')).toHaveProperty('error');
+    expect(parse('format=parquet')).toHaveProperty('error');
+  });
+
+  it('parses agent-traces format, obfuscatePaths, includeSealedThinking, customTerms, and sessionIds', () => {
+    expect(parse('format=agent-traces&obfuscatePaths=1&includeSealedThinking=true&customTerms=acme,secret-codename&customTerms=acme&sessionIds=s1,s2'))
+      .toEqual({
+        format: 'agent-traces',
+        obfuscatePaths: true,
+        includeSealedThinking: true,
+        customTerms: ['acme', 'secret-codename'],
+        sessionIds: ['s1', 's2'],
+      });
+  });
+});
+
+describe('agent-traces format, enriched metadata, and sealed thinking', () => {
+  const db = createTestDb();
+  const p = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-fox-git-traces', 'traces-app')`).run().lastInsertRowid);
+  addSession(db, p, 'trace-recover', [
+    { role: 'user', blocks: [{ type: 'text', text: 'Run tests and fix any failure' }] },
+    { role: 'assistant', model: 'claude-sonnet-4-6', blocks: [
+      { type: 'thinking', text: '' }, // sealed thinking block (empty text)
+      { type: 'reasoning', text: '   ' }, // sealed thinking block (whitespace only, 3 bytes)
+      { type: 'tool-call', id: 'c1', name: 'Bash', input: { command: 'npm test' } },
+    ] },
+    { role: 'user', blocks: [{ type: 'tool-result', id: 'c1', text: 'FAIL 1 test', isError: true }] },
+    { role: 'assistant', model: 'claude-sonnet-4-6', blocks: [
+      { type: 'tool-call', id: 'c2', name: 'Bash', input: { command: 'npm test' } },
+    ] },
+    { role: 'user', blocks: [{ type: 'tool-result', id: 'c2', text: 'PASS all tests', isError: false }] },
+    { role: 'assistant', model: 'claude-sonnet-4-6', blocks: [{ type: 'text', text: 'Fixed and all tests pass.' }] },
+  ], { harness: 'claude-code', gitBranch: 'feat/triage', createdAt: '2026-10-22T09:00:00.000Z' });
+
+  addSession(db, p, 'trace-other', [
+    { role: 'user', blocks: [{ type: 'text', text: 'Say hello' }] },
+    { role: 'assistant', model: 'gpt-5', blocks: [{ type: 'text', text: 'Hello!' }] },
+  ], { harness: 'codex', gitBranch: 'main', createdAt: '2026-10-22T10:00:00.000Z' });
+
+  it('enriches SFT metadata with gitBranch, toolErrorCount, recoveredErrors, and optional sealed thinking stats', () => {
+    const [withoutSealed] = all(db, { metadata: true, toolErrors: 'keep', sessionIds: ['trace-recover'] }).examples;
+    expect(validate(withoutSealed), JSON.stringify(validate.errors)).toBe(true);
+    expect(withoutSealed.metadata).toMatchObject({
+      session: 'trace-recover',
+      gitBranch: 'feat/triage',
+      toolErrorCount: 1,
+      recoveredErrors: 1,
+    });
+    expect(withoutSealed.metadata?.sealedThinkingBlocks).toBeUndefined();
+
+    const [withSealed] = all(db, {
+      metadata: true,
+      toolErrors: 'keep',
+      includeSealedThinking: true,
+      sessionIds: ['trace-recover'],
+    }).examples;
+    expect(validate(withSealed), JSON.stringify(validate.errors)).toBe(true);
+    expect(withSealed.metadata).toMatchObject({
+      sealedThinkingBlocks: 2,
+      sealedThinkingBytes: 3,
+    });
+  });
+
+  it('emits agent-traces/v1 CC0 records and supports sessionIds filter', () => {
+    const stats = emptyTrainingExportStats();
+    const traces = [...exportTrainingSet(db, {
+      format: 'agent-traces',
+      toolErrors: 'keep',
+      sessionIds: ['trace-recover'],
+    }, stats)];
+
+    expect(traces).toHaveLength(1);
+    expect(traces[0]).toMatchObject({
+      trace_id: 'trace-recover',
+      schema: 'agent-traces/v1',
+      license: 'cc0-1.0',
+      source: 'claude-code',
+      model: 'claude-sonnet-4-6',
+      created_at: '2026-10-22T09:00:00.000Z',
+      metadata: {
+        project: 'traces-app',
+        git_branch: 'feat/triage',
+        turns: 1,
+        tool_error_count: 1,
+        recovered_errors: 1,
+        sealed_thinking_blocks: 2,
+        sealed_thinking_bytes: 3,
+      },
+    });
+
+    const lines = [...trainingExportLines(db, { format: 'agent-traces', toolErrors: 'keep', sessionIds: ['trace-recover'] })];
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toEqual(traces[0]);
+
+    const dry = dryRunTrainingExport(db, { format: 'agent-traces', toolErrors: 'keep', sessionIds: ['trace-recover'] });
+    expect(dry.sample).toEqual(traces[0]);
+    expect(dry.bytes).toBe(Buffer.byteLength(lines[0], 'utf8'));
+  });
+
+  it('builds CommonTraces index entries and CC0 Hugging Face Dataset Cards', () => {
+    const stats = emptyTrainingExportStats();
+    const [trace] = [...exportTrainingSet(db, {
+      format: 'agent-traces',
+      toolErrors: 'keep',
+      sessionIds: ['trace-recover'],
+    }, stats)];
+
+    const idx = buildTraceIndexEntry(trace);
+    expect(idx).toEqual({
+      trace_id: 'trace-recover',
+      source: 'claude-code',
+      model: 'claude-sonnet-4-6',
+      turns: 1,
+      bytes: Buffer.byteLength(`${JSON.stringify(trace)}\n`, 'utf8'),
+      created_at: '2026-10-22T09:00:00.000Z',
+      license: 'cc0-1.0',
+    });
+
+    const card = buildCc0DatasetCard(stats, {
+      title: 'My Traces',
+      harnesses: ['claude-code'],
+      models: ['claude-sonnet-4-6'],
+      obfuscatePaths: true,
+      customTermsCount: 2,
+    });
+    expect(card).toContain('license: cc0-1.0');
+    expect(card).toContain('  - agent-traces');
+    expect(card).toContain('  - unfirehose');
+    expect(card).toContain('# My Traces');
+    expect(card).toContain('**Traces / Examples**: 1');
+    expect(card).toContain('Repository and filesystem path obfuscation: enabled');
+    expect(card).toContain('Custom blocklist terms applied: 2');
+  });
+});
+
+describe('rankExportCandidates', () => {
+  it('ranks multi-turn recovered sessions highest, excludes private/hidden projects, and penalizes secret alerts', () => {
+    const db = createTestDb();
+    const pPub = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-pub', 'pub-repo')`).run().lastInsertRowid);
+    const pPriv = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-priv', 'priv-repo')`).run().lastInsertRowid);
+    const pHidden = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-hid', 'hid-repo')`).run().lastInsertRowid);
+
+    db.prepare(`INSERT INTO project_visibility (project_id, visibility) VALUES (?, 'public')`).run(pPub);
+    db.prepare(`INSERT INTO project_visibility (project_id, visibility) VALUES (?, 'private')`).run(pPriv);
+    db.prepare(`INSERT INTO project_visibility (project_id, visibility) VALUES (?, 'hidden')`).run(pHidden);
+
+    // High-value: 2 turns + 1 recovered error
+    addSession(db, pPub, 'cand-best', [
+      { role: 'user', blocks: [{ type: 'text', text: 'Turn 1' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'tool-call', id: 'a1', name: 'Bash', input: { cmd: 'test' } }] },
+      { role: 'user', blocks: [{ type: 'tool-result', id: 'a1', text: 'err', isError: true }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'tool-call', id: 'a2', name: 'Bash', input: { cmd: 'test' } }] },
+      { role: 'user', blocks: [{ type: 'tool-result', id: 'a2', text: 'ok', isError: false }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Done 1' }] },
+      { role: 'user', blocks: [{ type: 'text', text: 'Turn 2' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Done 2' }] },
+    ], { harness: 'claude-code' });
+
+    // Lower-value: 1 turn, no errors
+    addSession(db, pPub, 'cand-short', [
+      { role: 'user', blocks: [{ type: 'text', text: 'Quick question' }] },
+      { role: 'assistant', model: 'm2', blocks: [{ type: 'text', text: 'Quick answer' }] },
+    ], { harness: 'codex' });
+
+    // Secret-alerted session: 2 turns but has a secret sighting
+    const leakyId = addSession(db, pPub, 'cand-leaky', [
+      { role: 'user', blocks: [{ type: 'text', text: 'Turn 1' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Answer 1' }] },
+      { role: 'user', blocks: [{ type: 'text', text: 'Turn 2' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Answer 2' }] },
+    ], { harness: 'claude-code' });
+    db.prepare(
+      `INSERT INTO secret_sightings (block_id, message_id, session_id, project_id, timestamp, location, kinds)
+       VALUES (99999, 1, ?, ?, '2026-10-20T10:00:00.000Z', 'result', 'anthropic_key')`,
+    ).run(leakyId, pPub);
+
+    // Private and hidden sessions should be excluded
+    addSession(db, pPriv, 'cand-priv', [
+      { role: 'user', blocks: [{ type: 'text', text: 'Secret work' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Done' }] },
+    ]);
+    addSession(db, pHidden, 'cand-hid', [
+      { role: 'user', blocks: [{ type: 'text', text: 'Hidden work' }] },
+      { role: 'assistant', model: 'm1', blocks: [{ type: 'text', text: 'Done' }] },
+    ]);
+
+    const ranked = rankExportCandidates(db, { publicOnly: true });
+    expect(ranked.map((c) => c.sessionUuid)).toEqual(['cand-best', 'cand-short', 'cand-leaky']);
+    expect(ranked[0]).toMatchObject({
+      sessionUuid: 'cand-best',
+      project: '-home-x-git-pub',
+      projectDisplay: 'pub-repo',
+      turns: 2,
+      toolErrors: 1,
+      recoveredErrors: 1,
+      secretAlerts: 0,
+      recommended: true,
+    });
+    expect(ranked[2]).toMatchObject({
+      sessionUuid: 'cand-leaky',
+      secretAlerts: 1,
+      recommended: false,
+    });
+    expect(ranked[0].score).toBeGreaterThan(ranked[1].score);
+    expect(ranked[1].score).toBeGreaterThan(ranked[2].score);
+
+    // Filters: harness, model, limit
+    expect(rankExportCandidates(db, { harness: 'codex' }).map((c) => c.sessionUuid)).toEqual(['cand-short']);
+    expect(rankExportCandidates(db, { model: 'm2' }).map((c) => c.sessionUuid)).toEqual(['cand-short']);
+    expect(rankExportCandidates(db, { limit: 1 })).toHaveLength(1);
+  });
+
+  it('handles missing secret_alerts and secret_sightings tables gracefully', () => {
+    const db = createTestDb();
+    db.exec('DROP TABLE IF EXISTS secret_sightings');
+    const p = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-ok', 'ok')`).run().lastInsertRowid);
+    addSession(db, p, 'no-alerts-table', [
+      { role: 'user', blocks: [{ type: 'text', text: 't1' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', blocks: [{ type: 'text', text: 't2' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'a2' }] },
+    ]);
+
+    const ranked = rankExportCandidates(db);
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]).toMatchObject({ sessionUuid: 'no-alerts-table', secretAlerts: 0, recommended: true });
   });
 });
