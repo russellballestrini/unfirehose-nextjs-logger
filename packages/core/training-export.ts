@@ -1,12 +1,13 @@
 /**
- * Training-set export: our sessions as supervised fine-tuning (SFT) data.
+ * Training-set export: our sessions as supervised fine-tuning (SFT) data or
+ * Hugging Face `agent-traces` / CommonTraces CC0 JSONL.
  *
  * Shape. unfirehose/1.0 defines how a harness LOGS (message, session, …) and
  * how a training run REPORTS (`run.*` events, `datapoint`), but no line for a
  * training example; `run.sample` is text a run generated, not an input. So
- * each exported line is our de-facto chat SFT shape, the one OpenAI's
- * fine-tuning API, Hugging Face TRL's SFTTrainer and most chat templates
- * read, with tool calls in OpenAI's function-calling form:
+ * each exported line is our de-facto chat SFT shape (default) or an
+ * `agent-traces/v1` CC0 record (`format: 'agent-traces'`), with tool calls in
+ * OpenAI's function-calling form:
  *
  *   {"messages":[
  *     {"role":"user","content":"Add pagination to /orders"},
@@ -16,29 +17,9 @@
  *     {"role":"tool","tool_call_id":"toolu_1","content":"export function …"},
  *     {"role":"assistant","content":"Done. Tests pass."}]}
  *
- * One line is one session. Rendering rules, so a reader knows what it got:
- *   - user text blocks → one `user` message (blocks joined by a blank line);
- *     a user line is the start of a turn.
- *   - assistant text → `content`; consecutive assistant entries merge, as
- *     Claude Code writes one reply as several lines.
- *   - tool calls → `tool_calls[]`, `arguments` the JSON string of the input.
- *   - tool results → `tool` messages answering a call by `tool_call_id`.
- *     A call with no result in its turn, or a result with no call, is left
- *     out, so every line pairs them exactly. `toolResultMaxChars` cuts long
- *     output with a `…[truncated N chars]` marker.
- *   - reasoning → `reasoning_content` on the assistant message (the field
- *     DeepSeek and TRL chat templates read), only with `reasoning: true`.
- *   - `tools: false` drops calls and results and keeps the prose.
- *   - system lines, sidechain lines and non-text blocks (images, files) are
- *     not exported. `metadata: true` adds a `metadata` object (session,
- *     project display name, harness, models, start, turns); off by default,
- *     since some trainers refuse unknown keys.
- *
  * Every string goes through redactForExport (secrets, home-path usernames,
  * then sanitizePII), replaced by a token rather than dropped, with a count
- * per type in our stats. Ingest already sanitized PII on the way in; the
- * export applies it again because rows from before that, and tool inputs,
- * were never sanitized.
+ * per type in our stats.
  *
  * Streaming: sessions are read in keyset pages and each session's rows in a
  * single pass, so memory holds one session at a time, never our database.
@@ -47,10 +28,23 @@ import type Database from 'better-sqlite3';
 import { redactForExport } from './pii';
 import { blockTextSql, blockToolInputSql } from './db/block-cold';
 import { isToolCall, isToolResult, isReasoning } from './block-types';
+import type { AgentTraceExample } from './agent-traces-bundle';
+
+export {
+  buildTraceIndexEntry,
+  buildCc0DatasetCard,
+  type AgentTraceExample,
+  type AgentTraceMetadata,
+  type TraceIndexEntry,
+  type DatasetCardOptions,
+} from './agent-traces-bundle';
 
 export type ToolErrorPolicy = 'keep' | 'turn' | 'session';
+export type TrainingExportFormat = 'sft' | 'agent-traces';
 
 export interface TrainingExportFilters {
+  /** Output line format: `'sft'` (default) or `'agent-traces'` (CC0 v1). */
+  format?: TrainingExportFormat;
   /** `projects.name` (encoded dir) or an alias of it. */
   project?: string;
   /** Sessions with at least one assistant message on this model. */
@@ -70,12 +64,20 @@ export interface TrainingExportFilters {
   reasoning?: boolean;
   /** Include tool calls and results. Default true. */
   tools?: boolean;
-  /** Add a `metadata` object per line. Default false. */
+  /** Add a `metadata` object per line (SFT). Default false. */
   metadata?: boolean;
   /** Cut tool output past this many characters; 0 or absent keeps it whole. */
   toolResultMaxChars?: number;
   /** Stop after this many examples. */
   limit?: number;
+  /** Obfuscate repository / filesystem paths during redaction. */
+  obfuscatePaths?: boolean;
+  /** Additional literal terms to redact across exported strings. */
+  customTerms?: string[];
+  /** Restrict export to specific session UUIDs. */
+  sessionIds?: string[];
+  /** Include sealed thinking block counts/bytes in SFT metadata. */
+  includeSealedThinking?: boolean;
 }
 
 export interface SftToolCall {
@@ -89,16 +91,23 @@ export type SftMessage =
   | { role: 'assistant'; content: string; tool_calls?: SftToolCall[]; reasoning_content?: string }
   | { role: 'tool'; tool_call_id: string; content: string };
 
+export interface SftExampleMetadata {
+  session: string;
+  project: string;
+  harness: string;
+  models: string[];
+  startedAt: string | null;
+  turns: number;
+  gitBranch?: string | null;
+  toolErrorCount?: number;
+  recoveredErrors?: number;
+  sealedThinkingBlocks?: number;
+  sealedThinkingBytes?: number;
+}
+
 export interface SftExample {
   messages: SftMessage[];
-  metadata?: {
-    session: string;
-    project: string;
-    harness: string;
-    models: string[];
-    startedAt: string | null;
-    turns: number;
-  };
+  metadata?: SftExampleMetadata;
 }
 
 export interface TrainingExportStats {
@@ -126,7 +135,7 @@ export function emptyTrainingExportStats(): TrainingExportStats {
 }
 
 /**
- * JSON Schema (draft 2020-12) for one exported line. unfirehose/1.0 has no
+ * JSON Schema (draft 2020-12) for one exported SFT line. unfirehose/1.0 has no
  * schema for a training example (see the head of this file), so ours lives
  * here, beside the code that writes it, and our tests hold every line to it.
  */
@@ -202,6 +211,11 @@ export const SFT_EXAMPLE_JSON_SCHEMA = {
         models: { type: 'array', items: { type: 'string' } },
         startedAt: { type: ['string', 'null'] },
         turns: { type: 'integer', minimum: 1 },
+        gitBranch: { type: ['string', 'null'] },
+        toolErrorCount: { type: 'integer', minimum: 0 },
+        recoveredErrors: { type: 'integer', minimum: 0 },
+        sealedThinkingBlocks: { type: 'integer', minimum: 0 },
+        sealedThinkingBytes: { type: 'integer', minimum: 0 },
       },
     },
   },
@@ -232,7 +246,9 @@ interface SessionRow {
   session_uuid: string;
   harness: string;
   started_at: string | null;
+  git_branch: string | null;
   project: string;
+  project_name?: string;
 }
 
 interface BlockRow {
@@ -251,6 +267,11 @@ interface BlockRow {
 interface Turn {
   messages: SftMessage[];
   errored: boolean;
+  toolErrors: number;
+  recoveredErrors: number;
+  pendingError: boolean;
+  sealedThinkingBlocks: number;
+  sealedThinkingBytes: number;
 }
 
 const PAGE = 200;
@@ -310,12 +331,15 @@ interface SessionQuery {
   args: unknown[];
 }
 
-function buildSessionsQuery(db: Database.Database, filters: TrainingExportFilters): SessionQuery | null {
-  const where: string[] = ['s.id > ?'];
-  const args: unknown[] = [];
+function appendSessionFilters(
+  db: Database.Database,
+  filters: TrainingExportFilters,
+  where: string[],
+  args: unknown[],
+): boolean {
   if (filters.project) {
     const id = resolveProjectId(db, filters.project);
-    if (id === null) return null;
+    if (id === null) return false;
     where.push('s.project_id = ?');
     args.push(id);
   }
@@ -336,14 +360,39 @@ function buildSessionsQuery(db: Database.Database, filters: TrainingExportFilter
     where.push(`EXISTS (SELECT 1 FROM messages mm WHERE mm.session_id = s.id AND mm.type = 'assistant' AND mm.model = ?)`);
     args.push(filters.model);
   }
+  if (filters.sessionIds) {
+    if (filters.sessionIds.length === 0) return false;
+    where.push(`s.session_uuid IN (${filters.sessionIds.map(() => '?').join(', ')})`);
+    args.push(...filters.sessionIds);
+  }
+  return true;
+}
+
+function buildSessionsQuery(db: Database.Database, filters: TrainingExportFilters): SessionQuery | null {
+  const where: string[] = ['s.id > ?'];
+  const args: unknown[] = [];
+  if (!appendSessionFilters(db, filters, where, args)) return null;
   const stmt = db.prepare(
     `SELECT s.id, s.session_uuid, COALESCE(s.harness, 'claude-code') AS harness,
-            COALESCE(s.created_at, s.updated_at) AS started_at, p.display_name AS project
+            COALESCE(s.created_at, s.updated_at) AS started_at, s.git_branch,
+            p.display_name AS project
        FROM sessions s JOIN projects p ON p.id = s.project_id
       WHERE ${where.join(' AND ')}
       ORDER BY s.id LIMIT ${PAGE}`,
   );
   return { stmt, args };
+}
+
+function prepareSessionBlocksStmt(db: Database.Database): Database.Statement {
+  // Through the cold reader: with a retention window set, an older block's
+  // text lives in content_blocks_cold and its own columns read NULL.
+  return db.prepare(
+    `SELECT m.id AS message_id, m.type, m.model, cb.block_type, ${blockTextSql('cb')} AS text_content,
+            cb.tool_name, ${blockToolInputSql('cb')} AS tool_input, cb.tool_use_id, cb.is_error
+       FROM messages m LEFT JOIN content_blocks cb ON cb.message_id = m.id
+      WHERE m.session_id = ? AND m.type IN ('user', 'assistant') AND COALESCE(m.is_sidechain, 0) = 0
+      ORDER BY m.id, cb.position`,
+  );
 }
 
 interface CollectOptions {
@@ -359,6 +408,22 @@ interface CollectedSession {
   tooMany: boolean;
   sessionErrored: boolean;
   droppedForErrors: number;
+  toolErrorCount: number;
+  recoveredErrors: number;
+  sealedThinkingBlocks: number;
+  sealedThinkingBytes: number;
+}
+
+function newTurn(): Turn {
+  return {
+    messages: [],
+    errored: false,
+    toolErrors: 0,
+    recoveredErrors: 0,
+    pendingError: false,
+    sealedThinkingBlocks: 0,
+    sealedThinkingBytes: 0,
+  };
 }
 
 function lastOrNewAssistant(turn: Turn): Extract<SftMessage, { role: 'assistant' }> {
@@ -369,6 +434,18 @@ function lastOrNewAssistant(turn: Turn): Extract<SftMessage, { role: 'assistant'
   return m;
 }
 
+function appendReasoningBlock(turn: Turn, row: BlockRow, withReasoning: boolean): void {
+  const text = row.text_content;
+  if (!text || text.trim().length === 0) {
+    turn.sealedThinkingBlocks++;
+    turn.sealedThinkingBytes += Buffer.byteLength(text ?? '', 'utf8') + Buffer.byteLength(row.tool_input ?? '', 'utf8');
+    return;
+  }
+  if (!withReasoning) return;
+  const a = lastOrNewAssistant(turn);
+  a.reasoning_content = a.reasoning_content ? `${a.reasoning_content}\n\n${text}` : text;
+}
+
 function appendAssistantBlock(turn: Turn, row: BlockRow, opts: CollectOptions): void {
   const bt = row.block_type!;
   if (bt === 'text' && row.text_content) {
@@ -377,9 +454,8 @@ function appendAssistantBlock(turn: Turn, row: BlockRow, opts: CollectOptions): 
     a.content = a.content ? `${a.content}\n\n${row.text_content}` : row.text_content;
     return;
   }
-  if (isReasoning(bt) && opts.withReasoning && row.text_content) {
-    const a = lastOrNewAssistant(turn);
-    a.reasoning_content = a.reasoning_content ? `${a.reasoning_content}\n\n${row.text_content}` : row.text_content;
+  if (isReasoning(bt)) {
+    appendReasoningBlock(turn, row, opts.withReasoning);
     return;
   }
   if (isToolCall(bt) && opts.withTools && row.tool_use_id && row.tool_name) {
@@ -391,35 +467,51 @@ function appendAssistantBlock(turn: Turn, row: BlockRow, opts: CollectOptions): 
   }
 }
 
+function appendToolResult(turn: Turn, row: BlockRow, withTools: boolean): void {
+  if (row.is_error) {
+    turn.errored = true;
+    turn.toolErrors++;
+    turn.pendingError = true;
+  } else if (turn.pendingError) {
+    turn.recoveredErrors++;
+    turn.pendingError = false;
+  }
+  if (withTools && row.tool_use_id) {
+    turn.messages.push({ role: 'tool', tool_call_id: row.tool_use_id, content: row.text_content ?? '' });
+  }
+}
+
 function collectSessionTurns(rows: Iterable<BlockRow>, opts: CollectOptions): CollectedSession {
-  const kept: SftMessage[][] = [];
-  const models = new Set<string>();
+  const out: CollectedSession = {
+    kept: [], models: new Set(), tooMany: false, sessionErrored: false,
+    droppedForErrors: 0, toolErrorCount: 0, recoveredErrors: 0,
+    sealedThinkingBlocks: 0, sealedThinkingBytes: 0,
+  };
   let turn: Turn | null = null;
   let lastMessageId = -1;
   let userText: string[] | null = null;
-  let tooMany = false;
-  let sessionErrored = false;
-  let droppedForErrors = 0;
 
   const flushUser = () => {
-    if (userText && userText.length && turn) turn.messages.unshift({ role: 'user', content: userText.join('\n\n') });
+    if (userText?.length && turn) turn.messages.unshift({ role: 'user', content: userText.join('\n\n') });
     userText = null;
   };
-  // A turn is judged as soon as the next one starts, so `kept` is exact
-  // while we read and a session past maxTurns stops being read.
   const finishTurn = () => {
     flushUser();
     if (!turn) return;
     const t = turn;
     turn = null;
-    if (t.errored) sessionErrored = true;
-    if (opts.policy === 'turn' && t.errored) { droppedForErrors++; return; }
+    if (t.errored) out.sessionErrored = true;
+    if (opts.policy === 'turn' && t.errored) { out.droppedForErrors++; return; }
     const msgs = closeTurn(t);
-    if (msgs.length >= 2 && msgs[0].role === 'user') kept.push(msgs);
+    if (msgs.length >= 2 && msgs[0].role === 'user') {
+      out.kept.push(msgs);
+      out.toolErrorCount += t.toolErrors;
+      out.recoveredErrors += t.recoveredErrors;
+      out.sealedThinkingBlocks += t.sealedThinkingBlocks;
+      out.sealedThinkingBytes += t.sealedThinkingBytes;
+    }
   };
 
-  // Raw strings first: redaction runs once a session is kept, so a
-  // skipped session never adds to the redaction counts.
   for (const row of rows) {
     const isNewMessage = row.message_id !== lastMessageId;
     lastMessageId = row.message_id;
@@ -429,27 +521,24 @@ function collectSessionTurns(rows: Iterable<BlockRow>, opts: CollectOptions): Co
       if (bt === 'text' && row.text_content) {
         if (isNewMessage || userText === null) {
           finishTurn();
-          if (opts.maxTurns && kept.length > opts.maxTurns) { tooMany = true; break; }
-          if (opts.policy === 'session' && sessionErrored) break;
-          turn = { messages: [], errored: false };
+          if (opts.maxTurns && out.kept.length > opts.maxTurns) { out.tooMany = true; break; }
+          if (opts.policy === 'session' && out.sessionErrored) break;
+          turn = newTurn();
           userText = [];
         }
         userText.push(row.text_content);
       } else if (isToolResult(bt) && turn) {
-        if (row.is_error) turn.errored = true;
-        if (opts.withTools && row.tool_use_id) {
-          turn.messages.push({ role: 'tool', tool_call_id: row.tool_use_id, content: row.text_content ?? '' });
-        }
+        appendToolResult(turn, row, opts.withTools);
       }
       continue;
     }
-    if (!turn) continue; // a reply before any prompt has nothing to answer
+    if (!turn) continue;
     flushUser();
-    if (row.model) models.add(row.model);
+    if (row.model) out.models.add(row.model);
     appendAssistantBlock(turn, row, opts);
   }
   finishTurn();
-  return { kept, models, tooMany, sessionErrored, droppedForErrors };
+  return out;
 }
 
 function recordSkipIfRejected(
@@ -508,15 +597,78 @@ function createRedactor(stats: TrainingExportStats): (s: string) => string {
   };
 }
 
+function buildExportRecord(
+  session: SessionRow,
+  collected: CollectedSession,
+  messages: SftMessage[],
+  filters: TrainingExportFilters,
+  redact: (s: string) => string,
+): SftExample | AgentTraceExample {
+  const models = [...collected.models].sort();
+  const gitBranch = session.git_branch ? redact(session.git_branch) : null;
+
+  if (filters.format === 'agent-traces') {
+    return {
+      trace_id: session.session_uuid,
+      schema: 'agent-traces/v1',
+      license: 'cc0-1.0',
+      source: session.harness,
+      model: models[0] ?? null,
+      created_at: session.started_at,
+      messages,
+      metadata: {
+        project: redact(session.project),
+        git_branch: gitBranch,
+        turns: collected.kept.length,
+        tool_error_count: collected.toolErrorCount,
+        recovered_errors: collected.recoveredErrors,
+        sealed_thinking_blocks: collected.sealedThinkingBlocks,
+        sealed_thinking_bytes: collected.sealedThinkingBytes,
+      },
+    };
+  }
+
+  const example: SftExample = { messages };
+  if (filters.metadata) {
+    const meta: SftExampleMetadata = {
+      session: session.session_uuid,
+      project: redact(session.project),
+      harness: session.harness,
+      models,
+      startedAt: session.started_at,
+      turns: collected.kept.length,
+      gitBranch,
+      toolErrorCount: collected.toolErrorCount,
+      recoveredErrors: collected.recoveredErrors,
+    };
+    if (filters.includeSealedThinking) {
+      meta.sealedThinkingBlocks = collected.sealedThinkingBlocks;
+      meta.sealedThinkingBytes = collected.sealedThinkingBytes;
+    }
+    example.metadata = meta;
+  }
+  return example;
+}
+
 /**
- * Stream our sessions as SFT examples. `stats`, when given, is filled as the
- * generator runs; read it after the last example.
+ * Stream our sessions as SFT examples or `agent-traces/v1` CC0 traces.
+ * `stats`, when given, is filled as the generator runs; read it after the last example.
  */
+export function exportTrainingSet(
+  db: Database.Database,
+  filters: TrainingExportFilters & { format: 'agent-traces' },
+  stats?: TrainingExportStats,
+): Generator<AgentTraceExample>;
+export function exportTrainingSet(
+  db: Database.Database,
+  filters?: TrainingExportFilters,
+  stats?: TrainingExportStats,
+): Generator<SftExample>;
 export function* exportTrainingSet(
   db: Database.Database,
   filters: TrainingExportFilters = {},
   stats: TrainingExportStats = emptyTrainingExportStats(),
-): Generator<SftExample> {
+): Generator<SftExample | AgentTraceExample> {
   const policy: ToolErrorPolicy = filters.toolErrors ?? 'turn';
   const collectOpts: CollectOptions = {
     policy,
@@ -529,15 +681,7 @@ export function* exportTrainingSet(
   const query = buildSessionsQuery(db, filters);
   if (!query) return;
 
-  // Through the cold reader: with a retention window set, an older block's
-  // text lives in content_blocks_cold and its own columns read NULL.
-  const rowsStmt = db.prepare(
-    `SELECT m.id AS message_id, m.type, m.model, cb.block_type, ${blockTextSql('cb')} AS text_content,
-            cb.tool_name, ${blockToolInputSql('cb')} AS tool_input, cb.tool_use_id, cb.is_error
-       FROM messages m LEFT JOIN content_blocks cb ON cb.message_id = m.id
-      WHERE m.session_id = ? AND m.type IN ('user', 'assistant') AND COALESCE(m.is_sidechain, 0) = 0
-      ORDER BY m.id, cb.position`,
-  );
+  const rowsStmt = prepareSessionBlocksStmt(db);
   const redact = createRedactor(stats);
 
   let cursor = 0;
@@ -556,22 +700,12 @@ export function* exportTrainingSet(
         for (const m of turnMsgs) messages.push(redactMessage(m, filters.toolResultMaxChars, redact, stats));
       }
 
-      const example: SftExample = { messages };
-      if (filters.metadata) {
-        example.metadata = {
-          session: session.session_uuid,
-          project: redact(session.project),
-          harness: session.harness,
-          models: [...collected.models].sort(),
-          startedAt: session.started_at,
-          turns: collected.kept.length,
-        };
-      }
+      const record = buildExportRecord(session, collected, messages, filters, redact);
       stats.examples++;
       stats.turnsDroppedForToolErrors += collected.droppedForErrors;
       stats.turns += collected.kept.length;
       stats.messages += messages.length;
-      yield example;
+      yield record;
       if (stats.examples >= limit) return;
     }
   }
@@ -590,7 +724,7 @@ export interface TrainingExportDryRun {
   filters: TrainingExportFilters;
   stats: TrainingExportStats;
   /** Our first example as it would be written, for a preview. */
-  sample: SftExample | null;
+  sample: SftExample | AgentTraceExample | null;
   /** Bytes the download would be. */
   bytes: number;
 }
@@ -598,7 +732,7 @@ export interface TrainingExportDryRun {
 /** Run the whole export and keep only counts, our first example and the size. */
 export function dryRunTrainingExport(db: Database.Database, filters: TrainingExportFilters = {}): TrainingExportDryRun {
   const stats = emptyTrainingExportStats();
-  let sample: SftExample | null = null;
+  let sample: SftExample | AgentTraceExample | null = null;
   let bytes = 0;
   for (const example of exportTrainingSet(db, filters, stats)) {
     sample ??= example;
@@ -627,6 +761,228 @@ export function trainingExportFacets(db: Database.Database, project?: string): {
   return { harnesses, models };
 }
 
+// === Smart Session Triage ===
+
+export interface ExportCandidateOptions {
+  project?: string;
+  harness?: string;
+  model?: string;
+  publicOnly?: boolean;
+  limit?: number;
+}
+
+export interface ExportCandidate {
+  sessionUuid: string;
+  project: string;
+  projectDisplay: string;
+  harness: string;
+  model: string | null;
+  startedAt: string | null;
+  turns: number;
+  messages: number;
+  toolErrors: number;
+  recoveredErrors: number;
+  secretAlerts: number;
+  score: number;
+  recommended: boolean;
+}
+
+function tableExists(db: Database.Database, name: string): boolean {
+  const row = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+  return Boolean(row);
+}
+
+function tableColumns(db: Database.Database, table: string): Set<string> {
+  if (!tableExists(db, table)) return new Set();
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return new Set(rows.map((r) => r.name));
+}
+
+function loadSecretAlertCounts(db: Database.Database): { byId: Map<number, number>; byUuid: Map<string, number> } {
+  const byId = new Map<number, number>();
+  const byUuid = new Map<string, number>();
+
+  const bump = <K>(map: Map<K, number>, key: K, n: number) => {
+    map.set(key, (map.get(key) ?? 0) + n);
+  };
+
+  if (tableExists(db, 'secret_alerts')) {
+    const cols = tableColumns(db, 'secret_alerts');
+    if (cols.has('session_id')) {
+      const rows = db.prepare(`SELECT session_id AS k, COUNT(*) AS n FROM secret_alerts WHERE session_id IS NOT NULL GROUP BY session_id`).all() as { k: number; n: number }[];
+      for (const r of rows) bump(byId, r.k, r.n);
+    } else if (cols.has('session_uuid')) {
+      const rows = db.prepare(`SELECT session_uuid AS k, COUNT(*) AS n FROM secret_alerts WHERE session_uuid IS NOT NULL GROUP BY session_uuid`).all() as { k: string; n: number }[];
+      for (const r of rows) bump(byUuid, r.k, r.n);
+    }
+  }
+
+  if (tableExists(db, 'secret_sightings')) {
+    const rows = db.prepare(`SELECT session_id AS k, COUNT(*) AS n FROM secret_sightings WHERE session_id IS NOT NULL GROUP BY session_id`).all() as { k: number; n: number }[];
+    for (const r of rows) bump(byId, r.k, r.n);
+  }
+
+  return { byId, byUuid };
+}
+
+function buildVisibilitySql(db: Database.Database, publicOnly: boolean): { join: string; clause: string } {
+  if (tableColumns(db, 'projects').has('visibility')) {
+    return {
+      join: '',
+      clause: publicOnly
+        ? `p.visibility = 'public'`
+        : `COALESCE(p.visibility, 'unset') NOT IN ('private', 'hidden')`,
+    };
+  }
+  if (tableExists(db, 'project_visibility')) {
+    return {
+      join: 'LEFT JOIN project_visibility pv ON pv.project_id = p.id',
+      clause: publicOnly
+        ? `pv.visibility = 'public'`
+        : `COALESCE(pv.visibility, 'unset') NOT IN ('private', 'hidden')`,
+    };
+  }
+  return { join: '', clause: publicOnly ? '1 = 0' : '1 = 1' };
+}
+
+function scoreCandidate(
+  turns: number,
+  messages: number,
+  toolErrors: number,
+  recoveredErrors: number,
+  secretAlerts: number,
+): { score: number; recommended: boolean } {
+  if (turns < 1) return { score: 0, recommended: false };
+  const unrecovered = Math.max(0, toolErrors - recoveredErrors);
+  const raw =
+    Math.min(turns, 20) * 5 +
+    Math.min(messages, 60) * 0.5 +
+    Math.min(recoveredErrors, 10) * 8 -
+    unrecovered * 10 -
+    secretAlerts * 50;
+  const score = Math.round(raw * 10) / 10;
+  const recommended = secretAlerts === 0 && turns >= 2 && score >= 10;
+  return { score, recommended };
+}
+
+/**
+ * Rank sessions as candidates for trace export, weighing depth, error recovery,
+ * project visibility, and secret-alert hygiene.
+ */
+export function rankExportCandidates(
+  db: Database.Database,
+  opts: ExportCandidateOptions = {},
+): ExportCandidate[] {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  const vis = buildVisibilitySql(db, opts.publicOnly === true);
+  where.push(vis.clause);
+
+  const filters: TrainingExportFilters = {
+    project: opts.project,
+    harness: opts.harness,
+    model: opts.model,
+  };
+  if (!appendSessionFilters(db, filters, where, args)) return [];
+
+  const sessions = db.prepare(
+    `SELECT s.id, s.session_uuid, COALESCE(s.harness, 'claude-code') AS harness,
+            COALESCE(s.created_at, s.updated_at) AS started_at, s.git_branch,
+            p.display_name AS project, p.name AS project_name
+       FROM sessions s
+       JOIN projects p ON p.id = s.project_id
+       ${vis.join}
+      WHERE ${where.join(' AND ')}
+      ORDER BY COALESCE(s.created_at, s.updated_at) DESC, s.id DESC`,
+  ).all(...args) as SessionRow[];
+
+  const alerts = loadSecretAlertCounts(db);
+  const rowsStmt = prepareSessionBlocksStmt(db);
+  const collectOpts: CollectOptions = { policy: 'keep', withTools: true, withReasoning: false };
+  const candidates: ExportCandidate[] = [];
+
+  for (const s of sessions) {
+    const collected = collectSessionTurns(rowsStmt.iterate(s.id) as Iterable<BlockRow>, collectOpts);
+    const turns = collected.kept.length;
+    if (turns === 0) continue;
+    let messages = 0;
+    for (const turnMsgs of collected.kept) messages += turnMsgs.length;
+    const secretAlerts = (alerts.byId.get(s.id) ?? 0) + (alerts.byUuid.get(s.session_uuid) ?? 0);
+    const { score, recommended } = scoreCandidate(
+      turns, messages, collected.toolErrorCount, collected.recoveredErrors, secretAlerts,
+    );
+    const models = [...collected.models].sort();
+    candidates.push({
+      sessionUuid: s.session_uuid,
+      project: s.project_name ?? s.project,
+      projectDisplay: s.project,
+      harness: s.harness,
+      model: models[0] ?? null,
+      startedAt: s.started_at,
+      turns,
+      messages,
+      toolErrors: collected.toolErrorCount,
+      recoveredErrors: collected.recoveredErrors,
+      secretAlerts,
+      score,
+      recommended,
+    });
+  }
+
+  candidates.sort((a, b) =>
+    b.score - a.score
+    || (b.startedAt ?? '').localeCompare(a.startedAt ?? '')
+    || a.sessionUuid.localeCompare(b.sessionUuid),
+  );
+
+  return opts.limit && opts.limit > 0 ? candidates.slice(0, opts.limit) : candidates;
+}
+
+// === Query Parsing ===
+
+function parseListParam(q: URLSearchParams, key: string): string[] | undefined {
+  const all = q.getAll(key);
+  if (all.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const chunk of all) {
+    for (const part of chunk.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseDateFilters(q: URLSearchParams, f: TrainingExportFilters): string | null {
+  for (const k of ['from', 'to'] as const) {
+    const v = q.get(k)?.trim() || undefined;
+    if (v === undefined) continue;
+    if (!DATE_ONLY.test(v) && Number.isNaN(Date.parse(v))) return `${k} is not a date: "${v}"`;
+    f[k] = v;
+  }
+  return null;
+}
+
+function parseIntFilters(q: URLSearchParams, f: TrainingExportFilters): string | null {
+  for (const k of ['minTurns', 'maxTurns', 'toolResultMaxChars', 'limit'] as const) {
+    const v = q.get(k)?.trim() || undefined;
+    if (v === undefined) continue;
+    if (!/^\d+$/.test(v)) return `${k} must be a whole number`;
+    f[k] = Number(v);
+  }
+  return null;
+}
+
+function parseBoolParam(q: URLSearchParams, key: string): boolean | undefined {
+  const v = q.get(key)?.trim();
+  if (!v) return undefined;
+  return v === '1' || v === 'true';
+}
+
 /**
  * Filters from URL query parameters, as our API route takes them. Returns an
  * error string for a value that cannot mean anything, rather than guessing.
@@ -634,33 +990,37 @@ export function trainingExportFacets(db: Database.Database, project?: string): {
 export function parseTrainingExportQuery(q: URLSearchParams): TrainingExportFilters | { error: string } {
   const f: TrainingExportFilters = {};
   const str = (k: string) => q.get(k)?.trim() || undefined;
+
+  const fmt = str('format');
+  if (fmt !== undefined) {
+    if (fmt !== 'sft' && fmt !== 'agent-traces') return { error: 'format must be sft or agent-traces' };
+    f.format = fmt;
+  }
+
   f.project = str('project');
   f.model = str('model');
   f.harness = str('harness');
-  for (const k of ['from', 'to'] as const) {
-    const v = str(k);
-    if (v === undefined) continue;
-    if (!DATE_ONLY.test(v) && Number.isNaN(Date.parse(v))) return { error: `${k} is not a date: "${v}"` };
-    f[k] = v;
-  }
+
+  const dateErr = parseDateFilters(q, f);
+  if (dateErr) return { error: dateErr };
+
   const te = str('toolErrors');
   if (te !== undefined) {
     if (te !== 'keep' && te !== 'turn' && te !== 'session') return { error: `toolErrors must be keep, turn or session` };
     f.toolErrors = te;
   }
-  for (const k of ['minTurns', 'maxTurns', 'toolResultMaxChars', 'limit'] as const) {
-    const v = str(k);
-    if (v === undefined) continue;
-    if (!/^\d+$/.test(v)) return { error: `${k} must be a whole number` };
-    f[k] = Number(v);
-  }
-  const bool = (k: string) => {
-    const v = str(k);
-    return v === undefined ? undefined : v === '1' || v === 'true';
-  };
-  f.reasoning = bool('reasoning');
-  f.tools = bool('tools');
-  f.metadata = bool('metadata');
+
+  const intErr = parseIntFilters(q, f);
+  if (intErr) return { error: intErr };
+
+  f.reasoning = parseBoolParam(q, 'reasoning');
+  f.tools = parseBoolParam(q, 'tools');
+  f.metadata = parseBoolParam(q, 'metadata');
+  f.obfuscatePaths = parseBoolParam(q, 'obfuscatePaths');
+  f.includeSealedThinking = parseBoolParam(q, 'includeSealedThinking');
+  f.customTerms = parseListParam(q, 'customTerms');
+  f.sessionIds = parseListParam(q, 'sessionIds');
+
   for (const k of Object.keys(f) as (keyof TrainingExportFilters)[]) if (f[k] === undefined) delete f[k];
   return f;
 }
