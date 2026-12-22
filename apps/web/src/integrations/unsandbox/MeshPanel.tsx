@@ -50,7 +50,6 @@ export function UnsandboxPanel() {
   const [bootResult, setBootResult] = useState<any>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootPrompt, setBootPrompt] = useState('');
-  const [bootLog, setBootLog] = useState<string[]>([]);
 
   const publicKey = settings?.[SETTINGS_KEYS.unsandboxPublicKey] ?? '';
   const secretKey = settings?.[SETTINGS_KEYS.unsandboxSecretKey] ?? '';
@@ -76,7 +75,7 @@ export function UnsandboxPanel() {
   };
 
   const bootOnUnsandbox = async () => {
-    setBooting(true); setBootResult(null); setBootError(null); setBootLog([]);
+    setBooting(true); setBootResult(null); setBootError(null);
     try {
       const res = await fetch('/api/boot', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -163,13 +162,6 @@ export function UnsandboxPanel() {
               {booting ? 'Booting...' : 'Boot Claude on unsandbox'}
             </button>
           </div>
-          {bootLog.length > 0 && (
-            <div className="font-mono text-xs bg-[var(--color-background)] rounded border border-[var(--color-border)] p-2 space-y-0.5 max-h-40 overflow-y-auto">
-              {bootLog.map((line, i) => (
-                <div key={i} className={line.includes('error') || line.includes('Failed') ? 'text-red-400' : line.includes('complete') || line.includes('ready') || line.includes('installed') || line.includes('running') ? 'text-green-400' : 'text-[var(--color-muted)]'}>{line}</div>
-              ))}
-            </div>
-          )}
           {bootResult && (
             <div className="text-base text-green-400 font-mono">
               session: {bootResult.sessionId}

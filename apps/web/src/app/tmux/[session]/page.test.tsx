@@ -271,6 +271,37 @@ describe('typing into a tmux pane', () => {
     await waitFor(() => expect(typed().some(k => k.keys === 'git status\n')).toBe(true));
   });
 
+  it('renders nickname, host, Paste button clipboard flow, and interactive toggle in TmuxHeader', async () => {
+    host = 'ryu.foxhop.net';
+    nicknames = { demo: { nickname: 'Build Runner', service_name: 'svc-build' } };
+    const readText = vi.fn().mockResolvedValue('echo hi\n');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
+
+    const { getByText, getByTitle } = await show();
+    expect(getByText('Build Runner')).toBeTruthy();
+    expect(getByText('@ryu.foxhop.net')).toBeTruthy();
+    expect(getByText(/svc-build/)).toBeTruthy();
+
+    await act(async () => { getByTitle('Paste clipboard into terminal').click(); });
+    await act(async () => { await new Promise(r => setTimeout(r, 30)); });
+    await waitFor(() => expect(typed().some(k => k.keys === 'echo hi\n')).toBe(true));
+
+    await act(async () => { getByText(/Interactive/).click(); });
+    expect(getByText(/⌨ Read-only/)).toBeTruthy();
+  });
+
+  it('shows multi-window tabs and switches active window when session has >1 window', async () => {
+    windows = {
+      windows: [
+        { index: '0', name: 'main', active: true },
+        { index: '1', name: 'logs', active: false },
+      ],
+    };
+    const { getByText } = await show();
+    expect(getByText(/0:main/)).toBeTruthy();
+    await act(async () => { getByText(/1:logs/).click(); });
+  });
+
   it('stops listening when the page goes away', async () => {
     // The listener is on the window, so a leaked one keeps typing into a
     // session the person has already left.

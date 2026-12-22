@@ -174,6 +174,19 @@ describe('doctor', () => {
     expect(line('worker')).toMatch(/no systemd user session to ask/);
   });
 
+  it('reads lastBackupAt from last-backup.json and backups/*.db mtimes', async () => {
+    mkdirSync(path.join(s.dataDir, 'backups'), { recursive: true });
+    writeFileSync(path.join(s.dataDir, 'unfirehose.db'), '');
+    writeFileSync(
+      path.join(s.dataDir, 'last-backup.json'),
+      JSON.stringify({ lastBackupAt: new Date(Date.now() - 60_000).toISOString() }),
+    );
+    writeFileSync(path.join(s.dataDir, 'backups', 'unfirehose-2026-12-22.db'), 'ok');
+    writeFileSync(path.join(s.dataDir, 'backups', 'ignore-me.txt'), 'skip');
+    const { line } = await runDoctor();
+    expect(line('backup')).toMatch(/^\[ ok \]/);
+  });
+
   it('says so, and exits 2, when doctor itself fails', async () => {
     mkdirSync(s.dataDir);
     s.harnessError = new Error('boom');

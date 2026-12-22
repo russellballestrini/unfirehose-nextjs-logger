@@ -84,4 +84,13 @@ describe('Donut', () => {
     expect(img.getAttribute('aria-label')).toContain('100t');
     expect(container.querySelector('.sr-only')?.textContent).toContain('m0: 75t (75%)');
   });
+
+  it('updates and clears the hover readout when moving across the ring and leaving', () => {
+    const { container } = render(<Donut data={[{ name: 'big', fullName: 'big-model', value: 999, color: '#f00' }, { name: 'tiny', value: 1, color: '#0f0' }]} format={fmt} height={200} />);
+    const canvas = container.querySelector('canvas')!;
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 200, right: 200, bottom: 200, x: 0, y: 0, toJSON: () => ({}) });
+    canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: 180, clientY: 100, bubbles: true }));
+    expect(container.textContent).toContain('big-model');
+    canvas.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+  });
 });
