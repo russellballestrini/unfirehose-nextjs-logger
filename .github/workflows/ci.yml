@@ -1,7 +1,7 @@
 # GitHub runs what GitLab's test stage runs (.gitlab-ci.yml), so a pull
 # request merged here is checked before it lands rather than after a mirror
-# push. Publishing stays on GitLab, which holds NPM_TOKEN; nothing here
-# needs a secret.
+# push. Publishing on v* tags runs in publish.yml via npm OIDC Trusted
+# Publishing (zero long-lived NPM_TOKEN secrets).
 #
 #   typecheck ─┬─ test core ─┐
 #              ├─ test ui   ─┼─ test scripts ── quality budgets

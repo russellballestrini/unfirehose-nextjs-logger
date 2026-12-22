@@ -69,8 +69,18 @@ All redaction runs locally before bytes leave unfirehose:
 2. **PII & home paths** — emails, phone numbers, IPs, and usernames inside `/home/<user>/`, `/Users/<user>/`, and `C:\Users\<user>\` paths are replaced while keeping JSON tool arguments parseable.
 3. **Path obfuscation (`obfuscatePaths=1`)** — strips or neutralizes local repository root paths across prompts, tool arguments, and outputs.
 4. **Custom blocklist terms (`customTerms=acme,internal-host`)** — adds project-specific terms (internal domains, customer names, codenames) to the local redaction pass.
-5. **Smart session triage (`candidates=1`)** — `rankExportCandidates(db, opts)` excludes private/hidden projects, penalizes any session with secret alerts, rewards multi-turn sessions with recovered tool errors, and returns ranked candidates for human review before export.
-6. **Dry-run preview (`dryRun=1`)** — streams through the exact redaction pipeline and returns counts, redaction totals by type, byte size, and a redacted sample line without writing a bundle.
+5. **Smart session triage (`candidates=1`)** — `rankExportCandidates(db, opts)` excludes private/hidden projects, penalizes any session with secret alerts, rewards multi-turn sessions with execution evidence (tool calls + recovered errors), and routes prose-only / sycophancy-risk loops into separate calibration buckets.
+6. **Dry-run preview (`dryRun=1`)** — streams through the exact redaction pipeline and returns counts, redaction totals by type, masked context previews, high-entropy suspicious findings, byte size, and a redacted sample line without writing a bundle.
+7. **Offline external-roster shadow reconciliation (`scripts/reconcile-traces.ts`)** — verifies `traces.jsonl` and `index.jsonl` against an independently exported roster (`exit 0` `BALANCED`, `exit 1` `REVIEW` for per-trace discrepancies including zero-sum offsetting errors, `exit 2` `HOLD` for omitted IDs, mutated-ID collisions, or malformed JSONL):
+   ```bash
+   npx tsx scripts/reconcile-traces.ts traces.jsonl index.jsonl roster.json
+   ```
+
+> **Honest redaction boundary:** Pattern and entropy scanning is defense-in-depth, not a guarantee of zero leakage. Always inspect the dry-run masked previews and high-entropy findings before sharing any bundle externally, and never export sessions containing regulated personal, child, or tax-return data.
+
+## Agentic Flight Recorder & Incident Readiness
+
+Unfirehose's local-first hash-chained session log, rewrite witness, file/git/network action ledger, secret-leak alerts, and external-roster reconciliation provide an auditable trail of autonomous agent behavior without shipping raw telemetry to third-party clouds. Operators can substantiate monitoring and safeguarding practices, detect silent history rewrites, and support rapid incident review (e.g., 72-hour cyber incident reporting) from their own SQLite database.
 
 ## Reading Community Traces Back In
 
