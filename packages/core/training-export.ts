@@ -873,24 +873,20 @@ function loadSecretAlertCounts(db: Database.Database): { byId: Map<number, numbe
   const byId = new Map<number, number>();
   const byUuid = new Map<string, number>();
 
-  const bump = <K>(map: Map<K, number>, key: K, n: number) => {
-    map.set(key, (map.get(key) ?? 0) + n);
-  };
-
   if (tableExists(db, 'secret_alerts')) {
     const cols = tableColumns(db, 'secret_alerts');
     if (cols.has('session_id')) {
       const rows = db.prepare(`SELECT session_id AS k, COUNT(*) AS n FROM secret_alerts WHERE session_id IS NOT NULL GROUP BY session_id`).all() as { k: number; n: number }[];
-      for (const r of rows) bump(byId, r.k, r.n);
+      for (const r of rows) byId.set(r.k, (byId.get(r.k) ?? 0) + r.n);
     } else if (cols.has('session_uuid')) {
       const rows = db.prepare(`SELECT session_uuid AS k, COUNT(*) AS n FROM secret_alerts WHERE session_uuid IS NOT NULL GROUP BY session_uuid`).all() as { k: string; n: number }[];
-      for (const r of rows) bump(byUuid, r.k, r.n);
+      for (const r of rows) byUuid.set(r.k, (byUuid.get(r.k) ?? 0) + r.n);
     }
   }
 
   if (tableExists(db, 'secret_sightings')) {
     const rows = db.prepare(`SELECT session_id AS k, COUNT(*) AS n FROM secret_sightings WHERE session_id IS NOT NULL GROUP BY session_id`).all() as { k: number; n: number }[];
-    for (const r of rows) bump(byId, r.k, r.n);
+    for (const r of rows) byId.set(r.k, (byId.get(r.k) ?? 0) + r.n);
   }
 
   return { byId, byUuid };
