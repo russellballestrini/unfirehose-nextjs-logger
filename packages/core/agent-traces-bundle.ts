@@ -10,7 +10,12 @@ import type { SftMessage, TrainingExportFormat, TrainingExportStats } from './tr
 export interface AgentTraceMetadata {
   project: string;
   git_branch: string | null;
+  repo_url?: string | null;
+  base_commit_sha?: string | null;
+  head_commit_sha?: string | null;
   turns: number;
+  tool_calls?: number;
+  evidence_ratio?: number;
   tool_error_count: number;
   recovered_errors: number;
   sealed_thinking_blocks: number;
@@ -20,7 +25,7 @@ export interface AgentTraceMetadata {
 export interface AgentTraceExample {
   trace_id: string;
   schema: 'agent-traces/v1';
-  license: 'cc0-1.0';
+  license: string;
   source: string;
   model: string | null;
   created_at: string | null;
@@ -35,12 +40,13 @@ export interface TraceIndexEntry {
   turns: number;
   bytes: number;
   created_at: string | null;
-  license: 'cc0-1.0';
+  license: string;
 }
 
 export interface DatasetCardOptions {
   title?: string;
   description?: string;
+  license?: string;
   format?: TrainingExportFormat;
   harnesses?: string[];
   models?: string[];
@@ -49,6 +55,25 @@ export interface DatasetCardOptions {
   createdAt?: string;
   tags?: string[];
 }
+
+const LICENSE_LABELS: Record<string, { summary: string; footer: string }> = {
+  'cc0-1.0': {
+    summary: 'CC0 1.0 Universal (Public Domain Dedication)',
+    footer: 'Dedicated to the public domain under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/).',
+  },
+  'apache-2.0': {
+    summary: 'Apache License 2.0',
+    footer: 'Licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).',
+  },
+  mit: {
+    summary: 'MIT License',
+    footer: 'Licensed under the [MIT License](https://opensource.org/licenses/MIT).',
+  },
+  'cc-by-4.0': {
+    summary: 'Creative Commons Attribution 4.0 International',
+    footer: 'Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).',
+  },
+};
 
 /**
  * Produce a CommonTraces `index.jsonl` manifest entry for one exported trace.
@@ -64,7 +89,7 @@ export function buildTraceIndexEntry(trace: AgentTraceExample): TraceIndexEntry 
     turns: trace.metadata.turns,
     bytes,
     created_at: trace.created_at,
-    license: 'cc0-1.0',
+    license: trace.license || 'cc0-1.0',
   };
 }
 
@@ -90,7 +115,7 @@ function buildFrontmatterTags(extra?: string[]): string[] {
 
 /**
  * Produce a Hugging Face Dataset Card `README.md` with YAML frontmatter
- * (`license: cc0-1.0`), dataset counts, and a redaction summary.
+ * (default `license: cc0-1.0`), dataset counts, and a redaction summary.
  */
 export function buildCc0DatasetCard(
   stats: TrainingExportStats,
@@ -98,13 +123,20 @@ export function buildCc0DatasetCard(
 ): string {
   const tags = buildFrontmatterTags(opts.tags);
   const title = opts.title?.trim() || 'Agent Traces Dataset';
+  const license = opts.license?.trim() || 'cc0-1.0';
+  const licenseInfo = LICENSE_LABELS[license.toLowerCase()] ?? {
+    summary: license,
+    footer: `Licensed under \`${license}\`.`,
+  };
   const description = opts.description?.trim()
-    || 'Public-domain coding agent session traces exported with unfirehose.';
+    || (license === 'cc0-1.0'
+      ? 'Public-domain coding agent session traces exported with unfirehose.'
+      : `Coding agent session traces exported with unfirehose (${license}).`);
   const format = opts.format ?? 'agent-traces';
 
   const lines: string[] = [
     '---',
-    'license: cc0-1.0',
+    `license: ${license}`,
     'task_categories:',
     '  - text-generation',
     'tags:',
@@ -118,7 +150,7 @@ export function buildCc0DatasetCard(
     '## Dataset Summary',
     '',
     `- **Format**: \`${format}\``,
-    `- **License**: CC0 1.0 Universal (Public Domain Dedication)`,
+    `- **License**: ${licenseInfo.summary}`,
     `- **Traces / Examples**: ${stats.examples}`,
     `- **Sessions Scanned**: ${stats.sessionsScanned}`,
     `- **Turns**: ${stats.turns}`,
@@ -151,7 +183,7 @@ export function buildCc0DatasetCard(
     '',
     '## License',
     '',
-    'Dedicated to the public domain under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/).',
+    licenseInfo.footer,
     '',
   );
 

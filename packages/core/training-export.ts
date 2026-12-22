@@ -85,6 +85,8 @@ export interface TrainingExportFilters {
   sessionIds?: string[];
   /** Include sealed thinking block counts/bytes in SFT metadata. */
   includeSealedThinking?: boolean;
+  /** License SPDX identifier for `agent-traces` records and dataset cards (default `cc0-1.0`). */
+  license?: string;
 }
 
 export interface SftToolCall {
@@ -254,6 +256,7 @@ interface SessionRow {
   harness: string;
   started_at: string | null;
   git_branch: string | null;
+  origin_url?: string | null;
   project: string;
   project_name?: string;
 }
@@ -379,10 +382,11 @@ function buildSessionsQuery(db: Database.Database, filters: TrainingExportFilter
   const where: string[] = ['s.id > ?'];
   const args: unknown[] = [];
   if (!appendSessionFilters(db, filters, where, args)) return null;
+  const originCol = tableColumns(db, 'projects').has('origin_url') ? 'p.origin_url' : 'NULL AS origin_url';
   const stmt = db.prepare(
     `SELECT s.id, s.session_uuid, COALESCE(s.harness, 'claude-code') AS harness,
             COALESCE(s.created_at, s.updated_at) AS started_at, s.git_branch,
-            p.display_name AS project
+            ${originCol}, p.display_name AS project
        FROM sessions s JOIN projects p ON p.id = s.project_id
       WHERE ${where.join(' AND ')}
       ORDER BY s.id LIMIT ${PAGE}`,
@@ -622,6 +626,44 @@ function createRedactor(
   };
 }
 
+const GIT_RANGE_RE = /\b([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})\b/g;
+const GIT_COMMIT_RE = /(?:^\[[\w./-]+(?:\s+\(root-commit\))?\s+([0-9a-f]{7,40})\]|^commit\s+([0-9a-f]{40})\b|HEAD is now at ([0-9a-f]{7,40})\b)/gm;
+const SYCOPHANCY_RE = /\b(?:nobel(?:\s+prize)?|fields\s+medal|paradigm\s+shift|changes\s+everything|monumental\s+breakthrough|you(?:'re| are)\s+(?:not\s+wrong|ahead\s+of|brilliant|a\s+genius))\b/gi;
+
+function extractGitCommitRange(messages: SftMessage[]): { baseCommitSha: string | null; headCommitSha: string | null } {
+  let baseCommitSha: string | null = null;
+  let headCommitSha: string | null = null;
+  for (const m of messages) {
+    if (m.role !== 'tool' || !m.content) continue;
+    for (const match of m.content.matchAll(GIT_RANGE_RE)) {
+      baseCommitSha ??= match[1];
+      headCommitSha = match[2];
+    }
+    for (const match of m.content.matchAll(GIT_COMMIT_RE)) {
+      const sha = match[1] ?? match[2] ?? match[3];
+      baseCommitSha ??= sha;
+      headCommitSha = sha;
+    }
+  }
+  return { baseCommitSha, headCommitSha };
+}
+
+function countToolCallsAndSycophancy(turns: SftMessage[][]): { toolCalls: number; sycophancyHits: number } {
+  let toolCalls = 0;
+  let sycophancyHits = 0;
+  for (const msgs of turns) {
+    for (const m of msgs) {
+      if (m.role !== 'assistant') continue;
+      toolCalls += m.tool_calls?.length ?? 0;
+      if (m.content) {
+        const matches = m.content.match(SYCOPHANCY_RE);
+        if (matches) sycophancyHits += matches.length;
+      }
+    }
+  }
+  return { toolCalls, sycophancyHits };
+}
+
 function buildExportRecord(
   session: SessionRow,
   collected: CollectedSession,
@@ -633,10 +675,14 @@ function buildExportRecord(
   const gitBranch = session.git_branch ? redact(session.git_branch) : null;
 
   if (filters.format === 'agent-traces') {
+    const { baseCommitSha, headCommitSha } = extractGitCommitRange(messages);
+    const { toolCalls } = countToolCallsAndSycophancy(collected.kept);
+    const evidenceRatio = Math.round((toolCalls / Math.max(1, collected.kept.length)) * 100) / 100;
+    const repoUrl = session.origin_url ? redact(session.origin_url) : null;
     return {
       trace_id: session.session_uuid,
       schema: 'agent-traces/v1',
-      license: 'cc0-1.0',
+      license: filters.license ?? 'cc0-1.0',
       source: session.harness,
       model: models[0] ?? null,
       created_at: session.started_at,
@@ -644,7 +690,12 @@ function buildExportRecord(
       metadata: {
         project: redact(session.project),
         git_branch: gitBranch,
+        repo_url: repoUrl,
+        base_commit_sha: baseCommitSha,
+        head_commit_sha: headCommitSha,
         turns: collected.kept.length,
+        tool_calls: toolCalls,
+        evidence_ratio: evidenceRatio,
         tool_error_count: collected.toolErrorCount,
         recovered_errors: collected.recoveredErrors,
         sealed_thinking_blocks: collected.sealedThinkingBlocks,
@@ -842,6 +893,8 @@ export interface ExportCandidateOptions {
   limit?: number;
 }
 
+export type CalibrationBucket = 'verified' | 'prose_only' | 'sycophancy_risk' | 'secret_flagged';
+
 export interface ExportCandidate {
   sessionUuid: string;
   project: string;
@@ -851,6 +904,11 @@ export interface ExportCandidate {
   startedAt: string | null;
   turns: number;
   messages: number;
+  toolCalls: number;
+  evidenceRatio: number;
+  proseOnly: boolean;
+  sycophancyHits: number;
+  calibrationBucket: CalibrationBucket;
   toolErrors: number;
   recoveredErrors: number;
   secretAlerts: number;
@@ -912,24 +970,42 @@ function buildVisibilitySql(db: Database.Database, publicOnly: boolean): { join:
   return { join: '', clause: publicOnly ? '1 = 0' : '1 = 1' };
 }
 
+function classifyCalibrationBucket(
+  secretAlerts: number,
+  proseOnly: boolean,
+  sycophancyHits: number,
+): CalibrationBucket {
+  if (secretAlerts > 0) return 'secret_flagged';
+  if (proseOnly && sycophancyHits >= 2) return 'sycophancy_risk';
+  if (proseOnly) return 'prose_only';
+  return 'verified';
+}
+
 function scoreCandidate(
   turns: number,
   messages: number,
+  toolCalls: number,
+  sycophancyHits: number,
   toolErrors: number,
   recoveredErrors: number,
   secretAlerts: number,
-): { score: number; recommended: boolean } {
-  if (turns < 1) return { score: 0, recommended: false };
+): { score: number; recommended: boolean; calibrationBucket: CalibrationBucket } {
+  const proseOnly = toolCalls === 0;
+  const calibrationBucket = classifyCalibrationBucket(secretAlerts, proseOnly, sycophancyHits);
+  if (turns < 1) return { score: 0, recommended: false, calibrationBucket };
   const unrecovered = Math.max(0, toolErrors - recoveredErrors);
+  const prosePenalty = proseOnly ? (sycophancyHits >= 2 ? 40 : 15) : 0;
   const raw =
     Math.min(turns, 20) * 5 +
     Math.min(messages, 60) * 0.5 +
+    Math.min(toolCalls, 30) * 1.5 +
     Math.min(recoveredErrors, 10) * 8 -
     unrecovered * 10 -
+    prosePenalty -
     secretAlerts * 50;
   const score = Math.round(raw * 10) / 10;
-  const recommended = secretAlerts === 0 && turns >= 2 && score >= 10;
-  return { score, recommended };
+  const recommended = secretAlerts === 0 && turns >= 2 && !proseOnly && score >= 10;
+  return { score, recommended, calibrationBucket };
 }
 
 /**
@@ -975,8 +1051,11 @@ export function rankExportCandidates(
     let messages = 0;
     for (const turnMsgs of collected.kept) messages += turnMsgs.length;
     const secretAlerts = (alerts.byId.get(s.id) ?? 0) + (alerts.byUuid.get(s.session_uuid) ?? 0);
-    const { score, recommended } = scoreCandidate(
-      turns, messages, collected.toolErrorCount, collected.recoveredErrors, secretAlerts,
+    const { toolCalls, sycophancyHits } = countToolCallsAndSycophancy(collected.kept);
+    const evidenceRatio = Math.round((toolCalls / Math.max(1, turns)) * 100) / 100;
+    const proseOnly = toolCalls === 0;
+    const { score, recommended, calibrationBucket } = scoreCandidate(
+      turns, messages, toolCalls, sycophancyHits, collected.toolErrorCount, collected.recoveredErrors, secretAlerts,
     );
     const models = [...collected.models].sort();
     candidates.push({
@@ -988,6 +1067,11 @@ export function rankExportCandidates(
       startedAt: s.started_at,
       turns,
       messages,
+      toolCalls,
+      evidenceRatio,
+      proseOnly,
+      sycophancyHits,
+      calibrationBucket,
       toolErrors: collected.toolErrorCount,
       recoveredErrors: collected.recoveredErrors,
       secretAlerts,
@@ -1087,6 +1171,12 @@ export function parseTrainingExportQuery(q: URLSearchParams): TrainingExportFilt
   f.includeSealedThinking = parseBoolParam(q, 'includeSealedThinking');
   f.customTerms = parseListParam(q, 'customTerms');
   f.sessionIds = parseListParam(q, 'sessionIds');
+
+  const lic = str('license');
+  if (lic !== undefined) {
+    if (!/^[A-Za-z0-9.+-]{2,64}$/.test(lic)) return { error: 'license must be a valid SPDX identifier' };
+    f.license = lic;
+  }
 
   for (const k of Object.keys(f) as (keyof TrainingExportFilters)[]) if (f[k] === undefined) delete f[k];
   return f;

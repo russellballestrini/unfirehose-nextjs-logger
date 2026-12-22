@@ -117,6 +117,7 @@ export async function GET(request: NextRequest) {
     const res = dryRunTrainingExport(db, filters);
     const card = buildCc0DatasetCard(res.stats, {
       title: scope === 'all' ? 'Agent Traces Dataset' : `${scope} Agent Traces`,
+      license: filters.license,
       format: filters.format,
       obfuscatePaths: filters.obfuscatePaths,
       customTermsCount: filters.customTerms?.length,

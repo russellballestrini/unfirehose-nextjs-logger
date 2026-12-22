@@ -13,6 +13,7 @@ import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
 export interface TrainingExportForm {
   format: 'sft' | 'agent-traces';
+  license: string;
   model: string;
   harness: string;
   from: string;
@@ -31,6 +32,7 @@ export interface TrainingExportForm {
 
 export const EMPTY_TRAINING_FORM: TrainingExportForm = {
   format: 'sft',
+  license: 'cc0-1.0',
   model: '',
   harness: '',
   from: '',
@@ -53,6 +55,7 @@ function parseCsvList(raw: string): string[] {
 
 function appendScopeParams(q: URLSearchParams, f: TrainingExportForm): void {
   if (f.format !== 'sft') q.set('format', f.format);
+  if (f.format === 'agent-traces' && f.license && f.license !== 'cc0-1.0') q.set('license', f.license);
   if (f.model) q.set('model', f.model);
   if (f.harness) q.set('harness', f.harness);
   if (f.from) q.set('from', f.from);
@@ -116,6 +119,9 @@ interface TriageCandidate {
   harness: string;
   model: string | null;
   turns: number;
+  toolCalls?: number;
+  evidenceRatio?: number;
+  calibrationBucket?: 'verified' | 'prose_only' | 'sycophancy_risk' | 'secret_flagged';
   recoveredErrors: number;
   secretAlerts: number;
   score: number;
@@ -154,9 +160,23 @@ function TrainingFilterFields({
             className={FIELD}
           >
             <option value="sft">OpenAI / TRL SFT</option>
-            <option value="agent-traces">Hugging Face agent-traces (CC0)</option>
+            <option value="agent-traces">Hugging Face agent-traces</option>
           </select>
         </label>
+        {form.format === 'agent-traces' && (
+          <label className={`${LABEL} col-span-2`}>License
+            <select
+              value={form.license}
+              onChange={(e) => set('license', e.target.value)}
+              className={FIELD}
+            >
+              <option value="cc0-1.0">CC0 1.0 (Public Domain)</option>
+              <option value="apache-2.0">Apache 2.0</option>
+              <option value="mit">MIT</option>
+              <option value="cc-by-4.0">CC BY 4.0</option>
+            </select>
+          </label>
+        )}
         <label className={LABEL}>Model
           <select value={form.model} onChange={(e) => set('model', e.target.value)} className={FIELD}>
             <option value="">any</option>
@@ -310,6 +330,16 @@ function SessionTriageSection({
                   />
                   <span className="font-mono truncate">{c.sessionUuid.slice(0, 8)}</span>
                   <span className="text-[var(--color-muted)]">{c.turns}t</span>
+                  {c.calibrationBucket === 'sycophancy_risk' && (
+                    <span className="px-1 rounded bg-[var(--color-error)]/15 text-[var(--color-error)]">
+                      sycophancy risk
+                    </span>
+                  )}
+                  {c.calibrationBucket === 'prose_only' && (
+                    <span className="px-1 rounded bg-[var(--color-surface-hover)] text-[var(--color-muted)]">
+                      prose-only
+                    </span>
+                  )}
                   {c.recoveredErrors > 0 && (
                     <span className="px-1 rounded bg-[var(--color-surface-hover)] text-[var(--color-foreground)]">
                       {c.recoveredErrors} recovered

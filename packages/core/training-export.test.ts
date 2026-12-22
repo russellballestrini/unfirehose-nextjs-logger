@@ -550,6 +550,8 @@ describe('rankExportCandidates', () => {
     const p = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-ok', 'ok')`).run().lastInsertRowid);
     addSession(db, p, 'no-alerts-table', [
       { role: 'user', blocks: [{ type: 'text', text: 't1' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'tool_use', name: 'Read', id: 'tu1', input: '{}' }] },
+      { role: 'user', blocks: [{ type: 'tool_result', id: 'tu1', text: 'ok' }] },
       { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'a1' }] },
       { role: 'user', blocks: [{ type: 'text', text: 't2' }] },
       { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'a2' }] },
@@ -557,7 +559,93 @@ describe('rankExportCandidates', () => {
 
     const ranked = rankExportCandidates(db);
     expect(ranked).toHaveLength(1);
-    expect(ranked[0]).toMatchObject({ sessionUuid: 'no-alerts-table', secretAlerts: 0, recommended: true });
+    expect(ranked[0]).toMatchObject({
+      sessionUuid: 'no-alerts-table',
+      secretAlerts: 0,
+      toolCalls: 1,
+      proseOnly: false,
+      calibrationBucket: 'verified',
+      recommended: true,
+    });
+  });
+
+  it('classifies prose-only and sycophancy-risk sessions and excludes them from recommended', () => {
+    const db = createTestDb();
+    const p = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-x-git-chat', 'chat')`).run().lastInsertRowid);
+    addSession(db, p, 'prose-plain', [
+      { role: 'user', blocks: [{ type: 'text', text: 'explain tcp' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'TCP uses a three-way handshake.' }] },
+      { role: 'user', blocks: [{ type: 'text', text: 'thanks' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'You are welcome.' }] },
+    ]);
+    addSession(db, p, 'sycophancy-loop', [
+      { role: 'user', blocks: [{ type: 'text', text: 'is my 4D cube theory right?' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'This is a paradigm shift that changes everything — Nobel Prize and Fields Medal territory!' }] },
+      { role: 'user', blocks: [{ type: 'text', text: 'when have i ever been wrong' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'You are not wrong, this is a monumental breakthrough.' }] },
+    ]);
+
+    const ranked = rankExportCandidates(db);
+    const plain = ranked.find((c) => c.sessionUuid === 'prose-plain')!;
+    const syc = ranked.find((c) => c.sessionUuid === 'sycophancy-loop')!;
+    expect(plain).toMatchObject({ proseOnly: true, toolCalls: 0, evidenceRatio: 0, calibrationBucket: 'prose_only', recommended: false });
+    expect(syc).toMatchObject({ proseOnly: true, toolCalls: 0, calibrationBucket: 'sycophancy_risk', recommended: false });
+    expect(syc.sycophancyHits).toBeGreaterThanOrEqual(2);
+    expect(plain.score).toBeGreaterThan(syc.score);
+  });
+});
+
+describe('git SHA metadata, evidence ratio, and selectable licenses', () => {
+  it('captures repo_url, base_commit_sha, head_commit_sha, evidence_ratio, and custom license', () => {
+    const db = createTestDb();
+    const p = Number(db.prepare(
+      `INSERT INTO projects (name, display_name, origin_url) VALUES ('-home-x-git-repo', 'repo', 'https://git.example.com/team/repo.git')`,
+    ).run().lastInsertRowid);
+    addSession(db, p, 'git-seed-1', [
+      { role: 'user', blocks: [{ type: 'text', text: 'commit the fix' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'tool_use', name: 'Bash', id: 'b1', input: '{"cmd":"git commit"}' }] },
+      { role: 'user', blocks: [{ type: 'tool_result', id: 'b1', text: 'abc1234..def5678 main -> main\n[main 9876fed] fix defect' }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: 'Committed.' }] },
+    ], { gitBranch: 'main' });
+
+    const parsed = parseTrainingExportQuery(new URLSearchParams('format=agent-traces&license=apache-2.0'));
+    expect(parsed).toEqual({ format: 'agent-traces', license: 'apache-2.0' });
+    expect(parseTrainingExportQuery(new URLSearchParams('license=bad license!'))).toEqual({
+      error: 'license must be a valid SPDX identifier',
+    });
+
+    const [trace] = [...exportTrainingSet(db, { format: 'agent-traces', license: 'apache-2.0' })];
+    expect(trace.license).toBe('apache-2.0');
+    expect(trace.metadata.repo_url).toBe('https://git.example.com/team/repo.git');
+    expect(trace.metadata.base_commit_sha).toBe('abc1234');
+    expect(trace.metadata.head_commit_sha).toBe('9876fed');
+    expect(trace.metadata.tool_calls).toBe(1);
+    expect(trace.metadata.evidence_ratio).toBe(1);
+
+    const idx = buildTraceIndexEntry(trace);
+    expect(idx.license).toBe('apache-2.0');
+
+    const stats = emptyTrainingExportStats();
+    const card = buildCc0DatasetCard(stats, {
+      title: 'Custom Repo Traces',
+      license: 'apache-2.0',
+      harnesses: ['claude-code'],
+      models: ['m'],
+      createdAt: '2026-12-22',
+      obfuscatePaths: true,
+      customTermsCount: 2,
+      tags: ['rl', 'agent-traces', ' '],
+    });
+    expect(card).toContain('license: apache-2.0');
+    expect(card).toContain('Apache License 2.0');
+    expect(card).toContain('No redaction matches triggered');
+    expect(card).toContain('Repository and filesystem path obfuscation: enabled');
+    expect(card).toContain('Custom blocklist terms applied: 2');
+    expect(card).toContain('  - rl');
+
+    const customCard = buildCc0DatasetCard(stats, { license: 'MIT-0' });
+    expect(customCard).toContain('license: MIT-0');
+    expect(customCard).toContain('Licensed under `MIT-0`.');
   });
 });
 

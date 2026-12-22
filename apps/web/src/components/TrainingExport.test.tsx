@@ -40,9 +40,21 @@ const CANDIDATES = {
       harness: 'agnt',
       model: 'demo-model',
       turns: 2,
+      calibrationBucket: 'sycophancy_risk',
       recoveredErrors: 0,
       secretAlerts: 1,
       score: -35,
+      recommended: false,
+    },
+    {
+      sessionUuid: 'sess-ccc-3333',
+      harness: 'agnt',
+      model: 'demo-model',
+      turns: 2,
+      calibrationBucket: 'prose_only',
+      recoveredErrors: 0,
+      secretAlerts: 0,
+      score: -4,
       recommended: false,
     },
   ],
@@ -75,6 +87,7 @@ describe('trainingExportQuery', () => {
     const q = trainingExportQuery('p', {
       ...EMPTY_TRAINING_FORM,
       format: 'agent-traces',
+      license: 'apache-2.0',
       obfuscatePaths: true,
       includeSealedThinking: true,
       customTerms: 'AcmeCorp, internal-host ',
@@ -82,6 +95,7 @@ describe('trainingExportQuery', () => {
     });
     const params = new URLSearchParams(q);
     expect(params.get('format')).toBe('agent-traces');
+    expect(params.get('license')).toBe('apache-2.0');
     expect(params.get('obfuscatePaths')).toBe('1');
     expect(params.get('includeSealedThinking')).toBe('1');
     expect(params.get('customTerms')).toBe('AcmeCorp,internal-host');
@@ -121,6 +135,7 @@ describe('TrainingExport', () => {
     render(<TrainingExport project="proj-1" />);
 
     fireEvent.change(screen.getByLabelText('Format'), { target: { value: 'agent-traces' } });
+    fireEvent.change(screen.getByLabelText('License'), { target: { value: 'mit' } });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Obfuscate paths' }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'Preserve sealed thinking' }));
     fireEvent.change(screen.getByLabelText('Custom redaction terms'), { target: { value: 'Falcon, SecretCo' } });
@@ -130,10 +145,12 @@ describe('TrainingExport', () => {
 
     const calledUrl = fetchMock.mock.calls[0][0] as string;
     expect(calledUrl).toContain('format=agent-traces');
+    expect(calledUrl).toContain('license=mit');
     expect(calledUrl).toContain('obfuscatePaths=1');
     expect(calledUrl).toContain('includeSealedThinking=1');
     expect(calledUrl).toContain('customTerms=Falcon%2CSecretCo');
     expect(screen.getByTestId('hf-command-snippet').textContent).toContain('hf upload');
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
   });
 
   it('loads triage candidates, displays badges, and passes selected sessionIds to preview', async () => {
@@ -148,12 +165,17 @@ describe('TrainingExport', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/training-export?candidates=1&project=proj-1');
     expect(screen.getByText('2 recovered')).toBeTruthy();
     expect(screen.getByText('1 secret alert')).toBeTruthy();
+    expect(screen.getByText('sycophancy risk')).toBeTruthy();
+    expect(screen.getByText('prose-only')).toBeTruthy();
 
     fireEvent.click(screen.getByLabelText('Select session sess-aaa-1111'));
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
 
     await waitFor(() => expect(screen.getByTestId('training-preview')).toBeTruthy());
     expect(fetchMock).toHaveBeenLastCalledWith('/api/training-export?project=proj-1&sessionIds=sess-aaa-1111&dryRun=1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(screen.queryByTestId('training-preview')).toBeNull();
   });
 
   it('says what went wrong', async () => {
