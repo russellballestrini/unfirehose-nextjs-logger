@@ -169,26 +169,45 @@ function looksRandom(v: string): boolean {
 }
 
 // Ordered most specific first; a later pattern never claims a span an
-// earlier one already matched (sk-ant- before the generic sk-).
+// earlier one already matched (sk-ant- and sk-or-v1- before generic sk-).
 const SECRET_PATTERNS: SecretPattern[] = [
   {
     kind: 'private_key',
     regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----|$)/g,
   },
+  { kind: 'jwt', regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
   { kind: 'aws_access_key', regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
   { kind: 'github_token', regex: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/g },
   { kind: 'gitlab_token', regex: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
-  { kind: 'anthropic_key', regex: /\bsk-ant-[A-Za-z0-9_-]{24,}/g, validate: looksRandom },
+  { kind: 'anthropic_key', regex: /\bsk-ant-(?:api03-)?[A-Za-z0-9_-]{20,}/g, validate: looksRandom },
+  { kind: 'openrouter_key', regex: /\bsk-or-v1-[0-9a-f]{40,}\b/g },
   { kind: 'openai_key', regex: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}/g, validate: looksRandom },
   { kind: 'unsandbox_key', regex: /\bunsb-sk-[A-Za-z0-9_-]{16,}/g, validate: looksRandom },
   { kind: 'slack_token', regex: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g, validate: looksRandom },
-  { kind: 'stripe_key', regex: /\b[sr]k_live_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'stripe_key', regex: /\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,}\b/g },
   { kind: 'google_api_key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: 'huggingface_token', regex: /\bhf_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'groq_key', regex: /\bgsk_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'perplexity_key', regex: /\bpplx-[A-Za-z0-9]{30,}\b/g },
   { kind: 'npm_token', regex: /\bnpm_[A-Za-z0-9]{36}\b/g },
+  { kind: 'pypi_token', regex: /\bpypi-[A-Za-z0-9_-]{40,}\b/g },
+  { kind: 'sendgrid_key', regex: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/g },
+  {
+    kind: 'db_url_password',
+    regex: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^:\s/]+:([^@\s/]+)@/gi,
+    group: 1,
+    validate: (v) => !PLACEHOLDER.test(v),
+  },
   { kind: 'bearer_token', regex: /\bBearer\s+([A-Za-z0-9._~+/-]{24,}=*)/g, group: 1, validate: looksRandom },
   {
+    kind: 'basic_auth',
+    regex: /\bAuthorization\s*:\s*Basic\s+([A-Za-z0-9+/]{12,}={0,2})/gi,
+    group: 1,
+    validate: (v) => !PLACEHOLDER.test(v),
+  },
+  {
     kind: 'assigned_secret',
-    regex: /\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|PRIVATE_?KEY)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?([A-Za-z0-9+/_.=-]{16,})/gi,
+    regex: /\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET_?KEY|CLIENT_?SECRET|WEBHOOK_?SECRET|SECRET|API_?KEY|ACCESS_?TOKEN|AUTH_?TOKEN|PRIVATE_?KEY|DATABASE_?URL)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?([^\s"']{8,})/gi,
     group: 1,
     validate: looksRandom,
   },
@@ -198,10 +217,10 @@ const SECRET_PATTERNS: SecretPattern[] = [
  * One cheap pass that every pattern above needs to pass first: a vendor
  * prefix or a credential-shaped word, case-blind. Ingest runs findSecrets
  * over every tool result, most of which hold none of these, so most texts
- * cost one scan instead of thirteen. Keep it a superset of SECRET_PATTERNS:
- * pii.test.ts holds every pattern's example to it.
+ * cost one scan instead of twenty-two. Keep it a superset of SECRET_PATTERNS:
+ * pii-secrets.test.ts holds every pattern's example to it.
  */
-const MAY_HOLD_SECRET = /PRIVATE KEY|AKIA|ASIA|gh[pousr]_|github_pat_|glpat-|sk-|unsb-sk-|xox[abposr]-|_live_|AIza|npm_|Bearer|passw|secret|api_?key|access_?token|auth_?token|private_?key/i;
+const MAY_HOLD_SECRET = /PRIVATE KEY|eyJ|AKIA|ASIA|gh[pousr]_|github_pat_|glpat-|sk-|unsb-sk-|xox[abposr]-|_(?:live|test)_|AIza|hf_|gsk_|pplx-|npm_|pypi-|SG\.|Bearer|Basic\s|(?:postgres|mysql|mariadb|mongodb|redis|amqp)[a-z+]*:\/\/|passw|secret|api_?key|access_?token|auth_?token|private_?key|database_?url/i;
 
 export function mayHoldSecret(text: string): boolean {
   return Boolean(text) && MAY_HOLD_SECRET.test(text);
@@ -259,13 +278,14 @@ interface ExportSecretPattern {
 }
 
 /** A token this module wrote. A redaction never redacts one again. */
-const TOKEN_RE = /^__[A-Z_]+_\d+__/;
+const CONTAINS_TOKEN_RE = /__[A-Z_]+_\d+__/;
 
 /** Start of text, or a character a key cannot contain: where a key may begin. */
 const KEY_START = '(^|[^A-Za-z0-9_-])';
 
 const KEY_PREFIXES = [
-  'sk-ant-[A-Za-z0-9_-]{20,}',                       // Anthropic
+  'sk-ant-(?:api03-)?[A-Za-z0-9_-]{20,}',            // Anthropic
+  'sk-or-v1-[0-9a-f]{40,}',                          // OpenRouter (before generic sk-)
   'sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}', // OpenAI and look-alikes
   'gh[pousr]_[A-Za-z0-9]{30,}',                      // GitHub
   'github_pat_[A-Za-z0-9_]{30,}',                    // GitHub fine-grained
@@ -274,17 +294,20 @@ const KEY_PREFIXES = [
   '(?:AKIA|ASIA)[0-9A-Z]{16}',                       // AWS access key id
   'AIza[0-9A-Za-z_-]{35}',                           // Google
   'npm_[A-Za-z0-9]{36}',                             // npm
-  'hf_[A-Za-z0-9]{30,}',                             // Hugging Face
+  'pypi-[A-Za-z0-9_-]{40,}',                         // PyPI
+  'hf_[A-Za-z0-9]{20,}',                             // Hugging Face
+  'gsk_[A-Za-z0-9]{20,}',                            // Groq
+  'pplx-[A-Za-z0-9]{30,}',                           // Perplexity
   'unsb-(?:sk|pk)-[A-Za-z0-9-]{8,}',                 // unsandbox
   '(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}',     // Stripe
   'SG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}',    // SendGrid
 ];
 
-const EXPORT_SECRET_PATTERNS: ExportSecretPattern[] = [
+const EXPORT_CREDENTIAL_PATTERNS: ExportSecretPattern[] = [
   {
     // A truncated block (no END line) still goes, to the end of the text.
     piiType: 'private_key',
-    regex: /()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$))()/g,
+    regex: /()(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$))()/g,
   },
   {
     piiType: 'jwt',
@@ -304,10 +327,13 @@ const EXPORT_SECRET_PATTERNS: ExportSecretPattern[] = [
     regex: /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)([^\s@/]+)(@)/gi,
   },
   {
-    // api_key=…, "password": "…", GITHUB_TOKEN=…, client_secret: …
+    // api_key=…, "password": "…", GITHUB_TOKEN=…, client_secret: …, WEBHOOK_SECRET=…
     piiType: 'secret_assignment',
-    regex: /((?:api[_-]?key|secret[_-]?key|client[_-]?secret|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd)["']?\s*[:=]\s*["']?)([^\s"'`,;)}\]]{8,})()/gi,
+    regex: /((?:api[_-]?key|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|private[_-]?key|database[_-]?url|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd)["']?\s*[:=]\s*["']?)([^\s"'`,;)}\]]{8,})()/gi,
   },
+];
+
+const EXPORT_HOME_PATH_PATTERNS: ExportSecretPattern[] = [
   {
     // /home/<user>/, /Users/<user>/, C:\Users\<user>\: the username goes,
     // the path keeps its shape.
@@ -321,46 +347,377 @@ const EXPORT_SECRET_PATTERNS: ExportSecretPattern[] = [
   },
 ];
 
+const EXPORT_SECRET_PATTERNS: ExportSecretPattern[] = [
+  ...EXPORT_CREDENTIAL_PATTERNS,
+  ...EXPORT_HOME_PATH_PATTERNS,
+];
+
+export interface RedactionPreview {
+  kind: string;
+  token: string;
+  /** ~30 chars of already-redacted surrounding context around `token` (never raw secrets). */
+  snippet: string;
+}
+
+export interface RedactExportOptions {
+  /** Rewrite /home/<user>/..., /Users/<user>/..., C:\Users\<user>\..., and optional projectRoot to /workspace/<slug>/... */
+  obfuscatePaths?: boolean;
+  /** Optional absolute project root path to rewrite when obfuscatePaths is true. */
+  projectRoot?: string;
+  /** Optional project slug appended to /workspace/<slug> when obfuscatePaths is true. */
+  projectSlug?: string;
+  /** Case-insensitive literal sensitive strings replaced with __CUSTOM_N__ (terms shorter than 3 chars ignored). */
+  customTerms?: string[];
+  /** When true, populate `previews` with already-redacted context snippets. */
+  capturePreviews?: boolean;
+}
+
+export interface RedactSecretsAndPIIOptions {
+  customTerms?: string[];
+  obfuscatePaths?: boolean;
+  projectRoot?: string;
+  projectSlug?: string;
+}
+
 export interface ExportRedaction {
   text: string;
   /** Redactions made in this text, by type (api_key, email, home_path, …). */
   counts: Record<string, number>;
+  /** Populated only when `capturePreviews: true`. */
+  previews?: RedactionPreview[];
 }
 
-/**
- * Redact a string for a file that leaves this machine: credentials, the
- * username in home paths, then everything sanitizePII catches. Tokens are
- * numbered per type within one call, as sanitizePII numbers them.
- */
-export function redactForExport(text: string): ExportRedaction {
-  const counts: Record<string, number> = {};
-  if (!text) return { text, counts };
-  // One value keeps one token within a text: /home/fox/a and /home/fox/b
-  // both read __HOME_PATH_1__, so a reader can still tell they are one user.
-  const seen = new Map<string, string>();
-  const next: Record<string, number> = {};
+interface RedactionState {
+  counts: Record<string, number>;
+  replacements: PIIReplacement[];
+  seen: Map<string, string>;
+  next: Record<string, number>;
+  createdTokens: Set<string>;
+  extraLiterals: Array<{ kind: string; token: string }>;
+}
+
+function createRedactionState(): RedactionState {
+  return {
+    counts: {},
+    replacements: [],
+    seen: new Map(),
+    next: {},
+    createdTokens: new Set(),
+    extraLiterals: [],
+  };
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function allocateToken(state: RedactionState, piiType: string, keyValue: string, rawOriginal: string): string {
+  state.counts[piiType] = (state.counts[piiType] ?? 0) + 1;
+  const key = `${piiType}\u0000${keyValue}`;
+  let token = state.seen.get(key);
+  if (!token) {
+    state.next[piiType] = (state.next[piiType] ?? 0) + 1;
+    token = `__${piiType.toUpperCase()}_${state.next[piiType]}__`;
+    state.seen.set(key, token);
+    state.createdTokens.add(token);
+  }
+  state.replacements.push({ token, piiType, originalHash: sha256(rawOriginal) });
+  return token;
+}
+
+function applyExportPatterns(text: string, patterns: ExportSecretPattern[], state: RedactionState): string {
   let out = text;
-  for (const pattern of EXPORT_SECRET_PATTERNS) {
+  for (const pattern of patterns) {
     const regex = new RegExp(pattern.regex.source, pattern.regex.flags);
     out = out.replace(regex, (whole: string, before: string, secret: string, after: string) => {
-      if (TOKEN_RE.test(secret)) return whole;
-      counts[pattern.piiType] = (counts[pattern.piiType] ?? 0) + 1;
-      const key = `${pattern.piiType}\u0000${secret}`;
-      let token = seen.get(key);
-      if (!token) {
-        next[pattern.piiType] = (next[pattern.piiType] ?? 0) + 1;
-        token = `__${pattern.piiType.toUpperCase()}_${next[pattern.piiType]}__`;
-        seen.set(key, token);
-      }
+      if (CONTAINS_TOKEN_RE.test(secret)) return whole;
+      const token = allocateToken(state, pattern.piiType, secret, secret);
       return `${before}${token}${after}`;
     });
   }
+  return out;
+}
+
+function recordPathObfuscation(state: RedactionState, rawOriginal: string, workspaceBase: string): void {
+  state.counts.home_path = (state.counts.home_path ?? 0) + 1;
+  state.replacements.push({ token: workspaceBase, piiType: 'home_path', originalHash: sha256(rawOriginal) });
+  if (!state.extraLiterals.some((e) => e.token === workspaceBase)) {
+    state.extraLiterals.push({ kind: 'home_path', token: workspaceBase });
+  }
+}
+
+function obfuscatePathsInText(
+  text: string,
+  opts: { projectRoot?: string; projectSlug?: string },
+  state: RedactionState,
+): string {
+  const cleanSlug = opts.projectSlug?.replace(/^\/+|\/+$/g, '') ?? '';
+  const workspaceBase = cleanSlug ? `/workspace/${cleanSlug}` : '/workspace';
+  let out = text;
+
+  if (opts.projectRoot) {
+    const trimmedRoot = opts.projectRoot.replace(/[/\\]+$/, '');
+    if (trimmedRoot.length >= 2) {
+      const rootRe = new RegExp(escapeRegex(trimmedRoot), 'g');
+      out = out.replace(rootRe, (match) => {
+        recordPathObfuscation(state, match, workspaceBase);
+        return workspaceBase;
+      });
+    }
+  }
+
+  // Unix /home/<user> and /Users/<user>
+  out = out.replace(
+    /(^|[^A-Za-z0-9_.~-])(?:\/home|\/Users)\/([^/\\\s"'`:;,)}\]]+)/g,
+    (_whole, before: string, user: string) => {
+      recordPathObfuscation(state, user, workspaceBase);
+      return `${before}${workspaceBase}`;
+    },
+  );
+
+  // Windows C:\Users\<user> (normalize trailing backslashes in the same path token)
+  out = out.replace(
+    /(^|[^A-Za-z0-9_.~-])[A-Za-z]:\\{1,2}Users\\{1,2}([^/\\\s"'`:;,)}\]]+)((?:\\[^\s"'`:;,)}\]]*)?)/g,
+    (_whole, before: string, user: string, tail: string) => {
+      recordPathObfuscation(state, user, workspaceBase);
+      return `${before}${workspaceBase}${tail.replace(/\\+/g, '/')}`;
+    },
+  );
+
+  // Encoded project dir: -home-<user>- or -Users-<user>-
+  const encodedBase = cleanSlug ? `-workspace-${cleanSlug}-` : '-workspace-';
+  out = out.replace(
+    /(^|[\s/"'=`(])-(?:home|Users)-([A-Za-z0-9_.]+)-/g,
+    (_whole, before: string, user: string) => {
+      recordPathObfuscation(state, user, encodedBase);
+      return `${before}${encodedBase}`;
+    },
+  );
+
+  return out;
+}
+
+function normalizeCustomTerms(terms?: string[]): string[] {
+  if (!terms || terms.length === 0) return [];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of terms) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length < 3) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    unique.push(trimmed);
+  }
+  return unique.sort((a, b) => b.length - a.length);
+}
+
+function applyCustomTerms(text: string, customTerms: string[] | undefined, state: RedactionState): string {
+  const terms = normalizeCustomTerms(customTerms);
+  if (terms.length === 0) return text;
+
+  const held: string[] = [];
+  let out = text.replace(/__[A-Z_]+_\d+__/g, (t) => `\uE000${held.push(t) - 1}\uE001`);
+  const pattern = new RegExp(terms.map(escapeRegex).join('|'), 'gi');
+  out = out.replace(pattern, (match) => allocateToken(state, 'custom', match.toLowerCase(), match));
+  return out.replace(/\uE000(\d+)\uE001/g, (m: string, i: string) => held[Number(i)] ?? m);
+}
+
+function extractContextSnippet(text: string, start: number, end: number, radius = 30): string {
+  const from = Math.max(0, start - radius);
+  const to = Math.min(text.length, end + radius);
+  const prefix = from > 0 ? '…' : '';
+  const suffix = to < text.length ? '…' : '';
+  return `${prefix}${text.slice(from, to)}${suffix}`;
+}
+
+function buildPreviews(redactedText: string, state: RedactionState): RedactionPreview[] {
+  const previews: RedactionPreview[] = [];
+  const tokenRe = /__([A-Z_]+)_\d+__/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(redactedText)) !== null) {
+    const token = m[0];
+    if (!state.createdTokens.has(token)) continue;
+    previews.push({
+      kind: m[1].toLowerCase(),
+      token,
+      snippet: extractContextSnippet(redactedText, m.index, m.index + token.length),
+    });
+  }
+  for (const extra of state.extraLiterals) {
+    let idx = redactedText.indexOf(extra.token);
+    while (idx !== -1) {
+      previews.push({
+        kind: extra.kind,
+        token: extra.token,
+        snippet: extractContextSnippet(redactedText, idx, idx + extra.token.length),
+      });
+      idx = redactedText.indexOf(extra.token, idx + extra.token.length);
+    }
+  }
+  return previews;
+}
+
+function runRedactionPipeline(
+  text: string,
+  opts: {
+    includeDefaultHomePaths: boolean;
+    obfuscatePaths?: boolean;
+    projectRoot?: string;
+    projectSlug?: string;
+    customTerms?: string[];
+  },
+): { text: string; state: RedactionState } {
+  const state = createRedactionState();
+  if (!text) return { text, state };
+
+  const patterns = !opts.obfuscatePaths && opts.includeDefaultHomePaths
+    ? EXPORT_SECRET_PATTERNS
+    : EXPORT_CREDENTIAL_PATTERNS;
+  let out = applyExportPatterns(text, patterns, state);
+  if (opts.obfuscatePaths) {
+    out = obfuscatePathsInText(out, opts, state);
+  }
+
   // Our tokens are word characters, so `https://admin:__URL_CREDENTIALS_1__@db.example.com`
   // would read as an email to sanitizePII. Each token sits behind a
   // private-use placeholder while it runs, then comes back.
   const held: string[] = [];
-  out = out.replace(/__[A-Z_]+_\d+__/g, (t) => `${held.push(t) - 1}`);
+  out = out.replace(/__[A-Z_]+_\d+__/g, (t) => `\uE000${held.push(t) - 1}\uE001`);
   const { sanitized, replacements } = sanitizePII(out);
-  for (const r of replacements) counts[r.piiType] = (counts[r.piiType] ?? 0) + 1;
-  return { text: sanitized.replace(/(\d+)/g, (m: string, i: string) => held[Number(i)] ?? m), counts };
+  for (const r of replacements) {
+    state.counts[r.piiType] = (state.counts[r.piiType] ?? 0) + 1;
+    state.replacements.push(r);
+    state.createdTokens.add(r.token);
+  }
+  out = sanitized.replace(/\uE000(\d+)\uE001/g, (m: string, i: string) => held[Number(i)] ?? m);
+  out = applyCustomTerms(out, opts.customTerms, state);
+  return { text: out, state };
+}
+
+/**
+ * Redact a string for a file that leaves this machine: credentials, the
+ * username in home paths (or full /workspace path obfuscation), PII, and
+ * optional custom terms. Tokens are numbered per type within one call.
+ */
+export function redactForExport(text: string, opts?: RedactExportOptions): ExportRedaction {
+  if (!text) {
+    return opts?.capturePreviews ? { text, counts: {}, previews: [] } : { text, counts: {} };
+  }
+  const { text: out, state } = runRedactionPipeline(text, {
+    includeDefaultHomePaths: true,
+    obfuscatePaths: opts?.obfuscatePaths,
+    projectRoot: opts?.projectRoot,
+    projectSlug: opts?.projectSlug,
+    customTerms: opts?.customTerms,
+  });
+  if (opts?.capturePreviews) {
+    return { text: out, counts: state.counts, previews: buildPreviews(out, state) };
+  }
+  return { text: out, counts: state.counts };
+}
+
+/**
+ * Redact credentials, PII, optional custom terms, and optional path obfuscation
+ * while returning hashed PIIReplacement metadata for backfill persistence.
+ */
+export function redactSecretsAndPII(
+  text: string,
+  opts?: RedactSecretsAndPIIOptions,
+): {
+  sanitized: string;
+  replacements: PIIReplacement[];
+  counts: Record<string, number>;
+} {
+  if (!text) return { sanitized: text, replacements: [], counts: {} };
+  const { text: sanitized, state } = runRedactionPipeline(text, {
+    includeDefaultHomePaths: false,
+    obfuscatePaths: opts?.obfuscatePaths,
+    projectRoot: opts?.projectRoot,
+    projectSlug: opts?.projectSlug,
+    customTerms: opts?.customTerms,
+  });
+  return { sanitized, replacements: state.replacements, counts: state.counts };
+}
+
+// ── Suspicious High-Entropy String Audit ─────────────────────────────────────
+
+export interface SuspiciousFinding {
+  /** Masked preview like `ab12…xy90` — never the raw string. */
+  masked: string;
+  /** Shannon entropy in bits per character (rounded to 2 decimals). */
+  entropy: number;
+  /** Surrounding context with the suspicious token replaced by `masked`. */
+  snippet: string;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PURE_HEX_RE = /^[0-9a-f]{20,}$/i;
+const PLACEHOLDER_TOKEN_RE = /^__(?:[A-Z_]+_\d+|SECRET_[A-Z_]+)__$/;
+
+function shannonEntropy(s: string): number {
+  const freq = new Map<string, number>();
+  for (const ch of s) freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  let entropy = 0;
+  for (const count of freq.values()) {
+    const p = count / s.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function isFilePathLike(s: string): boolean {
+  if (/^(?:\/|\.\/|\.\.\/|~\/|[A-Za-z]:\\)/.test(s)) return true;
+  const slashCount = (s.match(/\//g) ?? []).length;
+  return slashCount >= 2;
+}
+
+function isIgnoredAuditToken(s: string): boolean {
+  if (PLACEHOLDER_TOKEN_RE.test(s) || CONTAINS_TOKEN_RE.test(s)) return true;
+  if (s.includes('://')) return true;
+  if (UUID_RE.test(s) || PURE_HEX_RE.test(s)) return true;
+  return isFilePathLike(s);
+}
+
+function hasMixedClasses(s: string): boolean {
+  return /[A-Za-z]/.test(s) && /[0-9_\-+=/!@#$%^&*.~]/.test(s);
+}
+
+function maskSuspicious(s: string): string {
+  return `${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
+/**
+ * Scan already-redacted text for leftover high-entropy strings that may be
+ * unrecognised secrets. Never returns raw candidate values.
+ */
+export function auditSuspiciousStrings(redactedText: string, maxFindings = 20): SuspiciousFinding[] {
+  if (!redactedText || maxFindings <= 0) return [];
+  const findings: SuspiciousFinding[] = [];
+  const seen = new Set<string>();
+  const tokenRe = /[^\s"'`,;(){}\[\]<>]{20,}/g;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(redactedText)) !== null && findings.length < maxFindings) {
+    const candidate = m[0];
+    if (seen.has(candidate) || isIgnoredAuditToken(candidate) || !hasMixedClasses(candidate)) continue;
+    const entropy = shannonEntropy(candidate);
+    if (entropy < 4.0) continue;
+
+    seen.add(candidate);
+    const masked = maskSuspicious(candidate);
+    const from = Math.max(0, m.index - 30);
+    const to = Math.min(redactedText.length, m.index + candidate.length + 30);
+    const before = redactedText.slice(from, m.index);
+    const after = redactedText.slice(m.index + candidate.length, to);
+    const prefix = from > 0 ? '…' : '';
+    const suffix = to < redactedText.length ? '…' : '';
+    findings.push({
+      masked,
+      entropy: Math.round(entropy * 100) / 100,
+      snippet: `${prefix}${before}${masked}${after}${suffix}`,
+    });
+  }
+  return findings;
 }

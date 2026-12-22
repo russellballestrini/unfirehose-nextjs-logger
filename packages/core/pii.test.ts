@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizePII, redactForExport, findSecrets, redactSecrets } from './pii';
+import {
+  sanitizePII,
+  redactForExport,
+  redactSecretsAndPII,
+  findSecrets,
+  mayHoldSecret,
+  redactSecrets,
+  auditSuspiciousStrings,
+} from './pii';
 
 describe('redactSecrets PEM private keys', () => {
   const PEM_BODY = 'MIIEowIBAAKCAQEAv3rY5eCrEtKeYmAtErIaL9x8y7z6w5v4u3t2s1r0';
@@ -317,5 +325,168 @@ describe('sanitizePII', () => {
       );
       expect(ccMatches).toHaveLength(0);
     });
+  });
+});
+
+describe('expanded GitLeaks-grade secret patterns', () => {
+  const rand = 'Zq8xW2vB7nM4kL9pR3tY6uE1oA5sD0fGh2Jk9Mn4Pq';
+  const hex48 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718';
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9' + '.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0' + '.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+
+  const secretCases: Array<[string, string]> = [
+    ['anthropic_key', 'sk-ant-' + 'api03-' + rand.slice(0, 32)],
+    ['openrouter_key', 'sk-or-' + 'v1-' + hex48],
+    ['openai_key', 'sk-' + 'proj-' + rand.slice(0, 36)],
+    ['openai_key', 'sk-' + 'svcacct-' + rand.slice(0, 36)],
+    ['google_api_key', 'AIza' + rand.slice(0, 35)],
+    ['github_token', 'ghp' + '_' + rand.slice(0, 36)],
+    ['github_token', 'github_pat' + '_' + (rand + rand).slice(0, 62)],
+    ['gitlab_token', 'glpat' + '-' + rand.slice(0, 24)],
+    ['aws_access_key', 'AKIA' + 'IOSFODNN7EXAMPLE'],
+    ['aws_access_key', 'ASIA' + 'IOSFODNN7EXAMPLE'],
+    ['stripe_key', 'sk_' + 'live_' + rand.slice(0, 26)],
+    ['stripe_key', 'rk_' + 'test_' + rand.slice(0, 26)],
+    ['slack_token', 'xox' + 'b-' + rand.slice(0, 20)],
+    ['huggingface_token', 'hf' + '_' + rand.slice(0, 24)],
+    ['groq_key', 'gsk' + '_' + rand.slice(0, 24)],
+    ['perplexity_key', 'pplx' + '-' + rand.slice(0, 32)],
+    ['npm_token', 'npm' + '_' + rand.slice(0, 36)],
+    ['pypi_token', 'pypi' + '-' + (rand + rand).slice(0, 44)],
+    ['sendgrid_key', 'SG.' + rand.slice(0, 22) + '.' + (rand + rand).slice(0, 43)],
+    ['jwt', jwt],
+    ['basic_auth', 'Authorization: Basic ' + 'dXNlcjpwYXNzd29yZDEyMw=='],
+    ['db_url_password', 'postgresql://app:' + 'S3cr3tDbPw99' + '@db.internal:5432/prod'],
+    ['db_url_password', 'mongodb+srv://admin:' + 'M0ngoP4ss88' + '@cluster.example.net/app'],
+    ['db_url_password', 'rediss://default:' + 'R3disAuth77' + '@cache.internal:6379'],
+    ['assigned_secret', 'WEBHOOK_SECRET=' + 'Wh9kL2mN4pQ6rS8t'],
+  ];
+
+  it.each(secretCases)('detects %s in findSecrets, mayHoldSecret, and redactForExport', (kind, sample) => {
+    expect(mayHoldSecret(sample)).toBe(true);
+    expect(findSecrets(sample).map((s) => s.kind)).toContain(kind);
+    const exported = redactForExport(sample);
+    expect(Object.keys(exported.counts).length).toBeGreaterThan(0);
+    expect(exported.text).not.toBe(sample);
+  });
+
+  it('redacts PGP private key blocks in redactForExport', () => {
+    const pgp = '-----BEGIN ' + 'PGP PRIVATE KEY BLOCK-----\n' + rand + '\n-----END ' + 'PGP PRIVATE KEY BLOCK-----';
+    const res = redactForExport(`start\n${pgp}\nend`);
+    expect(res.text).toBe('start\n__PRIVATE_KEY_1__\nend');
+    expect(res.counts.private_key).toBe(1);
+  });
+});
+
+describe('redactForExport options', () => {
+  it('obfuscatePaths rewrites Unix, macOS, Windows, encoded paths, and projectRoot consistently', () => {
+    const input = [
+      'unix: /home/fox/git/myapp/src/a.ts',
+      'mac: /Users/alice/projects/b.ts',
+      'win: C:\\Users\\bob\\work\\c.ts',
+      'enc: -home-fox-git-myapp',
+    ].join('\n');
+
+    const res = redactForExport(input, {
+      obfuscatePaths: true,
+      projectRoot: '/home/fox/git/myapp',
+      projectSlug: 'myapp',
+    });
+
+    expect(res.text).toContain('unix: /workspace/myapp/src/a.ts');
+    expect(res.text).toContain('mac: /workspace/myapp/projects/b.ts');
+    expect(res.text).toContain('win: /workspace/myapp/work/c.ts');
+    expect(res.text).toContain('enc: -workspace-myapp-git-myapp');
+    expect(res.text).not.toContain('fox');
+    expect(res.text).not.toContain('alice');
+    expect(res.text).not.toContain('bob');
+    expect(res.counts.home_path).toBe(4);
+  });
+
+  it('obfuscatePaths defaults to /workspace when projectSlug is omitted', () => {
+    const res = redactForExport('/home/fox/notes.txt', { obfuscatePaths: true });
+    expect(res.text).toBe('/workspace/notes.txt');
+    expect(res.counts.home_path).toBe(1);
+  });
+
+  it('customTerms replaces case-insensitively, ignores < 3 char terms, and keeps consistent tokens', () => {
+    const input = 'Deploy Acme Corp (acme corp) to acme.internal with id ab';
+    const res = redactForExport(input, {
+      customTerms: ['ab', '', '  ', 'Acme', 'Acme Corp', 'acme.internal'],
+    });
+    expect(res.text).toBe('Deploy __CUSTOM_1__ (__CUSTOM_1__) to __CUSTOM_2__ with id ab');
+    expect(res.counts.custom).toBe(3);
+  });
+
+  it('capturePreviews returns already-redacted context snippets and never raw secrets', () => {
+    const rawKey = 'hf' + '_' + 'Zq8xW2vB7nM4kL9pR3tY6uE1';
+    const input = `Configuring client with token ${rawKey} for user@example.com in AcmeCorp`;
+    const res = redactForExport(input, {
+      customTerms: ['AcmeCorp'],
+      capturePreviews: true,
+    });
+    expect(res.previews).toBeDefined();
+    expect(res.previews!.length).toBe(3);
+    for (const p of res.previews!) {
+      expect(p.snippet).not.toContain(rawKey);
+      expect(p.snippet).not.toContain('user@example.com');
+      expect(p.snippet).not.toContain('AcmeCorp');
+      expect(p.snippet).toContain(p.token);
+    }
+    expect(res.previews!.map((p) => p.kind)).toEqual(
+      expect.arrayContaining(['api_key', 'email', 'custom']),
+    );
+  });
+});
+
+describe('redactSecretsAndPII', () => {
+  it('redacts secrets and PII with hashed replacements and leaves home paths alone unless obfuscatePaths is true', () => {
+    const key = 'gsk' + '_' + 'Zq8xW2vB7nM4kL9pR3tY6uE1';
+    const input = `Run /home/fox/script.sh with ${key} and alice@example.com for InternalHost`;
+
+    const withoutPaths = redactSecretsAndPII(input, { customTerms: ['InternalHost'] });
+    expect(withoutPaths.sanitized).toContain('/home/fox/script.sh');
+    expect(withoutPaths.sanitized).toContain('__API_KEY_1__');
+    expect(withoutPaths.sanitized).toContain('__EMAIL_1__');
+    expect(withoutPaths.sanitized).toContain('__CUSTOM_1__');
+    expect(withoutPaths.replacements).toHaveLength(3);
+    for (const r of withoutPaths.replacements) {
+      expect(r.originalHash).toMatch(/^[0-9a-f]{64}$/);
+    }
+
+    const withPaths = redactSecretsAndPII(input, { obfuscatePaths: true });
+    expect(withPaths.sanitized).toContain('/workspace/script.sh');
+    expect(withPaths.sanitized).not.toContain('/home/fox');
+  });
+});
+
+describe('auditSuspiciousStrings', () => {
+  it('flags leftover high-entropy strings with masked preview and never raw values', () => {
+    const mystery = 'v9K2mP7qR4sT8wX1yZ5aB3cD6eF0gH';
+    const text = `Connecting using custom header ${mystery} on startup`;
+    const findings = auditSuspiciousStrings(text);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].masked).toBe('v9K2…eF0gH'.slice(0, 4) + '…' + mystery.slice(-4));
+    expect(findings[0].entropy).toBeGreaterThanOrEqual(4.0);
+    expect(findings[0].snippet).toContain(findings[0].masked);
+    expect(findings[0].snippet).not.toContain(mystery);
+  });
+
+  it('skips URLs, UUIDs, pure hex SHAs, file paths, and redaction placeholders', () => {
+    const safe = [
+      'https://api.example.com/v1/sessions/9f8e7d6c5b4a3210fedcba9876543210',
+      '550e8400-e29b-41d4-a716-446655440000',
+      'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4',
+      '/workspace/project/src/components/TrainingExportPanel.tsx',
+      'src/app/api/pii-backfill/route.ts',
+      '__API_KEY_1__ __SECRET_ASSIGNED_SECRET__',
+    ].join(' ');
+    expect(auditSuspiciousStrings(safe)).toEqual([]);
+  });
+
+  it('respects maxFindings limit', () => {
+    const a = 'a1B2c3D4e5F6g7H8i9J0k1L2m3';
+    const b = 'z9Y8x7W6v5U4t3S2r1Q0p9O8n7';
+    const findings = auditSuspiciousStrings(`${a} ${b}`, 1);
+    expect(findings).toHaveLength(1);
   });
 });
