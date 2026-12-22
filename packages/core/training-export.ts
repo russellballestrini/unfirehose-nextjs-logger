@@ -25,10 +25,17 @@
  * single pass, so memory holds one session at a time, never our database.
  */
 import type Database from 'better-sqlite3';
-import { redactForExport } from './pii';
+import {
+  auditSuspiciousStrings,
+  redactForExport,
+  type RedactionPreview,
+  type SuspiciousFinding,
+} from './pii';
 import { blockTextSql, blockToolInputSql } from './db/block-cold';
 import { isToolCall, isToolResult, isReasoning } from './block-types';
 import type { AgentTraceExample } from './agent-traces-bundle';
+
+export type { RedactionPreview, SuspiciousFinding };
 
 export {
   buildTraceIndexEntry,
@@ -586,12 +593,30 @@ function redactMessage(
   return out;
 }
 
-function createRedactor(stats: TrainingExportStats): (s: string) => string {
+const MAX_REDACTION_PREVIEWS = 25;
+const MAX_SUSPICIOUS_FINDINGS = 20;
+
+function createRedactor(
+  stats: TrainingExportStats,
+  filters: TrainingExportFilters,
+  previewSink?: RedactionPreview[],
+): (s: string) => string {
   return (s: string): string => {
-    const { text, counts } = redactForExport(s);
+    const capturePreviews = previewSink !== undefined && previewSink.length < MAX_REDACTION_PREVIEWS;
+    const { text, counts, previews } = redactForExport(s, {
+      obfuscatePaths: filters.obfuscatePaths,
+      customTerms: filters.customTerms,
+      capturePreviews,
+    });
     for (const [k, n] of Object.entries(counts)) {
       stats.redactions[k] = (stats.redactions[k] ?? 0) + n;
       stats.redactionsTotal += n;
+    }
+    if (capturePreviews && previews?.length) {
+      for (const p of previews) {
+        if (previewSink.length >= MAX_REDACTION_PREVIEWS) break;
+        previewSink.push(p);
+      }
     }
     return text;
   };
@@ -650,24 +675,11 @@ function buildExportRecord(
   return example;
 }
 
-/**
- * Stream our sessions as SFT examples or `agent-traces/v1` CC0 traces.
- * `stats`, when given, is filled as the generator runs; read it after the last example.
- */
-export function exportTrainingSet(
+function* runTrainingExport(
   db: Database.Database,
-  filters: TrainingExportFilters & { format: 'agent-traces' },
-  stats?: TrainingExportStats,
-): Generator<AgentTraceExample>;
-export function exportTrainingSet(
-  db: Database.Database,
-  filters?: TrainingExportFilters,
-  stats?: TrainingExportStats,
-): Generator<SftExample>;
-export function* exportTrainingSet(
-  db: Database.Database,
-  filters: TrainingExportFilters = {},
-  stats: TrainingExportStats = emptyTrainingExportStats(),
+  filters: TrainingExportFilters,
+  stats: TrainingExportStats,
+  previewSink?: RedactionPreview[],
 ): Generator<SftExample | AgentTraceExample> {
   const policy: ToolErrorPolicy = filters.toolErrors ?? 'turn';
   const collectOpts: CollectOptions = {
@@ -682,7 +694,7 @@ export function* exportTrainingSet(
   if (!query) return;
 
   const rowsStmt = prepareSessionBlocksStmt(db);
-  const redact = createRedactor(stats);
+  const redact = createRedactor(stats, filters, previewSink);
 
   let cursor = 0;
   for (;;) {
@@ -711,6 +723,28 @@ export function* exportTrainingSet(
   }
 }
 
+/**
+ * Stream our sessions as SFT examples or `agent-traces/v1` CC0 traces.
+ * `stats`, when given, is filled as the generator runs; read it after the last example.
+ */
+export function exportTrainingSet(
+  db: Database.Database,
+  filters: TrainingExportFilters & { format: 'agent-traces' },
+  stats?: TrainingExportStats,
+): Generator<AgentTraceExample>;
+export function exportTrainingSet(
+  db: Database.Database,
+  filters?: TrainingExportFilters,
+  stats?: TrainingExportStats,
+): Generator<SftExample>;
+export function* exportTrainingSet(
+  db: Database.Database,
+  filters: TrainingExportFilters = {},
+  stats: TrainingExportStats = emptyTrainingExportStats(),
+): Generator<SftExample | AgentTraceExample> {
+  yield* runTrainingExport(db, filters, stats);
+}
+
 /** The same stream as NDJSON lines, each ending in a newline. */
 export function* trainingExportLines(
   db: Database.Database,
@@ -727,18 +761,55 @@ export interface TrainingExportDryRun {
   sample: SftExample | AgentTraceExample | null;
   /** Bytes the download would be. */
   bytes: number;
+  /** Up to 25 masked redaction context previews. */
+  redactionPreviews: RedactionPreview[];
+  /** Up to 20 high-entropy strings remaining after redaction. */
+  suspiciousFindings: SuspiciousFinding[];
 }
 
-/** Run the whole export and keep only counts, our first example and the size. */
+function collectSuspiciousFromText(
+  text: string | undefined,
+  findings: SuspiciousFinding[],
+  seenMasked: Set<string>,
+): void {
+  if (!text || findings.length >= MAX_SUSPICIOUS_FINDINGS) return;
+  for (const f of auditSuspiciousStrings(text, MAX_SUSPICIOUS_FINDINGS - findings.length)) {
+    if (seenMasked.has(f.masked)) continue;
+    seenMasked.add(f.masked);
+    findings.push(f);
+    if (findings.length >= MAX_SUSPICIOUS_FINDINGS) break;
+  }
+}
+
+function collectSuspiciousFromMessages(
+  messages: SftMessage[],
+  findings: SuspiciousFinding[],
+  seenMasked: Set<string>,
+): void {
+  for (const m of messages) {
+    if (findings.length >= MAX_SUSPICIOUS_FINDINGS) break;
+    collectSuspiciousFromText(m.content, findings, seenMasked);
+    if (m.role === 'assistant') {
+      collectSuspiciousFromText(m.reasoning_content, findings, seenMasked);
+      for (const c of m.tool_calls ?? []) collectSuspiciousFromText(c.function.arguments, findings, seenMasked);
+    }
+  }
+}
+
+/** Run the whole export and keep only counts, our first example, previews, audit findings and the size. */
 export function dryRunTrainingExport(db: Database.Database, filters: TrainingExportFilters = {}): TrainingExportDryRun {
   const stats = emptyTrainingExportStats();
+  const redactionPreviews: RedactionPreview[] = [];
+  const suspiciousFindings: SuspiciousFinding[] = [];
+  const seenMasked = new Set<string>();
   let sample: SftExample | AgentTraceExample | null = null;
   let bytes = 0;
-  for (const example of exportTrainingSet(db, filters, stats)) {
+  for (const example of runTrainingExport(db, filters, stats, redactionPreviews)) {
     sample ??= example;
     bytes += Buffer.byteLength(JSON.stringify(example)) + 1;
+    collectSuspiciousFromMessages(example.messages, suspiciousFindings, seenMasked);
   }
-  return { filters, stats, sample, bytes };
+  return { filters, stats, sample, bytes, redactionPreviews, suspiciousFindings };
 }
 
 /** What a filter form can offer for a project (or all of ours): harnesses and models seen. */

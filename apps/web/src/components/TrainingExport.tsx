@@ -5,14 +5,14 @@ import useSWR from 'swr';
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
 /**
- * Export training set: one project's sessions as SFT lines (ticket 4011
- * item 8). Pick filters, preview what a download would hold (examples,
- * turns, redactions by type), then download it. The preview is a dry run of
- * the same pass, so its counts are the file's; changing a filter clears it,
- * and Download waits for a preview of the filters it would use.
+ * Export training set: one project's sessions as SFT lines or Hugging Face
+ * `agent-traces/v1` CC0 JSONL (ticket 4011 item 8). Pick filters, optionally
+ * triage sessions, review masked redaction previews and high-entropy audit
+ * findings, then download locally.
  */
 
 export interface TrainingExportForm {
+  format: 'sft' | 'agent-traces';
   model: string;
   harness: string;
   from: string;
@@ -23,16 +23,36 @@ export interface TrainingExportForm {
   reasoning: boolean;
   tools: boolean;
   metadata: boolean;
+  obfuscatePaths: boolean;
+  includeSealedThinking: boolean;
+  customTerms: string;
+  sessionIds: string[];
 }
 
 export const EMPTY_TRAINING_FORM: TrainingExportForm = {
-  model: '', harness: '', from: '', to: '', toolErrors: 'turn',
-  minTurns: '', maxTurns: '', reasoning: false, tools: true, metadata: false,
+  format: 'sft',
+  model: '',
+  harness: '',
+  from: '',
+  to: '',
+  toolErrors: 'turn',
+  minTurns: '',
+  maxTurns: '',
+  reasoning: false,
+  tools: true,
+  metadata: false,
+  obfuscatePaths: false,
+  includeSealedThinking: false,
+  customTerms: '',
+  sessionIds: [],
 };
 
-/** Our API route's query for a form: defaults are left out. */
-export function trainingExportQuery(project: string, f: TrainingExportForm, dryRun = false): string {
-  const q = new URLSearchParams({ project });
+function parseCsvList(raw: string): string[] {
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function appendScopeParams(q: URLSearchParams, f: TrainingExportForm): void {
+  if (f.format !== 'sft') q.set('format', f.format);
   if (f.model) q.set('model', f.model);
   if (f.harness) q.set('harness', f.harness);
   if (f.from) q.set('from', f.from);
@@ -40,21 +60,66 @@ export function trainingExportQuery(project: string, f: TrainingExportForm, dryR
   if (f.toolErrors !== 'turn') q.set('toolErrors', f.toolErrors);
   if (f.minTurns) q.set('minTurns', f.minTurns);
   if (f.maxTurns) q.set('maxTurns', f.maxTurns);
+}
+
+function appendOptionParams(q: URLSearchParams, f: TrainingExportForm, dryRun: boolean): void {
   if (f.reasoning) q.set('reasoning', '1');
   if (!f.tools) q.set('tools', '0');
   if (f.metadata) q.set('metadata', '1');
+  if (f.obfuscatePaths) q.set('obfuscatePaths', '1');
+  if (f.includeSealedThinking) q.set('includeSealedThinking', '1');
+  const terms = parseCsvList(f.customTerms);
+  if (terms.length > 0) q.set('customTerms', terms.join(','));
+  if (f.sessionIds.length > 0) q.set('sessionIds', f.sessionIds.join(','));
   if (dryRun) q.set('dryRun', '1');
+}
+
+/** Our API route's query for a form: defaults are left out. */
+export function trainingExportQuery(project: string, f: TrainingExportForm, dryRun = false): string {
+  const q = new URLSearchParams({ project });
+  appendScopeParams(q, f);
+  appendOptionParams(q, f, dryRun);
   return q.toString();
+}
+
+interface RedactionPreviewItem {
+  kind: string;
+  token: string;
+  snippet: string;
+}
+
+interface SuspiciousFindingItem {
+  masked: string;
+  entropy: number;
+  snippet: string;
 }
 
 interface DryRun {
   stats: {
-    sessionsScanned: number; examples: number; turns: number; messages: number;
-    toolCalls: number; turnsDroppedForToolErrors: number;
+    sessionsScanned: number;
+    examples: number;
+    turns: number;
+    messages: number;
+    toolCalls: number;
+    turnsDroppedForToolErrors: number;
     skipped: Record<string, number>;
-    redactions: Record<string, number>; redactionsTotal: number;
+    redactions: Record<string, number>;
+    redactionsTotal: number;
   };
   bytes: number;
+  redactionPreviews?: RedactionPreviewItem[];
+  suspiciousFindings?: SuspiciousFindingItem[];
+}
+
+interface TriageCandidate {
+  sessionUuid: string;
+  harness: string;
+  model: string | null;
+  turns: number;
+  recoveredErrors: number;
+  secretAlerts: number;
+  score: number;
+  recommended: boolean;
 }
 
 const FIELD = 'text-sm bg-[var(--color-background)] border border-[var(--color-border)] rounded px-2 py-1 focus:outline-none focus:border-[var(--color-accent)] min-w-0';
@@ -66,52 +131,32 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function TrainingExport({ project }: {
-  /** Encoded project name, as our API takes it. */
-  project: string;
+type SetField = <K extends keyof TrainingExportForm>(k: K, v: TrainingExportForm[K]) => void;
+
+function TrainingFilterFields({
+  form,
+  models,
+  harnesses,
+  set,
+}: {
+  form: TrainingExportForm;
+  models: string[];
+  harnesses: string[];
+  set: SetField;
 }) {
-  const { data: facets } = useSWR<{ harnesses?: string[]; models?: string[] }>(
-    `/api/training-export?facets=1&project=${encodeURIComponent(project)}`, fetcher,
-  );
-  const models = Array.isArray(facets?.models) ? facets.models : [];
-  const harnesses = Array.isArray(facets?.harnesses) ? facets.harnesses : [];
-  const [form, setForm] = useState<TrainingExportForm>(EMPTY_TRAINING_FORM);
-  const [preview, setPreview] = useState<{ query: string; result: DryRun } | null>(null);
-  const [state, setState] = useState<'idle' | 'pending' | { error: string }>('idle');
-
-  const set = <K extends keyof TrainingExportForm>(k: K, v: TrainingExportForm[K]) => {
-    setForm((f) => ({ ...f, [k]: v }));
-    setPreview(null);
-  };
-  const query = trainingExportQuery(project, form);
-
-  const runPreview = async () => {
-    setState('pending');
-    try {
-      const res = await fetch(`/api/training-export?${trainingExportQuery(project, form, true)}`);
-      const body = await res.json();
-      if (!res.ok) { setState({ error: body.error ?? `HTTP ${res.status}` }); return; }
-      setPreview({ query, result: body });
-      setState('idle');
-    } catch (err) {
-      setState({ error: String(err) });
-    }
-  };
-
-  const fresh = preview?.query === query ? preview.result : null;
-  const redactions = fresh ? Object.entries(fresh.stats.redactions).sort((a, b) => b[1] - a[1]) : [];
-  const skipped = fresh ? Object.entries(fresh.stats.skipped).filter(([, n]) => n > 0) : [];
-
   return (
-    <div className="border border-[var(--color-border)] rounded p-4 space-y-3">
-      <div>
-        <h3 className="text-sm font-bold text-[var(--color-muted)]">Export training set</h3>
-        <p className="text-xs text-[var(--color-muted)] mt-1">
-          Sessions as SFT lines (<code>{'{"messages":[…]}'}</code>), with secrets, home paths and PII redacted.
-        </p>
-      </div>
-
+    <>
       <div className="grid grid-cols-2 gap-2">
+        <label className={`${LABEL} col-span-2`}>Format
+          <select
+            value={form.format}
+            onChange={(e) => set('format', e.target.value as TrainingExportForm['format'])}
+            className={FIELD}
+          >
+            <option value="sft">OpenAI / TRL SFT</option>
+            <option value="agent-traces">Hugging Face agent-traces (CC0)</option>
+          </select>
+        </label>
         <label className={LABEL}>Model
           <select value={form.model} onChange={(e) => set('model', e.target.value)} className={FIELD}>
             <option value="">any</option>
@@ -143,6 +188,15 @@ export function TrainingExport({ project }: {
             <option value="keep">keep</option>
           </select>
         </label>
+        <label className={`${LABEL} col-span-2`}>Custom redaction terms
+          <input
+            type="text"
+            placeholder="comma-separated literals (e.g. AcmeCorp, internal-host)"
+            value={form.customTerms}
+            onChange={(e) => set('customTerms', e.target.value)}
+            className={FIELD}
+          />
+        </label>
       </div>
 
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
@@ -158,31 +212,304 @@ export function TrainingExport({ project }: {
           <input type="checkbox" checked={form.metadata} onChange={(e) => set('metadata', e.target.checked)} className="accent-[var(--color-accent)]" />
           metadata
         </label>
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={form.obfuscatePaths} onChange={(e) => set('obfuscatePaths', e.target.checked)} className="accent-[var(--color-accent)]" />
+          Obfuscate paths
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={form.includeSealedThinking} onChange={(e) => set('includeSealedThinking', e.target.checked)} className="accent-[var(--color-accent)]" />
+          Preserve sealed thinking
+        </label>
+      </div>
+    </>
+  );
+}
+
+function SessionTriageSection({
+  project,
+  selectedIds,
+  onToggleId,
+  onClearIds,
+}: {
+  project: string;
+  selectedIds: string[];
+  onToggleId: (uuid: string) => void;
+  onClearIds: () => void;
+}) {
+  const [candidates, setCandidates] = useState<TriageCandidate[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadCandidates = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/training-export?candidates=1&project=${encodeURIComponent(project)}`);
+      const body = await res.json();
+      if (!res.ok) {
+        setError(body.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      setCandidates(Array.isArray(body.candidates) ? body.candidates : []);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-[var(--color-border)] pt-3 space-y-2" data-testid="session-triage">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-[var(--color-muted)]">
+          Smart Session Triage{selectedIds.length > 0 ? ` (${selectedIds.length} selected)` : ''}
+        </span>
+        <div className="flex items-center gap-2">
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearIds}
+              className="text-xs text-[var(--color-muted)] hover:text-[var(--color-foreground)] cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={loadCandidates}
+            disabled={loading}
+            className="px-2.5 py-1 text-xs bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded hover:bg-[var(--color-border)] transition-colors disabled:opacity-40 cursor-pointer"
+          >
+            {loading ? 'Ranking…' : 'Triage sessions'}
+          </button>
+        </div>
       </div>
 
-      {fresh && (
-        <div className="text-xs space-y-1" data-testid="training-preview">
-          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Examples</span><span>{fresh.stats.examples} of {fresh.stats.sessionsScanned} sessions</span></div>
-          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Turns · messages</span><span>{fresh.stats.turns} · {fresh.stats.messages}</span></div>
-          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Tool calls</span><span>{fresh.stats.toolCalls}</span></div>
-          {fresh.stats.turnsDroppedForToolErrors > 0 && (
-            <div className="flex justify-between"><span className="text-[var(--color-muted)]">Turns dropped for tool errors</span><span>{fresh.stats.turnsDroppedForToolErrors}</span></div>
-          )}
-          {skipped.map(([k, n]) => (
-            <div key={k} className="flex justify-between"><span className="text-[var(--color-muted)]">Skipped, {k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span>{n}</span></div>
-          ))}
-          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Redactions</span><span>{fresh.stats.redactionsTotal}</span></div>
-          {redactions.map(([k, n]) => (
-            <div key={k} className="flex justify-between pl-3"><span className="text-[var(--color-muted)] font-mono">{k}</span><span>{n}</span></div>
-          ))}
-          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Size</span><span>{fmtBytes(fresh.bytes)}</span></div>
+      {error && <p className="text-xs text-[var(--color-error)]">{error}</p>}
+
+      {candidates && candidates.length === 0 && (
+        <p className="text-xs text-[var(--color-muted)]">No eligible sessions found for triage.</p>
+      )}
+
+      {candidates && candidates.length > 0 && (
+        <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+          {candidates.map((c) => {
+            const checked = selectedIds.includes(c.sessionUuid);
+            return (
+              <label
+                key={c.sessionUuid}
+                className="flex items-center justify-between gap-2 text-xs p-1.5 rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onToggleId(c.sessionUuid)}
+                    aria-label={`Select session ${c.sessionUuid}`}
+                    className="accent-[var(--color-accent)]"
+                  />
+                  <span className="font-mono truncate">{c.sessionUuid.slice(0, 8)}</span>
+                  <span className="text-[var(--color-muted)]">{c.turns}t</span>
+                  {c.recoveredErrors > 0 && (
+                    <span className="px-1 rounded bg-[var(--color-surface-hover)] text-[var(--color-foreground)]">
+                      {c.recoveredErrors} recovered
+                    </span>
+                  )}
+                  {c.secretAlerts > 0 && (
+                    <span className="px-1 rounded bg-[var(--color-error)]/15 text-[var(--color-error)] font-semibold">
+                      {c.secretAlerts} secret alert{c.secretAlerts === 1 ? '' : 's'}
+                    </span>
+                  )}
+                </span>
+                <span className="font-mono text-[var(--color-muted)] shrink-0">score {c.score}</span>
+              </label>
+            );
+          })}
         </div>
       )}
+    </div>
+  );
+}
+
+function AgentTracesPublishSnippet() {
+  const [copied, setCopied] = useState(false);
+  const cmd = 'hf upload <your-handle>/agent-traces ./unfirehose-agent-traces.jsonl --repo-type dataset';
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-[var(--color-border)] pt-2 space-y-1" data-testid="hf-command-snippet">
+      <div className="flex items-center justify-between">
+        <span className="font-semibold text-[var(--color-muted)]">Local-first Hugging Face / CommonTraces upload command</span>
+        <button
+          type="button"
+          onClick={copy}
+          className="px-2 py-0.5 text-[11px] rounded border border-[var(--color-border)] hover:border-[var(--color-accent)] cursor-pointer"
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <p className="text-[11px] text-[var(--color-muted)]">
+        Downloads stay local. Review the file first, then run manually if you choose to publish:
+      </p>
+      <pre className="text-[11px] font-mono bg-[var(--color-background)] border border-[var(--color-border)] rounded p-2 overflow-x-auto">
+        {cmd}
+      </pre>
+    </div>
+  );
+}
+
+function RedactionReviewPanel({
+  fresh,
+  format,
+}: {
+  fresh: DryRun;
+  format: TrainingExportForm['format'];
+}) {
+  const redactions = Object.entries(fresh.stats.redactions).sort((a, b) => b[1] - a[1]);
+  const skipped = Object.entries(fresh.stats.skipped).filter(([, n]) => n > 0);
+  const previews = fresh.redactionPreviews ?? [];
+  const suspicious = fresh.suspiciousFindings ?? [];
+
+  return (
+    <div className="text-xs space-y-2 border-t border-[var(--color-border)] pt-3" data-testid="training-preview">
+      <div className="font-semibold text-[var(--color-muted)]">Pre-Export Redaction Review</div>
+      <div className="space-y-1">
+        <div className="flex justify-between"><span className="text-[var(--color-muted)]">Examples</span><span>{fresh.stats.examples} of {fresh.stats.sessionsScanned} sessions</span></div>
+        <div className="flex justify-between"><span className="text-[var(--color-muted)]">Turns · messages</span><span>{fresh.stats.turns} · {fresh.stats.messages}</span></div>
+        <div className="flex justify-between"><span className="text-[var(--color-muted)]">Tool calls</span><span>{fresh.stats.toolCalls}</span></div>
+        {fresh.stats.turnsDroppedForToolErrors > 0 && (
+          <div className="flex justify-between"><span className="text-[var(--color-muted)]">Turns dropped for tool errors</span><span>{fresh.stats.turnsDroppedForToolErrors}</span></div>
+        )}
+        {skipped.map(([k, n]) => (
+          <div key={k} className="flex justify-between"><span className="text-[var(--color-muted)]">Skipped, {k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span>{n}</span></div>
+        ))}
+        <div className="flex justify-between"><span className="text-[var(--color-muted)]">Redactions</span><span>{fresh.stats.redactionsTotal}</span></div>
+        {redactions.map(([k, n]) => (
+          <div key={k} className="flex justify-between pl-3"><span className="text-[var(--color-muted)] font-mono">{k}</span><span>{n}</span></div>
+        ))}
+        <div className="flex justify-between"><span className="text-[var(--color-muted)]">Size</span><span>{fmtBytes(fresh.bytes)}</span></div>
+      </div>
+
+      {previews.length > 0 && (
+        <div className="space-y-1 pt-1" data-testid="redaction-previews">
+          <div className="font-semibold text-[var(--color-muted)]">Masked redaction samples ({previews.length})</div>
+          <div className="max-h-36 overflow-y-auto space-y-1">
+            {previews.map((p, idx) => (
+              <div key={`${p.token}-${idx}`} className="p-1.5 rounded bg-[var(--color-background)] border border-[var(--color-border)] space-y-0.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="px-1 rounded bg-[var(--color-surface-hover)] font-mono text-[10px]">{p.kind}</span>
+                  <span className="font-mono text-[var(--color-accent)]">{p.token}</span>
+                </div>
+                <div className="font-mono text-[11px] text-[var(--color-muted)] break-all">{p.snippet}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {suspicious.length > 0 && (
+        <div
+          className="p-2 rounded border border-[var(--color-error)] bg-[var(--color-error)]/10 space-y-1"
+          role="alert"
+          data-testid="suspicious-findings"
+        >
+          <div className="font-semibold text-[var(--color-error)]">
+            High-entropy strings remaining ({suspicious.length}) — consider adding custom redaction terms
+          </div>
+          <div className="max-h-32 overflow-y-auto space-y-1">
+            {suspicious.map((f, idx) => (
+              <div key={`${f.masked}-${idx}`} className="font-mono text-[11px] break-all">
+                <span className="font-bold">{f.masked}</span>{' '}
+                <span className="text-[var(--color-muted)]">({f.entropy} bits)</span>{' '}
+                <span>{f.snippet}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {format === 'agent-traces' && <AgentTracesPublishSnippet />}
+    </div>
+  );
+}
+
+export function TrainingExport({ project }: {
+  /** Encoded project name, as our API takes it. */
+  project: string;
+}) {
+  const { data: facets } = useSWR<{ harnesses?: string[]; models?: string[] }>(
+    `/api/training-export?facets=1&project=${encodeURIComponent(project)}`, fetcher,
+  );
+  const models = Array.isArray(facets?.models) ? facets.models : [];
+  const harnesses = Array.isArray(facets?.harnesses) ? facets.harnesses : [];
+  const [form, setForm] = useState<TrainingExportForm>(EMPTY_TRAINING_FORM);
+  const [preview, setPreview] = useState<{ query: string; result: DryRun } | null>(null);
+  const [state, setState] = useState<'idle' | 'pending' | { error: string }>('idle');
+
+  const set: SetField = (k, v) => {
+    setForm((f) => ({ ...f, [k]: v }));
+    setPreview(null);
+  };
+
+  const toggleSessionId = (uuid: string) => {
+    setForm((f) => {
+      const exists = f.sessionIds.includes(uuid);
+      const sessionIds = exists ? f.sessionIds.filter((id) => id !== uuid) : [...f.sessionIds, uuid];
+      return { ...f, sessionIds };
+    });
+    setPreview(null);
+  };
+
+  const query = trainingExportQuery(project, form);
+
+  const runPreview = async () => {
+    setState('pending');
+    try {
+      const res = await fetch(`/api/training-export?${trainingExportQuery(project, form, true)}`);
+      const body = await res.json();
+      if (!res.ok) { setState({ error: body.error ?? `HTTP ${res.status}` }); return; }
+      setPreview({ query, result: body });
+      setState('idle');
+    } catch (err) {
+      setState({ error: String(err) });
+    }
+  };
+
+  const fresh = preview?.query === query ? preview.result : null;
+
+  return (
+    <div className="border border-[var(--color-border)] rounded p-4 space-y-3">
+      <div>
+        <h3 className="text-sm font-bold text-[var(--color-muted)]">Export training set</h3>
+        <p className="text-xs text-[var(--color-muted)] mt-1">
+          Sessions as SFT lines (<code>{'{"messages":[…]}'}</code>) or CC0 <code>agent-traces/v1</code>, with secrets, home paths and PII redacted.
+        </p>
+      </div>
+
+      <TrainingFilterFields form={form} models={models} harnesses={harnesses} set={set} />
+
+      <SessionTriageSection
+        project={project}
+        selectedIds={form.sessionIds}
+        onToggleId={toggleSessionId}
+        onClearIds={() => set('sessionIds', [])}
+      />
+
+      {fresh && <RedactionReviewPanel fresh={fresh} format={form.format} />}
       {typeof state === 'object' && <p className="text-xs text-[var(--color-error)]">{state.error}</p>}
 
       <div className="flex items-center justify-end gap-2">
         <button onClick={runPreview} disabled={state === 'pending'}
-          className="px-3 py-1.5 text-sm bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded-lg hover:bg-[var(--color-border)] transition-colors disabled:opacity-40">
+          className="px-3 py-1.5 text-sm bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded-lg hover:bg-[var(--color-border)] transition-colors disabled:opacity-40 cursor-pointer">
           {state === 'pending' ? 'Counting…' : 'Preview'}
         </button>
         {fresh && fresh.stats.examples > 0 ? (

@@ -560,3 +560,60 @@ describe('rankExportCandidates', () => {
     expect(ranked[0]).toMatchObject({ sessionUuid: 'no-alerts-table', secretAlerts: 0, recommended: true });
   });
 });
+
+describe('obfuscatePaths, customTerms, redactionPreviews, and suspiciousFindings', () => {
+  const db = createTestDb();
+  const p = Number(db.prepare(`INSERT INTO projects (name, display_name) VALUES ('-home-alice-git-acme', 'acme')`).run().lastInsertRowid);
+  const HIGH_ENTROPY = 'zQ9#kL2!mP8@vR4$xT6^wY1&nB5*cF7';
+  const FAKE_KEY = 'sk-proj-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6';
+
+  addSession(db, p, 'audit-1', [
+    { role: 'user', blocks: [{ type: 'text', text:
+      `Inspect /home/alice/git/acme/src/app.ts for ProjectFalcon with key ${FAKE_KEY}` }] },
+    { role: 'assistant', model: 'm', blocks: [{ type: 'text', text:
+      `Checked ProjectFalcon and found leftover blob ${HIGH_ENTROPY} in config.` }] },
+  ]);
+
+  it('forwards obfuscatePaths and customTerms in exportTrainingSet and dryRunTrainingExport', () => {
+    const dry = dryRunTrainingExport(db, {
+      obfuscatePaths: true,
+      customTerms: ['ProjectFalcon'],
+    });
+
+    const serialized = JSON.stringify(dry.sample);
+    expect(serialized).not.toContain('/home/alice');
+    expect(serialized).toContain('/workspace/git/acme/src/app.ts');
+    expect(serialized).not.toContain('ProjectFalcon');
+    expect(serialized).toContain('__CUSTOM_1__');
+    expect(serialized).not.toContain(FAKE_KEY);
+
+    expect(dry.stats.redactions.home_path).toBeGreaterThan(0);
+    expect(dry.stats.redactions.custom).toBe(2);
+    expect(dry.stats.redactions.api_key).toBe(1);
+
+    expect(dry.redactionPreviews.length).toBeGreaterThan(0);
+    expect(dry.redactionPreviews.some((rp) => rp.kind === 'custom' && rp.token === '__CUSTOM_1__')).toBe(true);
+    expect(dry.redactionPreviews.some((rp) => rp.kind === 'api_key')).toBe(true);
+    expect(dry.redactionPreviews.every((rp) => !rp.snippet.includes(FAKE_KEY) && !rp.snippet.includes('ProjectFalcon'))).toBe(true);
+
+    expect(dry.suspiciousFindings.length).toBe(1);
+    expect(dry.suspiciousFindings[0].masked).toBe('zQ9#…*cF7');
+    expect(dry.suspiciousFindings[0].entropy).toBeGreaterThanOrEqual(4.0);
+    expect(dry.suspiciousFindings[0].snippet).not.toContain(HIGH_ENTROPY);
+  });
+
+  it('caps redactionPreviews at 25 and suspiciousFindings at 20', () => {
+    const db2 = createTestDb();
+    const p2 = Number(db2.prepare(`INSERT INTO projects (name, display_name) VALUES ('cap', 'cap')`).run().lastInsertRowid);
+    const emails = Array.from({ length: 30 }, (_, i) => `user${i}@example.com`).join(' ');
+    const blobs = Array.from({ length: 25 }, (_, i) => `k${String(i).padStart(2, '0')}Q9#mL2!pR8@vT4$xW6^yB1&`).join(' ');
+    addSession(db2, p2, 'cap-1', [
+      { role: 'user', blocks: [{ type: 'text', text: emails }] },
+      { role: 'assistant', model: 'm', blocks: [{ type: 'text', text: blobs }] },
+    ]);
+
+    const dry = dryRunTrainingExport(db2);
+    expect(dry.redactionPreviews).toHaveLength(25);
+    expect(dry.suspiciousFindings).toHaveLength(20);
+  });
+});

@@ -304,7 +304,8 @@ One calendar month of spend, itemised for an expense claim. Each line names its 
 → `{ month, timeZone, periodStart, periodEnd, closed, generatedAt, currency: { code, rate, rateDate, source, fallbackReason? }, lines: [{ category, item, detail, basis, usd }], memo: [{ item, detail, usd }], byCategory, byProject, byModel, totalUSD, notes }`; 400 on a bad month, zone or format, or a month not yet begun
 
 ### GET /api/training-export
-Our sessions as supervised fine-tuning data: NDJSON, one line per session in our chat SFT shape `{"messages":[{"role":"user","content":…},{"role":"assistant","content":…,"tool_calls"?:[{"id","type":"function","function":{"name","arguments"}}],"reasoning_content"?},{"role":"tool","tool_call_id","content"}]}` (OpenAI fine-tuning / TRL), as a download (`Content-Disposition: attachment`). Every string is redacted for secrets (API keys, tokens, JWTs, private keys, URL passwords, `password=`-style assignments), the username in home paths, and PII (emails, phones, cards, SSNs, public IPs): replaced by a `__TYPE_N__` token, never dropped. Calls and results are paired within a turn; system and sidechain lines are left out. Rendering rules and our JSON Schema for a line (`SFT_EXAMPLE_JSON_SCHEMA`): `packages/core/training-export.ts`.
+Our sessions as supervised fine-tuning data or `agent-traces/v1` CC0 traces: NDJSON, one line per session in our chat SFT shape `{"messages":[{"role":"user","content":…},{"role":"assistant","content":…,"tool_calls"?:[{"id","type":"function","function":{"name","arguments"}}],"reasoning_content"?},{"role":"tool","tool_call_id","content"}]}` (OpenAI fine-tuning / TRL) or Hugging Face `agent-traces/v1` CC0 format, as a download (`Content-Disposition: attachment`). Every string is redacted for secrets (API keys, tokens, JWTs, private keys, URL passwords, `password=`-style assignments), the username in home paths, and PII (emails, phones, cards, SSNs, public IPs): replaced by a `__TYPE_N__` token, never dropped. Calls and results are paired within a turn; system and sidechain lines are left out. Rendering rules and our JSON Schema for a line (`SFT_EXAMPLE_JSON_SCHEMA`): `packages/core/training-export.ts`.
+- `format` — `sft` (default) or `agent-traces` (CC0 `agent-traces/v1` records; download filename `unfirehose-agent-traces-<project>-<date>.jsonl`)
 - `project` — encoded project name or an alias of it (404 when neither)
 - `model` — sessions with an assistant message on this model
 - `harness` — `sessions.harness` (none means `claude-code`)
@@ -313,12 +314,18 @@ Our sessions as supervised fine-tuning data: NDJSON, one line per session in our
 - `minTurns`, `maxTurns` — turns kept after tool-error filtering; a session outside is skipped
 - `reasoning=1` — include reasoning as `reasoning_content` (off by default)
 - `tools=0` — drop tool calls and results, keep the prose
-- `metadata=1` — add `metadata: { session, project (display name), harness, models, startedAt, turns }`
+- `metadata=1` — add `metadata: { session, project (display name), harness, models, startedAt, turns, gitBranch, toolErrorCount, recoveredErrors }`
+- `includeSealedThinking=1` — include `sealedThinkingBlocks` and `sealedThinkingBytes` in SFT `metadata`
+- `obfuscatePaths=1` — rewrite home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`) to `/workspace`
+- `customTerms` — comma-separated (or repeated) literal terms to redact as `__CUSTOM_N__`
+- `sessionIds` — comma-separated (or repeated) session UUIDs to restrict the export
 - `toolResultMaxChars` — cut tool output past N characters with a `…[truncated N chars]` marker
 - `limit` — stop after N examples
-- `dryRun=1` — answer JSON instead of the file: `{ filters, stats: { sessionsScanned, examples, turns, messages, toolCalls, toolResults, turnsDroppedForToolErrors, skipped: { toolErrors, tooFewTurns, tooManyTurns, empty }, redactions: { <type>: n }, redactionsTotal }, sample, bytes }`
+- `dryRun=1` — answer JSON instead of the file: `{ filters, stats: { sessionsScanned, examples, turns, messages, toolCalls, toolResults, turnsDroppedForToolErrors, skipped: { toolErrors, tooFewTurns, tooManyTurns, empty }, redactions: { <type>: n }, redactionsTotal }, sample, bytes, redactionPreviews: [{ kind, token, snippet }], suspiciousFindings: [{ masked, entropy, snippet }] }`
 - `facets=1` — answer `{ harnesses, models }` seen in `project` (or everywhere), for a filter form
-→ `application/x-ndjson` file `unfirehose-training-<project>-<date>.jsonl`; 400 on a filter that cannot mean anything
+- `candidates=1` — rank export candidate sessions for triage (supports `project`, `harness`, `model`, `publicOnly=1`, `limit`) → `{ candidates: [{ sessionUuid, project, projectDisplay, harness, model, startedAt, turns, messages, toolErrors, recoveredErrors, secretAlerts, score, recommended }] }`
+- `card=1` — generate a Hugging Face CC0 Dataset Card README from the current filters → `{ card, stats }`
+→ `application/x-ndjson` file `unfirehose-training-<project>-<date>.jsonl` (or `unfirehose-agent-traces-<project>-<date>.jsonl`); 400 on a filter that cannot mean anything
 
 ### GET /api/stats
 Claude Code's own `~/.claude/stats-cache.json`, passed through. Takes no parameters.
@@ -791,8 +798,9 @@ Start an on-demand ingest pass over every harness log, in a detached worker proc
 ## Maintenance
 
 ### POST /api/pii-backfill
-Scan and redact PII from stored conversation data.
-→ `{ ok, blocksScanned, blocksModified, sessionsModified, piiReplacementsAdded }`
+Scan and redact PII — and optionally secrets, home paths, and custom literal terms — from stored `content_blocks` (`text_content` and `tool_input`) and `sessions.first_prompt`. Zero-body calls preserve default PII-only behavior.
+← `{ includeSecrets?: boolean, obfuscatePaths?: boolean, customTerms?: string[], dryRun?: boolean }`
+→ `{ ok, dryRun, blocksScanned, blocksModified, toolInputsModified, sessionsModified, piiReplacementsAdded, totalReplacements, replacementsByType }`
 
 ### GET /api/ssh-config
 Parse and list SSH config hosts and keys.

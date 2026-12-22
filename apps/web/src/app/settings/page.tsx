@@ -5,6 +5,7 @@ import { useHashTab } from '@/lib/use-hash-tab';
 import { HarnessHealth } from './HarnessHealth';
 import { AlertDelivery } from './AlertDelivery';
 import { DatabaseHealth } from './DatabaseHealth';
+import { PrivacyScrubber } from './PrivacyScrubber';
 import { IntegrationsSettings } from '@/integrations/SettingsSection';
 import { PROVIDERS } from '@/lib/mesh-score';
 import { PhoneAccess } from './PhoneAccess';
@@ -119,7 +120,12 @@ export default function SettingsPage() {
       />
     ),
     Harnesses: () => <HarnessHealth />,
-    Database: () => <DatabaseHealth />,
+    Database: () => (
+      <div className="space-y-6">
+        <DatabaseHealth />
+        <PrivacyScrubber />
+      </div>
+    ),
     Appearance: () => (
       <AppearanceTab
         settings={settings}

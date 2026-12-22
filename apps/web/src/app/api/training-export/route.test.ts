@@ -56,4 +56,47 @@ describe('GET /api/training-export', () => {
     expect((await get('toolErrors=sometimes')).status).toBe(400);
     expect((await get('project=-home-nobody-git-x')).status).toBe(404);
   });
+
+  it('uses unfirehose-agent-traces filename and emits agent-traces/v1 records for format=agent-traces', async () => {
+    const res = await get(`format=agent-traces&project=${encodeURIComponent(DEMO_PROJECTS[0].name)}&limit=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Disposition')).toMatch(/^attachment; filename="unfirehose-agent-traces-demo-[^"]+-\d{4}-\d{2}-\d{2}\.jsonl"$/);
+    const line = JSON.parse((await res.text()).trim());
+    expect(line).toMatchObject({ schema: 'agent-traces/v1', license: 'cc0-1.0' });
+  });
+
+  it('ranks triage candidates with ?candidates=1', async () => {
+    const res = await get(`candidates=1&project=${encodeURIComponent(DEMO_PROJECTS[0].name)}&limit=3`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = await res.json();
+    expect(Array.isArray(body.candidates)).toBe(true);
+    expect(body.candidates.length).toBeGreaterThan(0);
+    expect(body.candidates.length).toBeLessThanOrEqual(3);
+    expect(body.candidates[0]).toMatchObject({
+      sessionUuid: expect.any(String),
+      turns: expect.any(Number),
+      score: expect.any(Number),
+    });
+  });
+
+  it('builds a CC0 Dataset Card with ?card=1', async () => {
+    const res = await get(`card=1&format=agent-traces&obfuscatePaths=1&customTerms=secret-term&project=${encodeURIComponent(DEMO_PROJECTS[0].name)}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const body = await res.json();
+    expect(body.card).toContain('license: cc0-1.0');
+    expect(body.card).toContain('Repository and filesystem path obfuscation: enabled');
+    expect(body.card).toContain('Custom blocklist terms applied: 1');
+    expect(body.stats.examples).toBeGreaterThan(0);
+  });
+
+  it('includes redactionPreviews and suspiciousFindings in dryRun=1 response', async () => {
+    const res = await get('dryRun=1&limit=2');
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(Array.isArray(body.redactionPreviews)).toBe(true);
+    expect(body.redactionPreviews.length).toBeGreaterThan(0);
+    expect(Array.isArray(body.suspiciousFindings)).toBe(true);
+  });
 });
