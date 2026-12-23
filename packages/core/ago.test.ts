@@ -77,7 +77,7 @@ describe('human', () => {
   });
 
   it('measures against the wall clock when no now is given', () => {
-    expect(human(new Date(Date.now() - 60_000))).toBe('1 minute ago');
+    expect(human(new Date(Date.now() - 60_000), { precision: 1 })).toBe('1 minute ago');
   });
 });
 

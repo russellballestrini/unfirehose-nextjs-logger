@@ -2,7 +2,7 @@
 
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
 
-import { use, useState } from 'react';
+import { use, useEffect, useRef, useState } from 'react';
 import useSWR from 'swr';
 import Link from 'next/link';
 import { formatRelativeTime, formatTimestamp } from '@unturf/unfirehose/format';
@@ -18,11 +18,17 @@ export default function TodoDetailPage({ params }: { params: Promise<{ id: strin
   const { data: todo, error, mutate } = useSWR(`/api/todos/${id}`, fetcher, { refreshInterval: 10000 });
   const [tab, setTab] = useState<Tab>('overview');
   const [copied, setCopied] = useState<string | false>(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
 
   const copy = (label: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(label);
-    setTimeout(() => setCopied(false), 420);
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopied(false), 420);
   };
 
   if (error) return <div className="p-8 text-[var(--color-error)]">Failed to load todo</div>;
