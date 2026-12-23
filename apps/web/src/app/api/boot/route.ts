@@ -631,7 +631,9 @@ async function bootWindows(opts: BootOpts) {
   const claudeArgs: string[] = [opts.harness === 'claude' ? 'claude' : opts.harness];
   if (opts.sessionId) claudeArgs.push('--resume', psSingleQuote(opts.sessionId));
   if (opts.model) claudeArgs.push('--model', psSingleQuote(opts.model));
-  if (opts.yolo && opts.harness === 'claude') claudeArgs.push('--dangerously-skip-permissions');
+  if (opts.yolo && (opts.harness === 'claude' || opts.harness === 'agy')) {
+    claudeArgs.push('--dangerously-skip-permissions');
+  }
 
   const cleanupFiles: string[] = [];
   const filesToWrite: PromptFileSpec[] = [];

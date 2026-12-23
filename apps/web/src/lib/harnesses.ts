@@ -44,6 +44,13 @@ const HARNESSES: Harness[] = [
     tags: ['ml', 'coding', 'cli'],
   },
   {
+    id: 'agy', name: 'Antigravity CLI',
+    desc: 'Google Antigravity CLI — agentic coding in the terminal',
+    install: 'export PATH="$HOME/.local/bin:$PATH"; command -v agy',
+    verify: 'export PATH="$HOME/.local/bin:$PATH"; agy --version',
+    tags: ['ml', 'coding', 'cli'],
+  },
+  {
     id: 'gemini-cli', name: 'Gemini CLI',
     desc: 'Google CLI for Gemini — agentic coding similar to Claude Code',
     install: 'npm install -g @anthropic-ai/gemini-cli',
@@ -146,9 +153,9 @@ const HARNESSES: Harness[] = [
   },
   {
     id: 'uncloseai-cli', name: 'uncloseai-cli',
-    desc: 'ReAct agent harness, microgpt, voxsplit — ML from seed on Unclose',
-    install: 'pip install -r requirements.txt',
-    verify: 'python -c "import uncloseai"',
+    desc: 'ReAct agent harness for local & remote LLMs on Unclose',
+    install: 'pip install -e .',
+    verify: 'export PATH="$HOME/.local/bin:$PATH"; unclose --version || uncloseai-cli --version',
     tags: ['ml', 'agent', 'python'],
   },
 ];

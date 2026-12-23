@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseUncloseModels, parseOllamaModels, withModelArg, supportsModelSelection, isLocalProviderSet, HARNESS_MODEL_ADAPTERS, withPromptArg, harnessCommand } from './harness-models.js';
+import { parseUncloseModels, parseOllamaModels, parseAgyModels, withModelArg, supportsModelSelection, isLocalProviderSet, HARNESS_MODEL_ADAPTERS, withPromptArg, harnessCommand } from './harness-models.js';
 
 // Verbatim from `unclose --list-models` on 2026-08-25 (469 models total).
 const UNCLOSE_OUT = [
@@ -131,10 +131,32 @@ describe('withModelArg', () => {
   });
 });
 
+describe('parseAgyModels', () => {
+  it('parses tab-separated agy models output and skips status lines', () => {
+    const out = [
+      'Fetching available models...',
+      'gemini-4-neon-high\tGemini Neon (High)',
+      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+      'custom-router\tCustom Router',
+      '',
+    ].join('\n');
+    expect(parseAgyModels(out)).toEqual([
+      { id: 'gemini-4-neon-high', providers: ['google'], active: false, local: false },
+      { id: 'claude-opus-5-5-high', providers: ['anthropic'], active: false, local: false },
+      { id: 'custom-router', providers: ['antigravity'], active: false, local: false },
+    ]);
+  });
+});
+
 describe('adapters', () => {
   it('asks uncloseai for its list with the binary it was given', () => {
     expect(HARNESS_MODEL_ADAPTERS.uncloseai.command('uncloseai-cli'))
       .toEqual(['uncloseai-cli', '--list-models']);
+  });
+
+  it('asks agy for its list via `agy models`', () => {
+    expect(HARNESS_MODEL_ADAPTERS.agy.command('agy')).toEqual(['agy', 'models']);
+    expect(HARNESS_MODEL_ADAPTERS.agy.modelFlag).toBe('--model');
   });
 });
 

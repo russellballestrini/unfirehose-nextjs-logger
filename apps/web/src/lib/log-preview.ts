@@ -61,23 +61,36 @@ function shortPath(p: string): string {
  */
 const TOOL_KEYS: Record<string, string[]> = {
   bash: ['command'],
+  run_command: ['CommandLine', 'command'],
   read: ['file_path', 'path'],
+  read_file: ['Path', 'file_path', 'path'],
   write: ['file_path', 'path'],
+  write_file: ['Path', 'file_path', 'path'],
   edit: ['file_path', 'path'],
+  edit_file: ['Path', 'file_path', 'path'],
   multiedit: ['file_path', 'path'],
   notebookedit: ['notebook_path', 'path'],
   grep: ['pattern'],
+  grep_search: ['Query', 'pattern'],
   glob: ['pattern'],
+  find_by_name: ['Pattern', 'SearchDirectory'],
+  list_dir: ['DirectoryPath', 'path'],
   webfetch: ['url'],
   websearch: ['query'],
+  search_web: ['query'],
   agent: ['description'],
+  invoke_subagent: ['Role', 'Prompt'],
+  manage_task: ['Action', 'TaskId'],
   task: ['description'],
   taskcreate: ['subject'],
   taskupdate: ['taskId'],
   skill: ['skill'],
   done: ['answer'],
 };
-const PATH_TOOLS = new Set(['read', 'write', 'edit', 'multiedit', 'notebookedit']);
+const PATH_TOOLS = new Set([
+  'read', 'read_file', 'write', 'write_file', 'edit', 'edit_file',
+  'multiedit', 'notebookedit', 'list_dir',
+]);
 
 export function toolArgOf(tool: string | null, input: string | null): string | null {
   if (!input) return null;

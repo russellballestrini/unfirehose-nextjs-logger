@@ -24,9 +24,14 @@ describe('toolArgOf', () => {
   });
 
   it('knows each harness\'s name for the same thing', () => {
-    // Claude Code writes file_path; uncloseai writes path. Both are "the file".
+    // Claude Code writes file_path; uncloseai writes path; agy writes Path / CommandLine.
     expect(toolArgOf('Read', JSON.stringify({ file_path: '/a/b.ts' }))).toBe('/a/b.ts');
     expect(toolArgOf('read', JSON.stringify({ path: '/a/b.ts' }))).toBe('/a/b.ts');
+    expect(toolArgOf('read_file', JSON.stringify({ Path: '/home/fox/git/repo/src/a.ts' }))).toBe('…/repo/src/a.ts');
+    expect(toolArgOf('run_command', JSON.stringify({ CommandLine: 'make test', WaitMsBeforeAsync: 5000 }))).toBe('make test');
+    expect(toolArgOf('edit_file', JSON.stringify({ Path: '/home/fox/git/repo/src/b.ts', Target: 'x' }))).toBe('…/repo/src/b.ts');
+    expect(toolArgOf('grep_search', JSON.stringify({ Query: 'parseAgyModels', SearchPath: '/repo' }))).toBe('parseAgyModels');
+    expect(toolArgOf('invoke_subagent', JSON.stringify({ Role: 'Codebase Researcher', Prompt: 'check' }))).toBe('Codebase Researcher');
   });
 
   it('shortens a deep path to the tail a reader recognises', () => {

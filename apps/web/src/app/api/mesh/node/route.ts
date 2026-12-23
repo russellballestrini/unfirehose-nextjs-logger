@@ -428,7 +428,7 @@ NOW=\$(date +%s)
   if [ -n "\$rid" ]; then
     for h in "\$home" "\$phome"; do
       [ -n "\$h" ] || continue
-      for f in "\$h"/.claude/projects/*/"\$rid".jsonl "\$h"/.*/unfirehose/*/"\$rid".jsonl; do
+      for f in "\$h"/.claude/projects/*/"\$rid".jsonl "\$h"/.*/unfirehose/*/"\$rid".jsonl "\$h"/.gemini/antigravity-cli/brain/"\$rid"/.system_generated/logs/transcript.jsonl; do
         [ -f "\$f" ] || continue
         echo "\$pid|idfile|\$(stat -c %Y "\$f" 2>/dev/null || echo 0)|\$(stat -c %W "\$f" 2>/dev/null || echo 0)|\$f"
       done
@@ -439,7 +439,7 @@ NOW=\$(date +%s)
   # nothing written yet, and the parser needs a nearest file to name.
   for h in "\$home" "\$phome"; do
     [ -n "\$h" ] || continue
-    for f in "\$h/.claude/projects/\$enc"/*.jsonl "\$h"/.*/unfirehose/"\${enc#-}"/*.jsonl; do
+    for f in "\$h/.claude/projects/\$enc"/*.jsonl "\$h"/.*/unfirehose/"\${enc#-}"/*.jsonl "\$h"/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl; do
       [ -f "\$f" ] || continue
       m=\$(stat -c %Y "\$f" 2>/dev/null) || m=\$(stat -f %m "\$f" 2>/dev/null) || continue
       [ "\$m" -ge "\$((start - 3600))" ] || continue

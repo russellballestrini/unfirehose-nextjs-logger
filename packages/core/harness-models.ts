@@ -101,11 +101,40 @@ export function parseOllamaModels(stdout: string): HarnessModel[] {
   return out;
 }
 
+/**
+ * `agy models` prints a status line (`Fetching available models...`) followed
+ * by tab-separated `<model-id>\t<Display Name>` rows.
+ */
+export function parseAgyModels(stdout: string): HarnessModel[] {
+  const out: HarnessModel[] = [];
+  for (const raw of stdout.split('\n')) {
+    const line = raw.trim();
+    if (!line || !line.includes('\t')) continue;
+    const [id] = line.split('\t');
+    const trimmed = id?.trim();
+    if (!trimmed || /\s/.test(trimmed)) continue;
+    const lower = trimmed.toLowerCase();
+    const provider = lower.startsWith('claude')
+      ? 'anthropic'
+      : lower.startsWith('gemini')
+        ? 'google'
+        : 'antigravity';
+    out.push({ id: trimmed, providers: [provider], active: false, local: false });
+  }
+  return out;
+}
+
 export const HARNESS_MODEL_ADAPTERS: Record<string, HarnessModelAdapter> = {
   uncloseai: {
     harness: 'uncloseai',
     command: (bin) => [bin, '--list-models'],
     parse: parseUncloseModels,
+    modelFlag: '--model',
+  },
+  agy: {
+    harness: 'agy',
+    command: (bin) => [bin, 'models'],
+    parse: parseAgyModels,
     modelFlag: '--model',
   },
   ollama: {
