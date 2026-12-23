@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { execFile } from 'child_process';
-import { hostname } from 'os';
+import { homedir, hostname } from 'os';
+import path from 'path';
 import {
   HARNESS_MODEL_ADAPTERS,
   CLAUDE_MODELS,
@@ -16,9 +17,19 @@ export const dynamic = 'force-dynamic';
 const TTL_MS = 5 * 60 * 1000;
 const cache = new Map<string, { models: HarnessModel[]; ts: number; error?: string }>();
 
+// Include ~/.local/bin in local subprocess PATH: systemd user services
+// (unfirehose-web.service) inherit a minimal PATH without user-local bins
+// where `unclose`, `uncloseai-cli`, and `agy` are installed.
+function localExecEnv(): NodeJS.ProcessEnv {
+  const localBin = path.join(homedir(), '.local', 'bin');
+  const cur = process.env.PATH ?? '';
+  if (cur.split(path.delimiter).includes(localBin)) return process.env;
+  return { ...process.env, PATH: cur ? `${localBin}${path.delimiter}${cur}` : localBin };
+}
+
 function run(cmd: string, args: string[], timeout: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+    execFile(cmd, args, { timeout, maxBuffer: 8 * 1024 * 1024, env: localExecEnv() }, (err, stdout) => {
       if (err && !stdout) reject(err);
       else resolve(stdout);
     });
