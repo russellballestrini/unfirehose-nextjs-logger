@@ -18,6 +18,13 @@
 //
 // Everything here is pure so it can be tested against real captured lines.
 
+export {
+  normalizeAgyEntry,
+  isAgyProxySession,
+  parseAgyWorkspaceUri,
+  type AgyState,
+} from './agy-adapter';
+
 export interface StreamTool {
   name: string;
   id?: string;

@@ -92,6 +92,30 @@ describe('buildClaudeArgs', () => {
     expect(cmd).toContain('hermes');
     expect(cmd.length).toBeGreaterThan('unclose --model hermes'.length);
   });
+
+  it('passes --resume, --model, --dangerously-skip-permissions, and --prompt-interactive for agy', () => {
+    const cmd = buildClaudeCmd(opts({
+      harness: 'agy',
+      harnessKey: 'agy',
+      sessionId: '11111111-2222-3333-4444-555555555555',
+      model: 'gemini-3-pro',
+      yolo: true,
+    }) as never);
+    expect(cmd).toBe('agy --resume 11111111-2222-3333-4444-555555555555 --model gemini-3-pro --dangerously-skip-permissions');
+
+    const { parts, cleanupFiles } = buildClaudeArgs(opts({
+      harness: 'agy',
+      harnessKey: 'agy',
+      sessionId: '11111111-2222-3333-4444-555555555555',
+      model: 'gemini-3-pro',
+      yolo: true,
+      prompt: 'audit parity',
+    }) as never);
+    expect(parts.join(' ')).toContain('--prompt-interactive');
+    expect(parts.join(' ')).toContain('--resume 11111111-2222-3333-4444-555555555555');
+    expect(cleanupFiles).toHaveLength(1);
+    expect(cleanupFiles[0]).toContain('agy-prompt-agent-1');
+  });
 });
 
 describe('resolveBootHost', () => {

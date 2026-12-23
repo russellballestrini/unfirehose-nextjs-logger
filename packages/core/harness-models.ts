@@ -36,7 +36,7 @@ export interface HarnessModel {
  *
  * This is what lets a dispatch UI say which choice is free.
  */
-export const SELF_HOSTED_PROVIDERS = new Set(['qwen', 'hermes', 'ollama', 'local']);
+export const SELF_HOSTED_PROVIDERS = new Set(['qwen', 'hermes', 'ollama', 'local', 'lfm', 'ryu', 'vllm']);
 
 export function isLocalProviderSet(providers: string[]): boolean {
   return providers.some((p) => SELF_HOSTED_PROVIDERS.has(p.toLowerCase()));
@@ -73,7 +73,7 @@ export function parseUncloseModels(stdout: string): HarnessModel[] {
   for (const raw of stdout.split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) continue;
-    const m = /^\s*(\d+)\.\s+(●|○)\s+(\S+)(?:\s+\[([^\]]*)\])?\s*$/.exec(line);
+    const m = /^\s*(\d+)\.\s+(●|○)\s+(\S+)(?:\s+\[([^\]]*)\])?(?:\s+(?:free|\$+))?\s*$/.exec(line);
     if (!m) continue;
     const [, idx, marker, id, provs] = m;
     const providers = (provs ?? '').split('+').map((s) => s.trim()).filter(Boolean);

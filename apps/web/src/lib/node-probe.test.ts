@@ -648,6 +648,22 @@ describe('harness sessions', () => {
     expect(s).toMatchObject({ harness: 'uncloseai', project: 'home-fox-git-uncloseai-cli', sessionId: 'd3dd7b3c-1e7b-406c-9556-4a5ae8b8f5a6', matched: 'written' });
   });
 
+  it('recognizes an Antigravity (agy) transcript path under .gemini/antigravity-cli/brain', () => {
+    const agyPath = '/home/fox/.gemini/antigravity-cli/brain/c6a5b516-8a2f-45f2-bce0-176e273069e6/.system_generated/logs/transcript.jsonl';
+    const s = resolveHarnessSession({
+      start: 1789396000,
+      cwd: '/home/fox/git/unfirehose-nextjs-logger',
+      files: [{ path: agyPath, mtime: 1789396100, birth: 1789396005 }],
+    }, 'agy')!;
+    expect(s).toEqual({
+      sessionId: 'c6a5b516-8a2f-45f2-bce0-176e273069e6',
+      project: 'agy',
+      harness: 'agy',
+      path: agyPath,
+      matched: 'born',
+    });
+  });
+
   it('guesses the newest file, and says so, when nothing was written since the start', () => {
     // A resumed session waiting at its prompt: the file predates the process.
     const s = resolveHarnessSession({ start: 1789400000, cwd: '/x', files: [

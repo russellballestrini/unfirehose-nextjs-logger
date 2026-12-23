@@ -59,6 +59,21 @@ describe('parseUncloseModels', () => {
     expect(m).toHaveLength(1);
     expect(m[0].providers).toEqual([]);
   });
+
+  it('parses trailing free and $ price tags from unclose --list-models', () => {
+    const out = [
+      '    1. ○ turboderp/Qwen3.8-27B-exl3  [qwen] free',
+      '    2. ● andrea-v12-460m-p2  [hermes] free',
+      '    8. ○ grok-4.20-0309-non-reasoning  [grok] $',
+      '    9. ○ expensive-model  [openrouter] $$',
+    ].join('\n');
+    const parsed = parseUncloseModels(out);
+    expect(parsed).toHaveLength(4);
+    expect(parsed[0]).toMatchObject({ id: 'turboderp/Qwen3.8-27B-exl3', providers: ['qwen'], local: true, active: false });
+    expect(parsed[1]).toMatchObject({ id: 'andrea-v12-460m-p2', providers: ['hermes'], local: true, active: true });
+    expect(parsed[2]).toMatchObject({ id: 'grok-4.20-0309-non-reasoning', providers: ['grok'], local: false });
+    expect(parsed[3]).toMatchObject({ id: 'expensive-model', providers: ['openrouter'], local: false });
+  });
 });
 
 describe('isLocalProviderSet', () => {
@@ -66,6 +81,9 @@ describe('isLocalProviderSet', () => {
     expect(isLocalProviderSet(['qwen'])).toBe(true);
     expect(isLocalProviderSet(['hermes'])).toBe(true);
     expect(isLocalProviderSet(['ollama'])).toBe(true);
+    expect(isLocalProviderSet(['lfm'])).toBe(true);
+    expect(isLocalProviderSet(['ryu'])).toBe(true);
+    expect(isLocalProviderSet(['vllm'])).toBe(true);
   });
   it('treats billed providers as remote', () => {
     expect(isLocalProviderSet(['openrouter', 'nous'])).toBe(false);

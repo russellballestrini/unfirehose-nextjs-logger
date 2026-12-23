@@ -3,7 +3,15 @@ import { execFile } from 'child_process';
 import { createReadStream } from 'fs';
 import { stat } from 'fs/promises';
 import { createInterface } from 'readline';
-import { extractText, extractTools, extractToolResults, extractReasoningInfo, entryRole } from '@unturf/unfirehose/stream-blocks';
+import {
+  extractText,
+  extractTools,
+  extractToolResults,
+  extractReasoningInfo,
+  entryRole,
+  normalizeAgyEntry,
+  type AgyState,
+} from '@unturf/unfirehose/stream-blocks';
 import { clampInt, isValidHost, shellQuote } from '@/lib/security';
 
 /**
@@ -36,15 +44,27 @@ import { clampInt, isValidHost, shellQuote } from '@/lib/security';
 const SAFE_SESSION_PATH_CHARS_RE = /^[A-Za-z0-9_./:-]+$/;
 const HARNESS_SESSION_PATH_RE =
   /^\/(?:[A-Za-z0-9_.-]+\/)*\.[A-Za-z0-9_-]+\/(?:projects|unfirehose)\/[A-Za-z0-9_.:-]+\/[A-Za-z0-9_.:-]+\.jsonl$/;
+const AGY_SESSION_PATH_RE =
+  /^\/(?:[A-Za-z0-9_.-]+\/)*\.gemini\/antigravity-cli\/brain\/([A-Za-z0-9-]+)\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/;
 
 function isSessionPath(p: string): boolean {
   if (!p.startsWith('/') || !p.endsWith('.jsonl') || p.includes('..') || p.includes('\0')) return false;
   if (!SAFE_SESSION_PATH_CHARS_RE.test(p)) return false;
-  return HARNESS_SESSION_PATH_RE.test(p);
+  return HARNESS_SESSION_PATH_RE.test(p) || AGY_SESSION_PATH_RE.test(p);
+}
+
+const AGY_STEP_TYPES = new Set(['USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'CHECKPOINT', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE']);
+
+function maybeNormalizeAgy(parsed: unknown, agyState: AgyState, sessionId: string): unknown {
+  if (parsed && typeof parsed === 'object' && AGY_STEP_TYPES.has((parsed as { type?: string }).type ?? '')) {
+    return normalizeAgyEntry(parsed, agyState, { sessionId });
+  }
+  return parsed;
 }
 
 /** One JSONL entry as a compact, readable line — role, then its text/tools. */
-function renderEntry(parsed: unknown): string | null {
+function renderEntry(rawParsed: unknown, agyState: AgyState, sessionId: string): string | null {
+  const parsed = maybeNormalizeAgy(rawParsed, agyState, sessionId);
   const role = entryRole(parsed);
   if (role === 'unknown') return null;
   const parts: string[] = [];
@@ -71,13 +91,15 @@ function renderEntry(parsed: unknown): string | null {
 function tailLocal(filePath: string, lines: number): Promise<string> {
   return new Promise((resolve) => {
     const rendered: string[] = [];
+    const agyState: AgyState = {};
+    const sessionId = AGY_SESSION_PATH_RE.exec(filePath)?.[1] ?? 'tail';
     const rl = createInterface({ input: createReadStream(filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
     const timer = setTimeout(() => { try { rl.close(); } catch { /* ignore */ } }, 3000);
     rl.on('line', (line) => {
       const t = line.trim();
       if (!t) return;
       try {
-        const r = renderEntry(JSON.parse(t));
+        const r = renderEntry(JSON.parse(t), agyState, sessionId);
         if (r) { rendered.push(r); if (rendered.length > lines) rendered.shift(); }
       } catch { /* skip */ }
     });
@@ -105,11 +127,13 @@ function tailRemote(host: string, filePath: string, lines: number): Promise<stri
       { timeout: 10000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf-8' },
       (_err, stdout) => {
         const rendered: string[] = [];
+        const agyState: AgyState = {};
+        const sessionId = AGY_SESSION_PATH_RE.exec(filePath)?.[1] ?? 'tail';
         for (const line of (stdout || '').split('\n')) {
           const t = line.trim();
           if (!t) continue;
           try {
-            const r = renderEntry(JSON.parse(t));
+            const r = renderEntry(JSON.parse(t), agyState, sessionId);
             if (r) rendered.push(r);
           } catch { /* skip */ }
         }

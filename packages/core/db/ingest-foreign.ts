@@ -493,6 +493,27 @@ function agySummaries(root: string): AgySummariesResult | null {
   }
 }
 
+function readGitBranchFromCwd(cwd: string | null): string | null {
+  if (!cwd) return null;
+  try {
+    const head = readFileSync(path.join(cwd, '.git', 'HEAD'), 'utf8').trim();
+    const m = /^ref:\s+refs\/heads\/(.+)$/.exec(head);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function firstAgyPrompt(messages: UfMessage[], title: string | null): string | null {
+  const userText = messages.find((m) => m.role === 'user' && m.content[0]?.type === 'text')?.content[0]?.text;
+  if (userText) return userText;
+  if (title) return title;
+  const sysText = messages.find((m) => m.role === 'system' && m.content[0]?.type === 'text')?.content[0]?.text;
+  if (!sysText) return null;
+  const cleaned = sysText.replace(/^The following is a <SYSTEM_MESSAGE>[^\n]*\n*/i, '').trim();
+  return cleaned ? cleaned.slice(0, 200) : null;
+}
+
 /**
  * One Antigravity CLI conversation transcript (`transcript_full.jsonl` or
  * `transcript.jsonl`), appended one completed step per line. Skips agy-proxy
@@ -538,18 +559,19 @@ function ingestAgyFile(
     }
   }
   if (messages.length) {
-    const firstUser = messages.find((m) => m.role === 'user' && m.content[0]?.type === 'text')?.content[0]?.text ?? null;
+    const firstPrompt = firstAgyPrompt(messages, meta?.title ?? null);
     const sid = landSession(db, 'agy', {
       sessionUuid: sessionId,
       cwd,
       slugHint: 'agy',
+      gitBranch: readGitBranchFromCwd(cwd),
       createdAt: state.createdAt ?? null,
-      firstPrompt: firstUser ?? meta?.title ?? null,
+      firstPrompt,
       sidechain,
       delegatedFrom: meta?.parentConversationId || null,
       cliVersion: 'agy',
     }, messages, counts);
-    backfillFirstPrompt(db, sid, firstUser);
+    backfillFirstPrompt(db, sid, firstPrompt);
   }
   storeOffset(db, file, end, st.mtimeMs, state);
 }

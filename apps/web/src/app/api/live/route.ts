@@ -4,8 +4,8 @@ import { readdirSync, statSync, watch, createReadStream } from 'fs';
 import { createInterface } from 'readline';
 import path from 'path';
 import os from 'os';
-import { claudePaths } from '@unturf/unfirehose/claude-paths';
-import { decodeProjectName } from '@unturf/unfirehose/claude-paths';
+import { claudePaths, decodeProjectName } from '@unturf/unfirehose/claude-paths';
+import { normalizeAgyEntry, type AgyState } from '@unturf/unfirehose/stream-blocks';
 import type { SessionsIndex } from '@unturf/unfirehose/types';
 
 interface TrackedFile {
@@ -15,10 +15,11 @@ interface TrackedFile {
   size: number;
   originalPath?: string;
   // Source format dictates how we filter entries on the wire.
-  //   'claude'  — Claude Code native (entry.type ∈ {user, assistant, system})
+  //   'claude'     — Claude Code native (entry.type ∈ {user, assistant, system})
   //   'unfirehose' — unfirehose/1.0 (entry.type === 'message' with entry.role)
-  format: 'claude' | 'unfirehose';
-  // Display tag for the harness ('claude-code' / 'aborist' / 'agnt' / …).
+  //   'agy'        — Antigravity CLI transcript steps (normalized via normalizeAgyEntry)
+  format: 'claude' | 'unfirehose' | 'agy';
+  // Display tag for the harness ('claude-code' / 'agy' / 'uncloseai' / 'agnt' / …).
   // Mirrored into the SSE payload so the live UI can render an
   // origin badge per native harness.
   harness?: string;
@@ -157,6 +158,32 @@ async function findHotSessions(): Promise<TrackedFile[]> {
   );
   for (const arr of nativeResults) hot.push(...arr);
 
+  // Antigravity CLI transcripts (~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript*.jsonl).
+  const agyBrain = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+  const agyDirs = await readdir(agyBrain).catch(() => []);
+  const agyResults = await Promise.all(
+    agyDirs.map(async (sessionId): Promise<TrackedFile | null> => {
+      if (!/^[A-Za-z0-9-]+$/.test(sessionId)) return null;
+      const logsDir = path.join(agyBrain, sessionId, '.system_generated', 'logs');
+      for (const fname of ['transcript_full.jsonl', 'transcript.jsonl']) {
+        const filePath = path.join(logsDir, fname);
+        const fstat = await stat(filePath).catch(() => null);
+        if (fstat?.isFile() && fstat.mtimeMs >= cutoff) {
+          return {
+            path: filePath,
+            project: 'agy:antigravity',
+            sessionId,
+            size: fstat.size,
+            format: 'agy',
+            harness: 'agy',
+          };
+        }
+      }
+      return null;
+    })
+  );
+  for (const item of agyResults) if (item) hot.push(item);
+
   return hot;
 }
 
@@ -164,6 +191,21 @@ async function findHotSessions(): Promise<TrackedFile[]> {
 // should emit. Both shapes flow through the same SSE channel; the UI
 // extracts text/role generically from `entry.message` (Claude) or
 // `entry.content[]` (unfirehose/1.0 — handled in extractText).
+function prepareStreamEntry(
+  parsed: unknown,
+  file: TrackedFile,
+  agyStates: Map<string, AgyState>,
+): unknown | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (file.format === 'agy') {
+    let st = agyStates.get(file.path);
+    if (!st) { st = {}; agyStates.set(file.path, st); }
+    const norm = normalizeAgyEntry(parsed, st, { sessionId: file.sessionId });
+    return norm && isStreamableEntry(norm, 'unfirehose') ? norm : null;
+  }
+  return isStreamableEntry(parsed, file.format) ? parsed : null;
+}
+
 function isStreamableEntry(parsed: unknown, format: 'claude' | 'unfirehose'): boolean {
   if (!parsed || typeof parsed !== 'object') return false;
   const e = parsed as Record<string, unknown>;
@@ -238,6 +280,7 @@ export async function GET(request?: NextRequest) {
     async start(controller) {
       // Track file sizes for tail behavior
       const fileSizes = new Map<string, number>();
+      const agyStates = new Map<string, AgyState>();
       const watchers: ReturnType<typeof watch>[] = [];
       const watchedDirs = new Set<string>();
       let closed = false;
@@ -328,14 +371,14 @@ export async function GET(request?: NextRequest) {
             const recent = lines.slice(-20);
             for (const line of recent) {
               try {
-                const parsed = JSON.parse(line);
-                if (isStreamableEntry(parsed, file.format)) {
+                const entry = prepareStreamEntry(JSON.parse(line), file, agyStates);
+                if (entry) {
                   send({
                     type: 'entry',
                     project: file.project,
                     projectName: displayName(file.project),
                     sessionId: file.sessionId,
-                    entry: parsed,
+                    entry,
                     harness: file.harness,
                   });
                 }
@@ -350,14 +393,14 @@ export async function GET(request?: NextRequest) {
 
             for (const line of lines) {
               try {
-                const parsed = JSON.parse(line);
-                if (isStreamableEntry(parsed, file.format)) {
+                const entry = prepareStreamEntry(JSON.parse(line), file, agyStates);
+                if (entry) {
                   send({
                     type: 'entry',
                     project: file.project,
                     projectName: displayName(file.project),
                     sessionId: file.sessionId,
-                    entry: parsed,
+                    entry,
                     harness: file.harness,
                   });
                 }

@@ -50,11 +50,13 @@ export function parseHarnessSessions(raw: string): Map<number, HarnessSessionPro
   return out;
 }
 
-/** What a path under ~/.claude/projects or ~/.<harness>/unfirehose says about itself. */
+/** What a path under ~/.claude/projects, ~/.<harness>/unfirehose, or ~/.gemini/antigravity-cli/brain says about itself. */
 function sessionFromPath(path: string): Pick<HarnessSession, 'sessionId' | 'project' | 'harness'> | null {
   const m = path.match(/\/\.([^/]+)\/(?:projects|unfirehose)\/([^/]+)\/([^/]+)\.jsonl$/);
-  if (!m) return null;
-  return { sessionId: m[3]!, project: m[2]!, harness: m[1] === 'claude' ? 'claude-code' : m[1]! };
+  if (m) return { sessionId: m[3]!, project: m[2]!, harness: m[1] === 'claude' ? 'claude-code' : m[1]! };
+  const agy = path.match(/\/\.gemini\/antigravity-cli\/brain\/([A-Za-z0-9-]+)\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/);
+  if (agy) return { sessionId: agy[1]!, project: 'agy', harness: 'agy' };
+  return null;
 }
 
 /**

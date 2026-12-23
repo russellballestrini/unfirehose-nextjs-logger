@@ -225,4 +225,34 @@ describe('Antigravity CLI (agy) transcripts read in place', () => {
       expect(row.first_prompt).toContain('billing');
     } finally { rmSync(a.dir, { recursive: true, force: true }); }
   });
+
+  it('captures git_branch from workspace .git/HEAD and falls back to SYSTEM_MESSAGE for subagent first_prompt', () => {
+    const a = agyHome(false);
+    try {
+      const repoDir = path.join(a.dir, 'repo');
+      mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+      writeFileSync(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/feat/parity\n');
+      const subId = '55555555-5555-4555-8555-555555555555';
+      const logDir = path.join(a.root, subId, '.system_generated', 'logs');
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(path.join(logDir, 'transcript.jsonl'), [
+        JSON.stringify({
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          created_at: '2026-10-20T09:20:00Z',
+          content: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\nAudit agy parity in live stream.',
+        }),
+      ].join('\n') + '\n');
+      createSummariesDb(a.dir, [
+        { id: subId, agent: 'research', parent: SESSION, depth: 1, ws: JSON.stringify([`file://${repoDir}`]) },
+      ]);
+      ingestForeignSource(db, source(a.root));
+      const row = db.prepare('SELECT git_branch, first_prompt FROM sessions WHERE session_uuid = ?').get(subId) as {
+        git_branch: string | null;
+        first_prompt: string | null;
+      };
+      expect(row.git_branch).toBe('feat/parity');
+      expect(row.first_prompt).toContain('Audit agy parity in live stream.');
+    } finally { rmSync(a.dir, { recursive: true, force: true }); }
+  });
 });

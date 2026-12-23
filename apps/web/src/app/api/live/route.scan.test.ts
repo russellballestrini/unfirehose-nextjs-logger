@@ -13,6 +13,8 @@ import path from 'path';
 const home = mkdtempSync(path.join(tmpdir(), 'live-home-'));
 const claudeProjects = path.join(home, '.claude', 'projects');
 const nativeRoot = path.join(home, '.demo', 'unfirehose');
+const agyConvId = '11111111-2222-3333-4444-555555555555';
+const agyLogDir = path.join(home, '.gemini', 'antigravity-cli', 'brain', agyConvId, '.system_generated', 'logs');
 
 vi.mock('os', async (importOriginal) => {
   const real = await importOriginal<typeof import('os')>();
@@ -55,6 +57,12 @@ beforeAll(() => {
     line({ type: 'message', role: 'system', subtype: 'session_end' }),
     line({ type: 'message', role: 'tool', content: [] }),
   ].join(''));
+
+  mkdirSync(agyLogDir, { recursive: true });
+  writeFileSync(path.join(agyLogDir, 'transcript.jsonl'), [
+    line({ type: 'USER_INPUT', step_index: 0, created_at: '2026-12-23T00:00:00Z', content: '<USER_REQUEST>\nagy hello\n</USER_REQUEST>' }),
+    line({ type: 'PLANNER_RESPONSE', step_index: 1, created_at: '2026-12-23T00:00:01Z', content: 'agy reply', model: 'gemini-3-pro' }),
+  ].join(''));
 });
 
 afterAll(() => rmSync(home, { recursive: true, force: true }));
@@ -93,14 +101,16 @@ async function collect(until: (events: Event[]) => boolean, deadlineMs: number):
 
 describe('GET /api/live over real session files', () => {
   it('announces the hot sessions of every harness and streams their recent content', async () => {
-    const events = await collect((e) => e.filter((x) => x.type === 'entry').length >= 3, 5000);
+    const events = await collect((e) => e.filter((x) => x.type === 'entry').length >= 5, 5000);
     const sessions = events.find((e) => e.type === 'sessions')!.sessions as Array<Record<string, unknown>>;
-    expect(sessions.map((s) => s.sessionId).sort()).toEqual(['hot', 'native']);
+    expect(sessions.map((s) => s.sessionId).sort()).toEqual([agyConvId, 'hot', 'native']);
     const claude = sessions.find((s) => s.sessionId === 'hot')!;
     expect(claude.harness).toBe('claude-code');
     expect(claude.originalPath).toBe('/home/demo');
     const native = sessions.find((s) => s.sessionId === 'native')!;
     expect(native.harness).toBe('demo');
+    const agy = sessions.find((s) => s.sessionId === agyConvId)!;
+    expect(agy.harness).toBe('agy');
 
     const entries = events.filter((e) => e.type === 'entry');
     const texts = entries.map((e) => JSON.stringify(e.entry));
@@ -113,7 +123,10 @@ describe('GET /api/live over real session files', () => {
     expect(texts.some((t) => t.includes('"status":"active"'))).toBe(false);
     expect(texts.some((t) => t.includes('session_end'))).toBe(false);
     expect(texts.some((t) => t.includes('"role":"tool"'))).toBe(false);
-    expect(entries).toHaveLength(3);
+    // Antigravity (agy): USER_INPUT and PLANNER_RESPONSE normalize into standard message entries.
+    expect(texts.some((t) => t.includes('agy hello'))).toBe(true);
+    expect(texts.some((t) => t.includes('agy reply'))).toBe(true);
+    expect(entries).toHaveLength(5);
   }, 10000);
 
   it('streams only the new entries when a hot file grows', async () => {

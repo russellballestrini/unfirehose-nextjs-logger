@@ -235,6 +235,13 @@ interface PromptFileSpec {
 }
 
 export function buildClaudeCmd(opts: BootOpts): string {
+  if (opts.harness === 'agy') {
+    const parts = ['agy'];
+    if (opts.sessionId) parts.push('--resume', opts.sessionId);
+    if (opts.model) parts.push('--model', opts.model);
+    if (opts.yolo) parts.push('--dangerously-skip-permissions');
+    return parts.join(' ');
+  }
   if (opts.harness !== 'claude') {
     const key = opts.harnessKey ?? opts.harness;
     const withModel = withModelArg([opts.harness], key, opts.model);
@@ -257,6 +264,20 @@ export function buildClaudeArgs(
 ): { parts: string[]; cleanupFiles: string[]; filesToWrite: PromptFileSpec[] } {
   const cleanupFiles: string[] = [];
   const filesToWrite: PromptFileSpec[] = [];
+
+  if (opts.harness === 'agy') {
+    const parts = ['agy'];
+    if (opts.sessionId) parts.push('--resume', opts.sessionId);
+    if (opts.model) parts.push('--model', opts.model);
+    if (opts.yolo) parts.push('--dangerously-skip-permissions');
+    if (opts.prompt && typeof opts.prompt === 'string') {
+      const promptFile = path.join(PROMPT_DIR, `agy-prompt-${opts.sessionName}.txt`);
+      parts.push('--prompt-interactive', `"$(cat ${shellQuote(promptFile)})"`);
+      cleanupFiles.push(promptFile);
+      filesToWrite.push({ filePath: promptFile, content: opts.prompt });
+    }
+    return { parts, cleanupFiles, filesToWrite };
+  }
 
   if (opts.harness !== 'claude') {
     const key = opts.harnessKey ?? opts.harness;

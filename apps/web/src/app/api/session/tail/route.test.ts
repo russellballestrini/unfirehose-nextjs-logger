@@ -162,4 +162,26 @@ describe('GET /api/session/tail', () => {
     expect(args).toContain('StrictHostKeyChecking=accept-new');
     expect(args.at(-1)).toBe("tail -n 80 -- '/home/x/.claude/projects/p/s.jsonl'");
   });
+
+  it('accepts Antigravity (agy) transcript paths and normalizes agy steps', async () => {
+    ssh.stdout = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\ncheck parity\n</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-3-pro',
+        thinking: 'Checking route.',
+        content: 'Looking now.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"' } }],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'clean tree' }),
+    ].join('\n');
+    const agyPath = '/home/x/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript_full.jsonl';
+    const { content } = await firstTail(`path=${encodeURIComponent(agyPath)}&host=demo-node`);
+    expect(content).toContain('⏴ user\ncheck parity');
+    expect(content).toContain('[reasoning] Checking route.');
+    expect(content).toContain('Looking now.');
+    expect(content).toContain('[→ run_command]');
+    expect(content).toContain('[← result] clean tree');
+  });
 });
