@@ -33,6 +33,7 @@ export const BUILTIN_COMMANDS: readonly PaletteItem[] = [
   { id: 'page:/active', category: 'page', title: 'Active', subtitle: 'Currently running sessions', href: '/active', keywords: ['running', 'sessions'] },
   { id: 'page:/tmux', category: 'page', title: 'Terminals', subtitle: 'Interactive tmux sessions', href: '/tmux', keywords: ['shell', 'console'] },
   { id: 'page:/projects', category: 'page', title: 'Projects', subtitle: 'Repositories and workspaces', href: '/projects', keywords: ['repos', 'git'] },
+  { id: 'page:/memories', category: 'page', title: 'Memories', subtitle: 'Portable agent memories and backups', href: '/memories', keywords: ['memory', 'context', 'backup', 'house', 'claude'] },
   { id: 'page:/fleet', category: 'page', title: 'Fleet', subtitle: 'Multi-host seats, spend, and activity', href: '/fleet', keywords: ['hosts', 'seats', 'mesh'] },
   { id: 'page:/docs', category: 'page', title: 'Docs', subtitle: 'Architecture docs, schema spec, and llms.txt', href: '/docs', keywords: ['architecture', 'spec', 'llms', 'help'] },
   { id: 'page:/permacomputer', category: 'page', title: 'Permacomputer', subtitle: 'Compute mesh nodes and power', href: '/permacomputer', keywords: ['mesh', 'nodes', 'ssh', 'gpu', 'hardware'] },

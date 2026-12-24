@@ -28,6 +28,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/', label: 'Dashboard', icon: '◇' },
   { href: '/projects', label: 'Projects', icon: '■' },
   // Hot projects injected here dynamically by Sidebar
+  { href: '/memories', label: 'Memories', icon: '✦' },
   { href: '/todos', label: 'Todos', icon: '☰' },
   // Analyze — deep dives
   { separator: 'analyze' },
