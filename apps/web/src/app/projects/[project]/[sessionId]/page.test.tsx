@@ -246,8 +246,9 @@ describe('SessionViewerPage', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     try {
-      const { getByText, getAllByTestId, queryByText } = await renderPage('demo', 'sess-big');
+      const { container, getByText, getAllByText, getAllByTestId, queryByText } = await renderPage('demo', 'sess-big');
       expect(getAllByTestId('msg-block')).toHaveLength(1);
+      expect(container.textContent).toContain('1+ entries');
 
       await act(async () => {
         fireEvent.click(getByText('Load next 500'));
@@ -256,7 +257,7 @@ describe('SessionViewerPage', () => {
       expect(fetchMock.mock.calls[0][0]).toContain('offset=1&limit=500');
 
       await act(async () => {
-        fireEvent.click(getByText('Load all'));
+        fireEvent.click(getAllByText('Load all')[0]);
       });
       expect(getAllByTestId('msg-block')).toHaveLength(3);
       expect(fetchMock.mock.calls[1][0]).toContain('offset=2&limit=2000');

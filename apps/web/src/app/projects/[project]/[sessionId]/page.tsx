@@ -150,6 +150,9 @@ function SessionHeader({
   matchingTmux,
   entryCount,
   loading,
+  hasMore,
+  loadingMore,
+  onLoadAll,
   reasoningStats,
   chainData,
   showThinking,
@@ -171,6 +174,9 @@ function SessionHeader({
   matchingTmux?: string;
   entryCount: number;
   loading: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadAll: () => void;
   reasoningStats: { total: number; sealed: number };
   chainData?: ChainData;
   showThinking: boolean;
@@ -217,9 +223,18 @@ function SessionHeader({
       </div>
       <div className="flex items-center gap-4 mt-2 flex-wrap">
         <span className="text-base text-[var(--color-muted)]">
-          {entryCount} entries
+          {entryCount}{hasMore ? '+' : ''} entries
           {loading && ' (loading…)'}
         </span>
+        {!loading && hasMore && (
+          <button
+            onClick={onLoadAll}
+            disabled={loadingMore}
+            className="px-2 py-0.5 text-xs font-medium rounded bg-[var(--color-accent)] text-white hover:opacity-90 disabled:opacity-50"
+          >
+            {loadingMore ? 'Loading…' : 'Load all'}
+          </button>
+        )}
         <ReasoningBadge count={reasoningCount} sealed={reasoningStats.sealed} />
         {chainData && (
           <ChainBadge
@@ -519,6 +534,9 @@ export default function SessionViewerPage({
         matchingTmux={matchingTmux}
         entryCount={filteredEntries.length}
         loading={loading}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        onLoadAll={() => { void loadPages(true); }}
         reasoningStats={reasoningStats}
         chainData={chainData}
         showThinking={showThinking}
