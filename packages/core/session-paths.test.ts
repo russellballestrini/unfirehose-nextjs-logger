@@ -132,4 +132,14 @@ describe('uncloseai-cli, which writes a pre-1.0 shape', () => {
   it('drops an event it does not recognise', () => {
     expect(normalize('uncloseai-cli:proj', { type: 'heartbeat' })).toBeNull();
   });
+
+  it('does not resolve Object.prototype properties as harness adapters', () => {
+    for (const key of ['constructor', 'toString', 'valueOf', '__proto__']) {
+      const { adapter, slug } = harnessFor(`${key}:my-proj`);
+      expect(slug).toBe('my-proj');
+      expect(typeof adapter.sessionFile).toBe('function');
+      expect(typeof adapter.normalize).toBe('function');
+      expect(adapter.name).toBe(key);
+    }
+  });
 });

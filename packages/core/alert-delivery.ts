@@ -309,8 +309,9 @@ export function ntfyUrl(server: string, topic: string): string {
 // ── Validation ───────────────────────────────────────────────────────────
 
 function isBlockedMetadataHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '');
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '').replace(/\.+$/, '');
   if (h === 'metadata.google.internal' || h === 'metadata.goog') return true;
+  if (h === '100.100.100.200') return true;
   if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
   if (h === 'fd00:ec2::254') return true;

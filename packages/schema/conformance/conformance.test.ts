@@ -171,4 +171,13 @@ describe('chain known answers (dependency-free reference)', () => {
       expect(layer[0].toString('hex'), r.label).toBe(r.root_hex);
     }
   });
+
+  it('rejects Object.prototype property names as record types without crashing', () => {
+    const check = createValidator();
+    for (const badType of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
+      const res = check({ $schema: 'unfirehose/1.0', type: badType });
+      expect(res.status).toBe('fail');
+      expect(res.errors?.[0]).toContain('unknown type');
+    }
+  });
 });

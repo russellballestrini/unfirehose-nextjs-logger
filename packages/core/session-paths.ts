@@ -212,7 +212,7 @@ export function harnessFor(projectName: string): { adapter: HarnessAdapter; slug
   }
   const harness = projectName.slice(0, colonIdx);
   const slug = projectName.slice(colonIdx + 1);
-  const adapter = HARNESSES[harness] ?? genericNativeAdapter(harness);
+  const adapter = Object.hasOwn(HARNESSES, harness) ? HARNESSES[harness] : genericNativeAdapter(harness);
   return { adapter, slug };
 }
 

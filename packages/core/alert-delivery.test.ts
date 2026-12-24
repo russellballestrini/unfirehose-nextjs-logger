@@ -231,4 +231,10 @@ describe('a credential alert', () => {
     const hook = formatWebhook(secret, NOW);
     expect(hook.alert).toMatchObject({ alert_type: 'secret_exposed', metric: 'secret', details: { kinds: ['anthropic_key', 'private_key'], session: 'sess-a' } });
   });
+
+  it('blocks trailing-dot metadata FQDNs and Alibaba metadata IP', () => {
+    expect(validateUrl('http://metadata.google.internal./computeMetadata/v1/')).toMatch(/metadata/);
+    expect(validateUrl('https://metadata.goog./')).toMatch(/metadata/);
+    expect(validateUrl('http://100.100.100.200/latest/meta-data/')).toMatch(/metadata/);
+  });
 });

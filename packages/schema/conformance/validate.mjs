@@ -77,9 +77,11 @@ export function createValidator(dir = SCHEMA_DIR) {
       return { status: 'fail', errors: ['line is not a JSON object'] };
     }
     if (obj.$schema !== SPEC_VERSION) return { status: 'skipped' };
-    const file = SCHEMA_FOR_TYPE[obj.type];
+    const file = typeof obj.type === 'string' && Object.hasOwn(SCHEMA_FOR_TYPE, obj.type)
+      ? SCHEMA_FOR_TYPE[obj.type]
+      : undefined;
     if (!file) {
-      if (TYPES_WITHOUT_SCHEMA.has(obj.type)) return { status: 'unchecked' };
+      if (typeof obj.type === 'string' && TYPES_WITHOUT_SCHEMA.has(obj.type)) return { status: 'unchecked' };
       return { status: 'fail', errors: [`unknown type ${JSON.stringify(obj.type)}`] };
     }
     const validate = get(file);
