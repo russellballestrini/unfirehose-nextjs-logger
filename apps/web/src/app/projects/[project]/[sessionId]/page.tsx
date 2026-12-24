@@ -13,6 +13,7 @@ import { SessionPopover } from '@unturf/unfirehose-ui/SessionPopover';
 import { ReasoningBadge } from '@unturf/unfirehose-ui/ReasoningBadge';
 import { ChainBadge, type ChainVerdict, type LaneAnchors } from '@unturf/unfirehose-ui/ChainBadge';
 import { useStickyState } from '@unturf/unfirehose-ui/useStickyState';
+import { CommonTracesModal } from '@/components/CommonTracesModal';
 
 const HARNESS_COLORS: Record<string, string> = {
   'claude-code': '#a78bfa',
@@ -165,6 +166,7 @@ function SessionHeader({
   autoScroll,
   setAutoScroll,
   onScrollToBottom,
+  onShareCommonTraces,
 }: {
   project: string;
   sessionId: string;
@@ -188,6 +190,7 @@ function SessionHeader({
   autoScroll: boolean;
   setAutoScroll: (v: boolean) => void;
   onScrollToBottom: () => void;
+  onShareCommonTraces: () => void;
 }) {
   const reasoningCount = reasoningStats.total;
   return (
@@ -209,6 +212,14 @@ function SessionHeader({
           projectPath={projectPath}
           label="actions"
         />
+        <button
+          type="button"
+          onClick={onShareCommonTraces}
+          className="px-2.5 py-1 text-xs font-medium rounded border border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-accent)] hover:border-[var(--color-accent)] cursor-pointer"
+          title="Sanitize locally and upload to commontraces.org"
+        >
+          Share to CommonTraces
+        </button>
         {matchingTmux && (
           <Link
             href={`/tmux/${encodeURIComponent(matchingTmux)}`}
@@ -491,6 +502,7 @@ export default function SessionViewerPage({
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, []);
+  const [showCommonTraces, setShowCommonTraces] = useState(false);
 
   return (
     <div className="flex flex-col h-[calc(100vh-3rem)]">
@@ -532,7 +544,15 @@ export default function SessionViewerPage({
         autoScroll={autoScroll}
         setAutoScroll={setAutoScroll}
         onScrollToBottom={scrollToBottom}
+        onShareCommonTraces={() => setShowCommonTraces(true)}
       />
+      {showCommonTraces && (
+        <CommonTracesModal
+          sessionId={sessionId}
+          project={decodedProject}
+          onClose={() => setShowCommonTraces(false)}
+        />
+      )}
       <SessionMessageList
         scrollRef={scrollRef}
         project={project}

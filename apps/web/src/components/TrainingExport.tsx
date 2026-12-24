@@ -1,8 +1,10 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
 import useSWR from 'swr';
 import { fetcher } from '@unturf/unfirehose-ui/fetcher';
+import type { CommonTracesStatus } from '@/lib/commontraces';
 
 /**
  * Export training set: one project's sessions as SFT lines or Hugging Face
@@ -479,11 +481,20 @@ export function TrainingExport({ project }: {
   const { data: facets } = useSWR<{ harnesses?: string[]; models?: string[] }>(
     `/api/training-export?facets=1&project=${encodeURIComponent(project)}`, fetcher,
   );
+  const { data: ctStatus } = useSWR<CommonTracesStatus>('/api/commontraces', fetcher);
   const models = Array.isArray(facets?.models) ? facets.models : [];
   const harnesses = Array.isArray(facets?.harnesses) ? facets.harnesses : [];
   const [form, setForm] = useState<TrainingExportForm>(EMPTY_TRAINING_FORM);
   const [preview, setPreview] = useState<{ query: string; result: DryRun } | null>(null);
   const [state, setState] = useState<'idle' | 'pending' | { error: string }>('idle');
+  const [ctUploading, setCtUploading] = useState(false);
+  const [ctAnonymous, setCtAnonymous] = useState(false);
+  const [ctPublish, setCtPublish] = useState(false);
+  const [ctResult, setCtResult] = useState<{
+    uploaded: Array<{ sessionId: string; title: string; reviewUrl: string; publicUrl?: string }>;
+    errors: Array<{ sessionId: string; error: string }>;
+  } | null>(null);
+  const [ctError, setCtError] = useState<string | null>(null);
 
   const set: SetField = (k, v) => {
     setForm((f) => ({ ...f, [k]: v }));
@@ -516,6 +527,44 @@ export function TrainingExport({ project }: {
 
   const fresh = preview?.query === query ? preview.result : null;
 
+  const uploadToCommonTraces = async () => {
+    setCtUploading(true);
+    setCtError(null);
+    setCtResult(null);
+    try {
+      const res = await fetch('/api/commontraces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'upload',
+          project,
+          model: form.model || undefined,
+          harness: form.harness || undefined,
+          from: form.from || undefined,
+          to: form.to || undefined,
+          toolErrors: form.toolErrors,
+          minTurns: form.minTurns ? Number(form.minTurns) : undefined,
+          maxTurns: form.maxTurns ? Number(form.maxTurns) : undefined,
+          reasoning: form.reasoning,
+          tools: form.tools,
+          obfuscatePaths: form.obfuscatePaths,
+          includeSealedThinking: form.includeSealedThinking,
+          customTerms: form.customTerms,
+          sessionIds: form.sessionIds,
+          anonymous: ctAnonymous,
+          publish: ctPublish,
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      setCtResult({ uploaded: out.uploaded ?? [], errors: out.errors ?? [] });
+    } catch (err) {
+      setCtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCtUploading(false);
+    }
+  };
+
   return (
     <div className="border border-[var(--color-border)] rounded p-4 space-y-3">
       <div>
@@ -537,11 +586,84 @@ export function TrainingExport({ project }: {
       {fresh && <RedactionReviewPanel fresh={fresh} format={form.format} />}
       {typeof state === 'object' && <p className="text-xs text-[var(--color-error)]">{state.error}</p>}
 
-      <div className="flex items-center justify-end gap-2">
+      {fresh && fresh.stats.examples > 0 && (
+        <div className="border-t border-[var(--color-border)] pt-3 space-y-2 text-xs" data-testid="commontraces-project-upload">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="font-semibold text-[var(--color-accent)]">Contribute to commontraces.org</span>
+            {ctStatus?.configured ? (
+              <span className="font-mono text-[var(--color-success)]">
+                Connected{ctStatus.accountName ? ` (${ctStatus.accountName})` : ''}
+              </span>
+            ) : (
+              <Link href="/settings#api-keys" className="text-[var(--color-accent)] underline">
+                Connect in Settings → API Keys
+              </Link>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-3">
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ctAnonymous}
+                onChange={(e) => setCtAnonymous(e.target.checked)}
+                className="accent-[var(--color-accent)]"
+              />
+              <span>Anonymous</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ctPublish}
+                onChange={(e) => setCtPublish(e.target.checked)}
+                className="accent-[var(--color-accent)]"
+              />
+              <span>Publish immediately as CC0 (otherwise private draft)</span>
+            </label>
+          </div>
+          {ctError && <p className="text-[var(--color-error)]">{ctError}</p>}
+          {ctResult && (
+            <div className="p-2 rounded border border-[var(--color-border)] bg-[var(--color-background)] space-y-1">
+              <div className="font-semibold text-[var(--color-success)]">
+                Uploaded {ctResult.uploaded.length} trace{ctResult.uploaded.length === 1 ? '' : 's'} to commontraces.org
+              </div>
+              {ctResult.uploaded.slice(0, 5).map((u) => (
+                <div key={u.sessionId} className="truncate">
+                  <a
+                    href={u.publicUrl || u.reviewUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--color-accent)] underline"
+                  >
+                    {u.title} → {u.publicUrl || u.reviewUrl}
+                  </a>
+                </div>
+              ))}
+              {ctResult.errors.length > 0 && (
+                <div className="text-[var(--color-error)]">
+                  {ctResult.errors.length} failed: {ctResult.errors[0].error}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center justify-end gap-2 flex-wrap">
         <button onClick={runPreview} disabled={state === 'pending'}
           className="px-3 py-1.5 text-sm bg-[var(--color-surface-hover)] text-[var(--color-foreground)] rounded-lg hover:bg-[var(--color-border)] transition-colors disabled:opacity-40 cursor-pointer">
           {state === 'pending' ? 'Counting…' : 'Preview'}
         </button>
+        {fresh && fresh.stats.examples > 0 && (
+          <button
+            type="button"
+            onClick={() => void uploadToCommonTraces()}
+            disabled={ctUploading || !ctStatus?.configured}
+            title={ctStatus?.configured ? 'Upload sanitized traces to commontraces.org' : 'Connect CommonTraces in Settings → API Keys first'}
+            className="px-3 py-1.5 text-sm font-medium rounded-lg border border-[var(--color-accent)] text-[var(--color-accent)] hover:bg-[var(--color-accent)]/10 disabled:opacity-40 cursor-pointer"
+          >
+            {ctUploading ? 'Uploading…' : ctPublish ? 'Upload & Publish (CC0)' : 'Upload to CommonTraces'}
+          </button>
+        )}
         {fresh && fresh.stats.examples > 0 ? (
           <a href={`/api/training-export?${query}`} download
             className="px-4 py-1.5 text-sm font-bold bg-[var(--color-accent)] text-[var(--color-background)] rounded-lg hover:opacity-90 transition-opacity">

@@ -6,6 +6,7 @@ import { HarnessHealth } from './HarnessHealth';
 import { AlertDelivery } from './AlertDelivery';
 import { DatabaseHealth } from './DatabaseHealth';
 import { PrivacyScrubber } from './PrivacyScrubber';
+import { CommonTracesSettings } from './CommonTracesSettings';
 import { IntegrationsSettings } from '@/integrations/SettingsSection';
 import { PROVIDERS } from '@/lib/mesh-score';
 import { PhoneAccess } from './PhoneAccess';
@@ -549,6 +550,7 @@ function ApiKeysTab({
 }) {
   return (
     <div className="space-y-6">
+      <CommonTracesSettings />
       {!unlocked ? (
         <div className="bg-[var(--color-surface)] rounded border border-[var(--color-border)] p-8 text-center space-y-4">
           <div className="text-4xl">{'\u{1F510}'}</div>
