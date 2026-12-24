@@ -53,7 +53,7 @@ export interface StatusTarget {
    * authenticated question and belongs to a harness canary, whose failures
    * arrive on the refusals tab as throttle records.
    */
-  kind: 'statuspage-feed' | 'datadog-config' | 'http-probe';
+  kind: 'statuspage-feed' | 'datadog-config' | 'google-cloud-incidents' | 'http-probe';
   /** Feed URL for `statuspage-feed`; config.json for `datadog-config`; the probe URL for `http-probe`. */
   feed: string;
   /** Status codes that mean "serving" for a probe. Default [200]. */
@@ -87,6 +87,12 @@ export interface StatusPoll {
 export const DEFAULT_STATUS_TARGETS: StatusTarget[] = [
   { id: 'anthropic',  name: 'Anthropic',  url: 'https://status.claude.com',      kind: 'statuspage-feed', feed: 'https://status.claude.com/history.atom' },
   { id: 'openai',     name: 'OpenAI',     url: 'https://status.openai.com',      kind: 'statuspage-feed', feed: 'https://status.openai.com/history.atom' },
+  // Google Cloud Service Health JSON feed (robots.txt allows all). Filtered to
+  // Gemini / Vertex AI / Generative Language products so unrelated cloud
+  // incidents (e.g. BigQuery, Cloud SQL) do not light up Gemini.
+  { id: 'google',     name: 'Google Gemini', url: 'https://status.cloud.google.com', kind: 'google-cloud-incidents',
+    feed: 'https://status.cloud.google.com/incidents.json',
+    note: 'Google Cloud Service Health filtered to Gemini / Vertex AI incidents.' },
   // Custom Next.js site; the root is Cloudflare-walled but the RSS the page
   // advertises in its <head> is open. One item per affected component.
   { id: 'x-ai',       name: 'xAI / Grok', url: 'https://status.x.ai',            kind: 'statuspage-feed', feed: 'https://status.x.ai/feed.xml' },
@@ -113,7 +119,7 @@ interface TargetOverrides { added?: StatusTarget[]; removed?: string[] }
 
 /** A kind off the wire, or the default for anything that is not one. */
 export function targetKind(k: unknown): StatusTarget['kind'] {
-  return k === 'http-probe' || k === 'datadog-config' ? k : 'statuspage-feed';
+  return k === 'http-probe' || k === 'datadog-config' || k === 'google-cloud-incidents' ? k : 'statuspage-feed';
 }
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -442,6 +448,51 @@ export function datadogComponents(json: string): { name: string; status: string 
   return out;
 }
 
+const GEMINI_PRODUCT_RE = /\b(?:gemini|vertex\s*ai|generative\s*language|ai\s*studio)\b/i;
+
+function isGeminiIncident(i: any): boolean {
+  const products: any[] = Array.isArray(i?.affected_products) ? i.affected_products : [];
+  if (products.some((p) => GEMINI_PRODUCT_RE.test(String(p?.title ?? '')))) return true;
+  return GEMINI_PRODUCT_RE.test(String(i?.external_desc ?? ''));
+}
+
+function googleIncidentSeverity(i: any): string | undefined {
+  const impact = String(i?.status_impact ?? '').toUpperCase();
+  const sev = String(i?.severity ?? '').toLowerCase();
+  if (impact === 'SERVICE_OUTAGE' || sev === 'high') return 'outage';
+  if (impact === 'SERVICE_DISRUPTION' || sev === 'medium') return 'degraded';
+  return undefined;
+}
+
+/**
+ * Parse Google Cloud Service Health's `/incidents.json`, keeping only
+ * incidents touching Gemini / Vertex AI / Generative Language.
+ */
+export function parseGoogleCloudIncidents(json: string, base: string): StatusIncident[] {
+  let list: unknown;
+  try { list = JSON.parse(json); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const root = base.replace(/\/+$/, '');
+  const out: StatusIncident[] = [];
+  for (const i of list) {
+    if (!i || typeof i !== 'object' || !isGeminiIncident(i)) continue;
+    const rawStatus = String(i.most_recent_update?.status ?? (i.end ? 'AVAILABLE' : 'SERVICE_DISRUPTION'));
+    const open = !i.end && !/^(?:AVAILABLE|RESOLVED)$/i.test(rawStatus);
+    const status = open ? rawStatus.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase()) : 'Resolved';
+    const severity = googleIncidentSeverity(i);
+    const uri = typeof i.uri === 'string' && i.uri ? i.uri.replace(/^\/+/, '') : null;
+    out.push({
+      title: String(i.external_desc ?? '').trim(),
+      status,
+      updatedAt: String(i.modified ?? i.most_recent_update?.when ?? i.begin ?? ''),
+      link: uri ? `${root}/${uri}` : null,
+      open,
+      ...(severity ? { severity } : {}),
+    });
+  }
+  return out;
+}
+
 /** Roll open incidents up to one light. Titles decide minor vs major. */
 export function inferIndicator(incidents: StatusIncident[]): { indicator: StatusIndicator; description: string } {
   const open = incidents.filter((i) => i.open);
@@ -546,6 +597,21 @@ function evaluateFeedResponse(
   return { ...base, indicator, description, incidents, httpStatus, latencyMs };
 }
 
+function evaluateGoogleCloudResponse(
+  base: PollBase,
+  target: StatusTarget,
+  body: string,
+  httpStatus: number,
+  latencyMs: number,
+): StatusPoll {
+  if (!/^\s*\[/.test(body)) {
+    return { ...base, indicator: 'unknown', description: 'Response is not a Google Cloud incidents list', httpStatus, latencyMs };
+  }
+  const incidents = parseGoogleCloudIncidents(body, target.url).slice(0, 20);
+  const { indicator, description } = inferIndicator(incidents);
+  return { ...base, indicator, description, incidents, httpStatus, latencyMs };
+}
+
 async function evaluatePollResponse(
   base: PollBase,
   target: StatusTarget,
@@ -563,6 +629,9 @@ async function evaluatePollResponse(
   const body = await readCappedText(res);
   if (target.kind === 'datadog-config') {
     return evaluateDatadogResponse(base, target, body, res.status, latencyMs);
+  }
+  if (target.kind === 'google-cloud-incidents') {
+    return evaluateGoogleCloudResponse(base, target, body, res.status, latencyMs);
   }
   return evaluateFeedResponse(base, body, res.status, latencyMs);
 }

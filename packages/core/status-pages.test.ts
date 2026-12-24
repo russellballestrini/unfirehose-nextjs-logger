@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   parseStatuspageFeed, inferIndicator, robotsAllows, resolveStatusTargets,
   pollStatusTarget, pollAllStatusTargets, _resetRobotsCache, DEFAULT_STATUS_TARGETS,
-  parseDatadogConfig, datadogComponents, targetKind, validateStatusTargetUrl,
+  parseDatadogConfig, datadogComponents, parseGoogleCloudIncidents, targetKind, validateStatusTargetUrl,
   recordStatusPoll, getStatusHistory,
 } from './status-pages';
 import { createTestDb } from './test/db-helper';
@@ -710,5 +710,80 @@ describe('isBlockedIpv4 ranges and pollStatusTarget edge paths', () => {
     });
     expect(outage.indicator).toBe('major');
     expect(outage.description).toBe('Active: [Grok (Web)] Models outage');
+  });
+
+  it('parses Google Cloud Service Health incidents filtered to Gemini / Vertex AI', async () => {
+    const sample = JSON.stringify([
+      {
+        id: 'inc-bq',
+        external_desc: 'BigQuery query delays in us-central1',
+        begin: '2026-12-24T01:00:00Z',
+        modified: '2026-12-24T01:30:00Z',
+        severity: 'high',
+        status_impact: 'SERVICE_OUTAGE',
+        affected_products: [{ title: 'Google BigQuery' }],
+        uri: 'incidents/inc-bq',
+      },
+      {
+        id: 'inc-gem-open',
+        external_desc: 'Vertex AI Gemini API elevated error rates',
+        begin: '2026-12-24T02:00:00Z',
+        modified: '2026-12-24T02:15:00Z',
+        severity: 'high',
+        status_impact: 'SERVICE_OUTAGE',
+        most_recent_update: { status: 'SERVICE_OUTAGE', when: '2026-12-24T02:15:00Z' },
+        affected_products: [{ title: 'Vertex Gemini API' }],
+        uri: 'incidents/inc-gem-open',
+      },
+      {
+        id: 'inc-gem-closed',
+        external_desc: 'Gemini API latency spike',
+        begin: '2026-12-23T10:00:00Z',
+        end: '2026-12-23T11:00:00Z',
+        modified: '2026-12-23T11:05:00Z',
+        severity: 'medium',
+        status_impact: 'SERVICE_DISRUPTION',
+        most_recent_update: { status: 'AVAILABLE', when: '2026-12-23T11:05:00Z' },
+        affected_products: [{ title: 'Google Cloud Support' }],
+        uri: 'incidents/inc-gem-closed',
+      },
+    ]);
+
+    const parsed = parseGoogleCloudIncidents(sample, 'https://status.cloud.google.com');
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+      title: 'Vertex AI Gemini API elevated error rates',
+      status: 'Service outage',
+      severity: 'outage',
+      open: true,
+      link: 'https://status.cloud.google.com/incidents/inc-gem-open',
+    });
+    expect(parsed[1]).toMatchObject({
+      title: 'Gemini API latency spike',
+      status: 'Resolved',
+      severity: 'degraded',
+      open: false,
+    });
+    expect(parseGoogleCloudIncidents('not json', 'https://status.cloud.google.com')).toEqual([]);
+    expect(targetKind('google-cloud-incidents')).toBe('google-cloud-incidents');
+
+    const google = DEFAULT_STATUS_TARGETS.find((t) => t.id === 'google')!;
+    const poll = await pollStatusTarget(google, {
+      fetchImpl: async (url) =>
+        url.endsWith('/robots.txt')
+          ? { status: 200, text: async () => 'User-agent: *\nDisallow:\n' }
+          : { status: 200, text: async () => sample },
+    });
+    expect(poll.indicator).toBe('major');
+    expect(poll.description).toContain('Vertex AI Gemini API elevated error rates');
+
+    _resetRobotsCache();
+    const bad = await pollStatusTarget(google, {
+      fetchImpl: async (url) =>
+        url.endsWith('/robots.txt')
+          ? { status: 200, text: async () => 'User-agent: *\nDisallow:\n' }
+          : { status: 200, text: async () => '<html>oops</html>' },
+    });
+    expect(bad.indicator).toBe('unknown');
   });
 });
