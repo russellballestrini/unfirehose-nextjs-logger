@@ -148,4 +148,49 @@ describe('memories discovery, backup, and editing', () => {
     expect(readMemoryFiles('house', 'uncloseai-2048', roots)[0].content).toContain('Wrote complete 2048 rules.');
     expect(readMemoryFiles('house', 'gemini', roots)[0].file).toBe('GEMINI.md');
   });
+
+  it('rejects symlinks escaping memory roots on list, read, and save', () => {
+    const outsideDir = path.join(tmp, 'outside');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const secretFile = path.join(outsideDir, 'secret.md');
+    fs.writeFileSync(secretFile, 'TOP-SECRET-CONTENT\n');
+
+    const houseDir = path.join(tmp, 'house');
+    const projHouse = path.join(houseDir, 'legit');
+    fs.mkdirSync(projHouse, { recursive: true });
+    fs.writeFileSync(path.join(projHouse, 'MEMORY.md'), 'safe\n');
+    fs.symlinkSync(secretFile, path.join(projHouse, 'evil.md'));
+
+    // Symlinked directory escaping house root
+    fs.symlinkSync(outsideDir, path.join(houseDir, 'escape-dir'));
+
+    const geminiDir = path.join(tmp, 'gemini');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.symlinkSync(secretFile, path.join(geminiDir, 'GEMINI.md'));
+
+    const roots = {
+      claudeProjectsDir: path.join(tmp, 'claude'),
+      uncloseaiMemoryDir: path.join(tmp, 'uncloseai'),
+      codexDbPath: path.join(tmp, 'codex.sqlite'),
+      geminiDir,
+      houseDir,
+    };
+
+    // File symlink inside a valid house is skipped on read
+    const files = readMemoryFiles('house', 'legit', roots);
+    expect(files.map((f) => f.file)).toEqual(['MEMORY.md']);
+
+    // Saving over a symlinked file is rejected and leaves secret untouched
+    expect(() => saveMemoryFile('house', 'legit', 'evil.md', 'overwrite', roots)).toThrow(/symlink/i);
+    expect(fs.readFileSync(secretFile, 'utf8')).toBe('TOP-SECRET-CONTENT\n');
+
+    // Reading or saving via a symlinked collection directory is rejected
+    expect(() => readMemoryFiles('house', 'escape-dir', roots)).toThrow(/symlink/i);
+    expect(() => saveMemoryFile('house', 'escape-dir', 'pwn.md', 'x', roots)).toThrow(/symlink/i);
+    expect(fs.existsSync(path.join(outsideDir, 'pwn.md'))).toBe(false);
+
+    // Symlinked GEMINI.md is rejected on read and save
+    expect(() => readMemoryFiles('gemini', 'gemini', roots)).toThrow(/Symlinks|symlink/i);
+    expect(() => saveMemoryFile('gemini', 'gemini', 'GEMINI.md', 'x', roots)).toThrow(/Symlinks|symlink/i);
+  });
 });

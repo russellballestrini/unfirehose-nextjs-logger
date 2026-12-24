@@ -93,4 +93,20 @@ describe('Donut', () => {
     expect(container.textContent).toContain('big-model');
     canvas.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
   });
+
+  it('escapes HTML payloads in hover readout instead of injecting DOM elements', () => {
+    const xss = '<img src=x onerror=alert(1)>';
+    const { container } = render(
+      <Donut
+        data={[{ name: xss, fullName: xss, value: 100, color: '#f00' }]}
+        format={fmt}
+        height={200}
+      />,
+    );
+    const canvas = container.querySelector('canvas')!;
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 200, right: 200, bottom: 200, x: 0, y: 0, toJSON: () => ({}) });
+    canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: 180, clientY: 100, bubbles: true }));
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.textContent).toContain(xss);
+  });
 });

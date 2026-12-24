@@ -99,4 +99,21 @@ describe('PageContext', () => {
     expect(meta).toBeTruthy();
     expect(meta.content).toBe('usage');
   });
+
+  it('escapes closing script tags inside JSON-LD to prevent XSS breakout', () => {
+    const payload = '</script><script>alert(1)</script>';
+    render(
+      <PageContext
+        pageType={payload}
+        summary={payload}
+        metrics={{ key: payload }}
+      />
+    );
+    const script = document.querySelector('script[type="application/ld+json"]');
+    expect(script).toBeTruthy();
+    expect(script!.innerHTML).not.toContain('</script>');
+    expect(script!.innerHTML).toContain('\\u003c/script\\u003e');
+    const parsed = JSON.parse(script!.textContent!);
+    expect(parsed.description).toBe(payload);
+  });
 });

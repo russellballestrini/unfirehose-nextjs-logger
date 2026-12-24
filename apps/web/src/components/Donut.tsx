@@ -77,7 +77,13 @@ export function Donut({
           if (d.cursor.idx == null) { box.style.opacity = '0'; return; }
           const r = rows[d.cursor.idx];
           const pct = total > 0 ? (r.value / total) * 100 : 0;
-          box.innerHTML = `<span style="color:${r.color}">●</span> <b>${r.fullName ?? r.name}</b><br>${format(r.value)} · ${pct < 1 ? '<1' : Math.round(pct)}%`;
+          const dot = document.createElement('span');
+          dot.style.color = r.color;
+          dot.textContent = '●';
+          const title = document.createElement('b');
+          title.textContent = r.fullName ?? r.name;
+          const summary = document.createTextNode(`${format(r.value)} · ${pct < 1 ? '<1' : Math.round(pct)}%`);
+          box.replaceChildren(dot, document.createTextNode(' '), title, document.createElement('br'), summary);
           box.style.opacity = '1';
           box.style.left = `${d.cursor.left + 12}px`;
           box.style.top = `${d.cursor.top + 12}px`;

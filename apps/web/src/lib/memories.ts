@@ -67,6 +67,50 @@ function assertInside(root: string, target: string): string {
   return t;
 }
 
+/**
+ * Verify that `target` does not escape `root` via symlinks.
+ * Rejects symlink targets directly and verifies canonical realpaths of existing
+ * ancestor directories remain within the canonical root.
+ */
+function assertRealInside(root: string, target: string): string {
+  const resolved = assertInside(root, target);
+  if (fs.existsSync(root)) {
+    const realRoot = fs.realpathSync(root);
+
+    // Walk up to the nearest existing ancestor and verify its realpath is inside realRoot.
+    let cur = resolved;
+    while (!fs.existsSync(cur)) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (fs.existsSync(cur)) {
+      const realCur = fs.realpathSync(cur);
+      if (realCur !== realRoot && !realCur.startsWith(realRoot + path.sep)) {
+        throw new Error('Path escapes memory root via symlink');
+      }
+    }
+  } else {
+    try {
+      if (fs.lstatSync(root).isSymbolicLink()) {
+        throw new Error('Symlinks are not permitted in memory storage');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+  }
+
+  // Reject a symlink at the target itself (even if pointing inside or dangling).
+  try {
+    if (fs.lstatSync(resolved).isSymbolicLink()) {
+      throw new Error('Symlinks are not permitted in memory storage');
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  return resolved;
+}
+
 function readOriginalPath(projDir: string, slug: string): string {
   try {
     const raw = fs.readFileSync(path.join(projDir, 'sessions-index.json'), 'utf8');
@@ -95,8 +139,8 @@ function listMdEntries(dir: string): { file: string; bytes: number; mtimeMs: num
   for (const name of names) {
     if (!isSafeMemoryFile(name)) continue;
     try {
-      const st = fs.statSync(path.join(dir, name));
-      if (!st.isFile()) continue;
+      const st = fs.lstatSync(path.join(dir, name));
+      if (st.isSymbolicLink() || !st.isFile()) continue;
       out.push({ file: name, bytes: st.size, mtimeMs: st.mtimeMs });
     } catch { /* skip unreadable */ }
   }
@@ -183,11 +227,12 @@ function listUncloseaiCollections(uncloseaiMemoryDir: string, houseDir: string):
   }
   for (const slug of dirs) {
     if (!isSafePathSegment(slug) || EPHEMERAL_UNCLOSE_MEM_RE.test(slug)) continue;
-    const filePath = assertInside(uncloseaiMemoryDir, path.join(uncloseaiMemoryDir, slug, 'memory.jsonl'));
+    let filePath: string;
     let st: fs.Stats;
     try {
-      st = fs.statSync(filePath);
-      if (!st.isFile() || st.size === 0) continue;
+      filePath = assertRealInside(uncloseaiMemoryDir, path.join(uncloseaiMemoryDir, slug, 'memory.jsonl'));
+      st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size === 0) continue;
     } catch {
       continue;
     }
@@ -230,11 +275,12 @@ function listCodexCollections(codexDbPath: string, houseDir: string): MemoryColl
 }
 
 function listGeminiCollections(geminiDir: string, houseDir: string): MemoryCollectionSummary[] {
-  const globalMd = path.join(geminiDir, 'GEMINI.md');
+  let globalMd: string;
   let st: fs.Stats;
   try {
-    st = fs.statSync(globalMd);
-    if (!st.isFile() || st.size === 0) return [];
+    globalMd = assertRealInside(geminiDir, path.join(geminiDir, 'GEMINI.md'));
+    st = fs.lstatSync(globalMd);
+    if (st.isSymbolicLink() || !st.isFile() || st.size === 0) return [];
   } catch {
     return [];
   }
@@ -320,21 +366,22 @@ function collectionDir(scope: 'claude' | 'house' | 'gemini', name: string, opts?
   if (!isSafePathSegment(name)) throw new Error('Invalid memory collection name');
   const { claudeProjectsDir, geminiDir, houseDir } = resolveMemoryRoots(opts);
   if (scope === 'claude') {
-    return assertInside(claudeProjectsDir, path.join(claudeProjectsDir, name, 'memory'));
+    return assertRealInside(claudeProjectsDir, path.join(claudeProjectsDir, name, 'memory'));
   }
   if (scope === 'gemini') {
     return path.resolve(geminiDir);
   }
-  return assertInside(houseDir, path.join(houseDir, name));
+  return assertRealInside(houseDir, path.join(houseDir, name));
 }
 
 export function readMemoryFiles(scope: MemoryScope, name: string, opts?: MemoryRoots): MemoryFile[] {
   const roots = resolveMemoryRoots(opts);
   if (scope === 'uncloseai') {
     if (!isSafePathSegment(name)) throw new Error('Invalid memory collection name');
-    const filePath = assertInside(roots.uncloseaiMemoryDir, path.join(roots.uncloseaiMemoryDir, name, 'memory.jsonl'));
+    const filePath = assertRealInside(roots.uncloseaiMemoryDir, path.join(roots.uncloseaiMemoryDir, name, 'memory.jsonl'));
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error('Invalid memory file');
     const raw = fs.readFileSync(filePath, 'utf8');
-    const st = fs.statSync(filePath);
     const { markdown } = renderUncloseaiMemoryMarkdown(name, raw);
     return [{
       file: 'MEMORY.md',
@@ -367,17 +414,19 @@ export function readMemoryFiles(scope: MemoryScope, name: string, opts?: MemoryR
     }];
   }
   if (scope === 'gemini') {
-    const globalMd = path.join(roots.geminiDir, 'GEMINI.md');
+    const globalMd = assertRealInside(roots.geminiDir, path.join(roots.geminiDir, 'GEMINI.md'));
     if (!fs.existsSync(globalMd)) return [];
+    const st = fs.lstatSync(globalMd);
+    if (st.isSymbolicLink() || !st.isFile()) return [];
     const content = fs.readFileSync(globalMd, 'utf8');
-    const st = fs.statSync(globalMd);
     return [{ file: 'GEMINI.md', content, bytes: st.size, updatedAt: new Date(st.mtimeMs).toISOString() }];
   }
 
   const dir = collectionDir(scope, name, opts);
   const entries = listMdEntries(dir);
   return entries.map((e) => {
-    const content = fs.readFileSync(path.join(dir, e.file), 'utf8');
+    const filePath = assertRealInside(dir, path.join(dir, e.file));
+    const content = fs.readFileSync(filePath, 'utf8');
     return {
       file: e.file,
       content,
@@ -403,11 +452,11 @@ export function saveMemoryFile(
   }
   const dir = collectionDir(scope, name, opts);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const target = assertInside(dir, path.join(dir, file));
+  const target = assertRealInside(dir, path.join(dir, file));
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
+  fs.writeFileSync(tmp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   fs.renameSync(tmp, target);
-  const st = fs.statSync(target);
+  const st = fs.lstatSync(target);
   return { file, content, bytes: st.size, updatedAt: new Date(st.mtimeMs).toISOString() };
 }
 

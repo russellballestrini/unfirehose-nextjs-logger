@@ -214,12 +214,27 @@ export function UPlotCategoryChart({
           const idx = u.cursor.idx;
           if (idx == null || idx < 0 || idx >= data.length) { box.style.opacity = '0'; return; }
           const row = data[idx];
-          const lines = [
-            `<b>${labels[idx]}</b>`,
-            ...series.map((s) => `<span style="color:${Array.isArray(s.color) ? s.color[idx] : s.color}">●</span> ${s.label}: ${(s.axis === 'right' ? (formatRight ?? fmt) : fmt)(num(row[s.key]))}`),
-          ];
-          if (hover) lines.push(hover(row, idx));
-          box.innerHTML = lines.join('<br>');
+          const frag = document.createDocumentFragment();
+          const heading = document.createElement('b');
+          heading.textContent = labels[idx] ?? '';
+          frag.appendChild(heading);
+          for (const s of series) {
+            frag.appendChild(document.createElement('br'));
+            const dot = document.createElement('span');
+            dot.style.color = Array.isArray(s.color) ? (s.color[idx] ?? '') : s.color;
+            dot.textContent = '●';
+            const val = (s.axis === 'right' ? (formatRight ?? fmt) : fmt)(num(row[s.key]));
+            frag.appendChild(dot);
+            frag.appendChild(document.createTextNode(` ${s.label}: ${val}`));
+          }
+          if (hover) {
+            const extra = hover(row, idx);
+            if (extra) {
+              frag.appendChild(document.createElement('br'));
+              frag.appendChild(document.createTextNode(extra));
+            }
+          }
+          box.replaceChildren(frag);
           box.style.opacity = '1';
           const left = u.cursor.left ?? 0;
           const flip = left > (u.over.clientWidth || 0) * 0.6;

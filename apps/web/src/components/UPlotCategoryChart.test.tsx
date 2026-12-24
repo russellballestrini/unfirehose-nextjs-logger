@@ -266,5 +266,27 @@ describe('guide lines and the legend', () => {
     expect(img?.getAttribute('aria-label')).toContain('Daily requests');
     expect(container.querySelector('.sr-only')?.textContent).toContain('Requests');
   });
+
+  it('renders hover readout as text without interpreting HTML tags', () => {
+    const xssLabel = '<img src=x onerror=alert(1)>';
+    const xssSeries = '<svg onload=alert(2)>';
+    const xssHover = '<script>alert(3)</script>';
+    const { container } = render(
+      <UPlotCategoryChart
+        data={[{ d: xssLabel, v: 42 }]}
+        labelKey="d"
+        series={[{ key: 'v', label: xssSeries, color: '#d40000' }]}
+        height={100}
+        hover={() => xssHover}
+      />,
+    );
+    hover(0, 10);
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('svg')).toBeNull();
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.textContent).toContain(xssLabel);
+    expect(container.textContent).toContain(xssSeries);
+    expect(container.textContent).toContain(xssHover);
+  });
 });
 
