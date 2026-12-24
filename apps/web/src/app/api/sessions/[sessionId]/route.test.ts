@@ -68,6 +68,26 @@ describe('GET /api/sessions/:sessionId', () => {
     expect(res.headers.get('Content-Type')).toBe('application/x-ndjson');
   });
 
+  it('streams full session downloads as .jsonl or .md without the 500-entry cap', async () => {
+    const jsonlRes = await GET(
+      req('/api/sessions/abc?project=proj&download=jsonl&limit=1'),
+      { params: Promise.resolve({ sessionId: 'abc' }) },
+    );
+    expect(jsonlRes.headers.get('Content-Disposition')).toBe('attachment; filename="abc.jsonl"');
+    const jsonlLines = (await jsonlRes.text()).trim().split('\n');
+    expect(jsonlLines).toHaveLength(2);
+
+    const mdRes = await GET(
+      req('/api/sessions/abc?project=proj&download=md'),
+      { params: Promise.resolve({ sessionId: 'abc' }) },
+    );
+    expect(mdRes.headers.get('Content-Disposition')).toBe('attachment; filename="abc.md"');
+    const mdText = await mdRes.text();
+    expect(mdText).toContain('# Session abc');
+    expect(mdText).toContain('hello');
+    expect(mdText).toContain('hi');
+  });
+
   it('rejects path-traversal project or sessionId with 400', async () => {
     for (const badProject of ['../etc', 'a/b', 'a\\b', 'proj\0x']) {
       const res = await GET(

@@ -311,6 +311,21 @@ function SessionHeader({
         >
           Jump to end
         </button>
+        <span className="text-sm text-[var(--color-muted)] flex items-center gap-1.5">
+          Download:
+          <a
+            href={`/api/sessions/${sessionId}?project=${project}&download=md`}
+            className="text-[var(--color-accent)] hover:underline"
+          >
+            .md
+          </a>
+          <a
+            href={`/api/sessions/${sessionId}?project=${project}&download=jsonl`}
+            className="text-[var(--color-accent)] hover:underline"
+          >
+            .jsonl
+          </a>
+        </span>
       </div>
     </div>
   );

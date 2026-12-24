@@ -11,6 +11,34 @@ import { clampInt, isSafePathSegment, sessionProjectError } from '@/lib/sql-filt
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
+function formatEntryMarkdown(entry: any): string {
+  const role = String(entry?.role ?? entry?.type ?? 'message');
+  const ts = entry?.timestamp ? ` (${entry.timestamp})` : '';
+  const model = entry?.model ? ` · \`${entry.model}\`` : '';
+  const parts: string[] = [`## ${role}${ts}${model}\n`];
+  const content = entry?.content;
+  if (typeof content === 'string') {
+    if (content.trim()) parts.push(content.trim(), '');
+  } else if (Array.isArray(content)) {
+    for (const b of content) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'text' && b.text) {
+        parts.push(String(b.text), '');
+      } else if ((b.type === 'reasoning' || b.type === 'thinking') && (b.text || b.thinking)) {
+        parts.push(`<details><summary>Reasoning</summary>\n\n${String(b.text ?? b.thinking)}\n\n</details>`, '');
+      } else if (b.type === 'tool-call' || b.type === 'tool_use') {
+        const name = String(b.toolName ?? b.name ?? 'tool');
+        const input = typeof b.input === 'string' ? b.input : JSON.stringify(b.input ?? {}, null, 2);
+        parts.push(`**Tool: \`${name}\`**\n\`\`\`json\n${input}\n\`\`\``, '');
+      } else if (b.type === 'tool-result' || b.type === 'tool_result') {
+        const out = typeof b.output === 'string' ? b.output : typeof b.content === 'string' ? b.content : JSON.stringify(b.output ?? b.content ?? '');
+        parts.push(`**Tool result${b.isError ? ' (error)' : ''}**\n\`\`\`\n${out}\n\`\`\``, '');
+      }
+    }
+  }
+  return parts.join('\n') + '\n';
+}
+
 /**
  * Stream or collect a session's messages as canonical unfirehose/1.0 entries.
  * The harness adapter resolves the on-disk JSONL path and normalizes the source
@@ -25,6 +53,7 @@ export async function GET(
   const project = sp.get('project');
   const typesParam = sp.get('types');
   const isStream = sp.get('stream') === 'true';
+  const download = sp.get('download');
   const offset = clampInt(sp.get('offset'), 0, 0, 1_000_000);
   const limit = clampInt(sp.get('limit'), 500, 1, 20_000);
 
@@ -84,6 +113,39 @@ export async function GET(
       emitted++;
       if (emitted >= maxItems) break;
     }
+  }
+
+  if (download === 'jsonl' || download === 'md') {
+    const encoder = new TextEncoder();
+    const gen = normalized(Number.POSITIVE_INFINITY);
+    const isMd = download === 'md';
+    let wroteHeader = false;
+    const readable = new ReadableStream({
+      async pull(controller) {
+        if (isMd && !wroteHeader) {
+          wroteHeader = true;
+          controller.enqueue(encoder.encode(`# Session ${sessionId}\n\n- Project: \`${project}\`\n- Harness: \`${adapter.name}\`\n\n---\n\n`));
+        }
+        const { done, value } = await gen.next();
+        if (done) {
+          controller.close();
+          return;
+        }
+        const chunk = isMd ? formatEntryMarkdown(value) : JSON.stringify(value) + '\n';
+        controller.enqueue(encoder.encode(chunk));
+      },
+      cancel() {
+        gen.return(undefined);
+      },
+    });
+    const safeName = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return new Response(readable, {
+      headers: {
+        'Content-Type': isMd ? 'text/markdown; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeName}.${download}"`,
+        'Cache-Control': 'no-cache',
+      },
+    });
   }
 
   if (isStream) {
