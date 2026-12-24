@@ -2,10 +2,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@unturf/unfirehose/db/schema';
 import type { TrainingExportFilters } from '@unturf/unfirehose/training-export';
 import {
+  deleteFromCommonTraces,
   disconnectCommonTraces,
   getCommonTracesStatus,
   pollDeviceLogin,
   prepareCommonTraces,
+  recordCommonTracesUpload,
+  removeCommonTracesUpload,
   resolveCommonTracesCredentials,
   saveCommonTracesSettings,
   startDeviceLogin,
@@ -96,10 +99,24 @@ export async function POST(req: NextRequest) {
       const status = saveCommonTracesSettings({
         apiToken: typeof body.apiToken === 'string' ? body.apiToken : undefined,
         site: typeof body.site === 'string' ? body.site : undefined,
-        defaultAnonymous: typeof body.defaultAnonymous === 'boolean' ? body.defaultAnonymous : undefined,
         defaultObfuscatePaths: typeof body.defaultObfuscatePaths === 'boolean' ? body.defaultObfuscatePaths : undefined,
       });
       return NextResponse.json({ ok: true, ...status }, NO_STORE);
+    }
+
+    if (action === 'delete') {
+      const creds = resolveCommonTracesCredentials();
+      if (!creds) {
+        return NextResponse.json(
+          { error: 'CommonTraces is not connected. Sign in or add an API token in Settings → API Keys.' },
+          { status: 401 },
+        );
+      }
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) return NextResponse.json({ error: 'Trace id required' }, { status: 400 });
+      const deleted = await deleteFromCommonTraces({ site: creds.site, token: creds.token, id });
+      const uploads = removeCommonTracesUpload(deleted.id);
+      return NextResponse.json({ ok: true, ...deleted, uploads }, NO_STORE);
     }
 
     if (action === 'disconnect') {
@@ -149,7 +166,6 @@ export async function POST(req: NextRequest) {
       const outcome: CommonTracesOutcome = VALID_OUTCOMES.has(body.outcome as CommonTracesOutcome)
         ? (body.outcome as CommonTracesOutcome)
         : 'unsure';
-      const anonymous = body.anonymous !== undefined ? Boolean(body.anonymous) : status.defaultAnonymous;
       const publish = Boolean(body.publish);
 
       const uploaded: Array<{
@@ -158,7 +174,6 @@ export async function POST(req: NextRequest) {
         id: string;
         reviewUrl: string;
         publicUrl?: string;
-        anonymous?: boolean;
       }> = [];
       const errors: Array<{ sessionId: string; error: string }> = [];
 
@@ -172,16 +187,24 @@ export async function POST(req: NextRequest) {
             title,
             notes,
             outcome,
-            anonymous,
             publish,
           });
+          if (res.id) {
+            recordCommonTracesUpload({
+              id: res.id,
+              sessionId: trace.sessionId,
+              title,
+              reviewUrl: res.reviewUrl,
+              publicUrl: res.publicUrl,
+              uploadedAt: new Date().toISOString(),
+            });
+          }
           uploaded.push({
             sessionId: trace.sessionId,
             title,
             id: res.id,
             reviewUrl: res.reviewUrl,
             publicUrl: res.publicUrl,
-            anonymous: res.anonymous,
           });
         } catch (err) {
           errors.push({

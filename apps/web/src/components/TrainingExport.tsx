@@ -488,10 +488,10 @@ export function TrainingExport({ project }: {
   const [preview, setPreview] = useState<{ query: string; result: DryRun } | null>(null);
   const [state, setState] = useState<'idle' | 'pending' | { error: string }>('idle');
   const [ctUploading, setCtUploading] = useState(false);
-  const [ctAnonymous, setCtAnonymous] = useState(false);
   const [ctPublish, setCtPublish] = useState(false);
+  const [ctDeletingId, setCtDeletingId] = useState<string | null>(null);
   const [ctResult, setCtResult] = useState<{
-    uploaded: Array<{ sessionId: string; title: string; reviewUrl: string; publicUrl?: string }>;
+    uploaded: Array<{ id?: string; sessionId: string; title: string; reviewUrl: string; publicUrl?: string }>;
     errors: Array<{ sessionId: string; error: string }>;
   } | null>(null);
   const [ctError, setCtError] = useState<string | null>(null);
@@ -551,7 +551,6 @@ export function TrainingExport({ project }: {
           includeSealedThinking: form.includeSealedThinking,
           customTerms: form.customTerms,
           sessionIds: form.sessionIds,
-          anonymous: ctAnonymous,
           publish: ctPublish,
         }),
       });
@@ -562,6 +561,27 @@ export function TrainingExport({ project }: {
       setCtError(err instanceof Error ? err.message : String(err));
     } finally {
       setCtUploading(false);
+    }
+  };
+
+  const deleteFromCommonTraces = async (id: string) => {
+    setCtDeletingId(id);
+    setCtError(null);
+    try {
+      const res = await fetch('/api/commontraces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      setCtResult((prev) =>
+        prev ? { ...prev, uploaded: prev.uploaded.filter((u) => u.id !== id) } : null,
+      );
+    } catch (err) {
+      setCtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCtDeletingId(null);
     }
   };
 
@@ -600,16 +620,7 @@ export function TrainingExport({ project }: {
               </Link>
             )}
           </div>
-          <div className="flex flex-wrap gap-3">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={ctAnonymous}
-                onChange={(e) => setCtAnonymous(e.target.checked)}
-                className="accent-[var(--color-accent)]"
-              />
-              <span>Anonymous</span>
-            </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -619,6 +630,7 @@ export function TrainingExport({ project }: {
               />
               <span>Publish immediately as CC0 (otherwise private draft)</span>
             </label>
+            <span className="text-[var(--color-muted)]">Always under your account so you can delete anytime</span>
           </div>
           {ctError && <p className="text-[var(--color-error)]">{ctError}</p>}
           {ctResult && (
@@ -627,15 +639,25 @@ export function TrainingExport({ project }: {
                 Uploaded {ctResult.uploaded.length} trace{ctResult.uploaded.length === 1 ? '' : 's'} to commontraces.org
               </div>
               {ctResult.uploaded.slice(0, 5).map((u) => (
-                <div key={u.sessionId} className="truncate">
+                <div key={u.id || u.sessionId} className="flex items-center justify-between gap-2">
                   <a
                     href={u.publicUrl || u.reviewUrl}
                     target="_blank"
                     rel="noreferrer"
-                    className="text-[var(--color-accent)] underline"
+                    className="text-[var(--color-accent)] underline truncate"
                   >
                     {u.title} → {u.publicUrl || u.reviewUrl}
                   </a>
+                  {u.id && (
+                    <button
+                      type="button"
+                      onClick={() => void deleteFromCommonTraces(u.id!)}
+                      disabled={ctDeletingId === u.id}
+                      className="px-1.5 py-0.5 text-xs rounded border border-[var(--color-error)]/60 text-[var(--color-error)] hover:bg-[var(--color-error)]/10 disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      {ctDeletingId === u.id ? 'Deleting…' : 'Delete'}
+                    </button>
+                  )}
                 </div>
               ))}
               {ctResult.errors.length > 0 && (

@@ -56,19 +56,19 @@ export function CommonTracesModal({
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [outcome, setOutcome] = useState<CommonTracesOutcome>('success');
-  const [anonymous, setAnonymous] = useState(false);
   const [publish, setPublish] = useState(false);
 
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deletedMsg, setDeletedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<UploadResponse | null>(null);
 
   useEffect(() => {
     if (!status) return;
     setObfuscatePaths(status.defaultObfuscatePaths);
-    setAnonymous(status.defaultAnonymous);
   }, [status]);
 
   const runPreview = useCallback(async () => {
@@ -120,17 +120,37 @@ export function CommonTracesModal({
           title,
           notes,
           outcome,
-          anonymous,
           publish,
         }),
       });
       const out = await res.json();
       if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      setDeletedMsg(null);
       setResult(out as UploadResponse);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setDeleting(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/commontraces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      setResult(null);
+      setDeletedMsg(`Deleted trace ${id} from commontraces.org.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -306,15 +326,6 @@ export function CommonTracesModal({
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
-              checked={anonymous}
-              onChange={(e) => setAnonymous(e.target.checked)}
-              className="accent-[var(--color-accent)]"
-            />
-            <span>Anonymous</span>
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
               checked={publish}
               onChange={(e) => setPublish(e.target.checked)}
               className="accent-[var(--color-accent)]"
@@ -323,22 +334,44 @@ export function CommonTracesModal({
           </label>
         </div>
 
+        <p className="text-xs text-[var(--color-muted)]">
+          Always uploaded under your commontraces.org account (never anonymous) so you can delete it at any time.
+        </p>
+
         {error && (
           <div className="p-2.5 rounded border border-[var(--color-error)] text-sm text-[var(--color-error)]">
             {error}
           </div>
         )}
 
+        {deletedMsg && (
+          <div className="p-2.5 rounded border border-[var(--color-border)] text-sm text-[var(--color-muted)]">
+            {deletedMsg}
+          </div>
+        )}
+
         {result && result.uploaded.length > 0 && (
-          <div className="p-3 rounded border border-[var(--color-success)] bg-[var(--color-success)]/10 text-sm space-y-1">
-            <div className="font-semibold text-[var(--color-success)]">
-              {result.uploaded[0].publicUrl ? 'Published to CommonTraces!' : 'Private draft saved on CommonTraces!'}
+          <div className="p-3 rounded border border-[var(--color-success)] bg-[var(--color-success)]/10 text-sm space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="font-semibold text-[var(--color-success)]">
+                {result.uploaded[0].publicUrl ? 'Published to CommonTraces!' : 'Private draft saved on CommonTraces!'}
+              </div>
+              {result.uploaded[0].id && (
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(result.uploaded[0].id)}
+                  disabled={deleting}
+                  className="px-2.5 py-1 text-xs rounded border border-[var(--color-error)]/60 text-[var(--color-error)] hover:bg-[var(--color-error)]/10 disabled:opacity-40 cursor-pointer"
+                >
+                  {deleting ? 'Deleting…' : 'Delete from CommonTraces'}
+                </button>
+              )}
             </div>
             <a
               href={result.uploaded[0].publicUrl || result.uploaded[0].reviewUrl}
               target="_blank"
               rel="noreferrer"
-              className="text-[var(--color-accent)] underline break-all"
+              className="text-[var(--color-accent)] underline break-all block"
             >
               {result.uploaded[0].publicUrl || result.uploaded[0].reviewUrl}
             </a>

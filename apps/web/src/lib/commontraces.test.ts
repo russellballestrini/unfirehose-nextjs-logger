@@ -9,6 +9,7 @@ import {
   getCommonTracesStatus,
   startDeviceLogin,
   uploadToCommonTraces,
+  deleteFromCommonTraces,
 } from './commontraces';
 
 const tmpDirs: string[] = [];
@@ -77,11 +78,11 @@ describe('commontraces lib', () => {
     expect(res.url).toBe('https://commontraces.org/device?code=ABCD-1234');
   });
 
-  it('uploads via presigned R2 PUT -> /api/draft -> optional /api/item/:id/publish', async () => {
-    const calls: Array<{ url: string; method?: string }> = [];
+  it('uploads via presigned R2 PUT -> /api/draft -> optional /api/item/:id/publish (never anonymous) and supports delete', async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
-      calls.push({ url, method: init?.method });
+      calls.push({ url, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined });
       if (url.endsWith('/api/upload')) {
         return new Response(
           JSON.stringify({ url: 'https://r2.example/put-here', key: 'uploads/abc.jsonl', headers: { 'Content-Type': 'application/octet-stream' } }),
@@ -95,7 +96,10 @@ describe('commontraces lib', () => {
         return new Response(JSON.stringify({ id: 'trace42', review_url: '/item/trace42' }), { status: 200 });
       }
       if (url.endsWith('/api/item/trace42/publish')) {
-        return new Response(JSON.stringify({ url: '/item/trace42', anonymous: true }), { status: 200 });
+        return new Response(JSON.stringify({ url: '/item/trace42', anonymous: false }), { status: 200 });
+      }
+      if (url.endsWith('/api/item/trace42/delete')) {
+        return new Response(JSON.stringify({ was: 'trace' }), { status: 200 });
       }
       return new Response('not found', { status: 404 });
     }) as unknown as typeof fetch;
@@ -106,7 +110,6 @@ describe('commontraces lib', () => {
       content: '{"role":"user","content":"hi"}\n{"role":"assistant","content":"hello"}\n',
       title: 'Test session',
       outcome: 'success',
-      anonymous: true,
       publish: true,
       fetchImpl: mockFetch,
     });
@@ -114,12 +117,23 @@ describe('commontraces lib', () => {
     expect(out.id).toBe('trace42');
     expect(out.reviewUrl).toBe('https://commontraces.org/item/trace42');
     expect(out.publicUrl).toBe('https://commontraces.org/item/trace42');
-    expect(out.anonymous).toBe(true);
+    // Verify anonymous is NEVER sent in draft or publish payloads
+    expect(calls[2].body).not.toContain('anonymous');
+    expect(calls[3].body).not.toContain('anonymous');
+
+    const del = await deleteFromCommonTraces({
+      site: 'https://commontraces.org',
+      token: 'ct_tok_12345678',
+      id: 'https://commontraces.org/item/trace42',
+      fetchImpl: mockFetch,
+    });
+    expect(del).toEqual({ id: 'trace42', deleted: true, was: 'trace' });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'POST https://commontraces.org/api/upload',
       'PUT https://r2.example/put-here',
       'POST https://commontraces.org/api/draft',
       'POST https://commontraces.org/api/item/trace42/publish',
+      'POST https://commontraces.org/api/item/trace42/delete',
     ]);
   });
 });

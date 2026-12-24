@@ -17,11 +17,20 @@ export const COMMONTRACES_SETTING_KEYS = {
   apiToken: 'commontraces_api_token',
   site: 'commontraces_site',
   accountName: 'commontraces_account_name',
-  defaultAnonymous: 'commontraces_default_anonymous',
   defaultObfuscatePaths: 'commontraces_default_obfuscate_paths',
+  uploads: 'commontraces_uploads',
 } as const;
 
 export type CommonTracesOutcome = 'success' | 'partial' | 'failed' | 'unsure';
+
+export interface CommonTracesUploadRecord {
+  id: string;
+  sessionId: string;
+  title: string;
+  reviewUrl: string;
+  publicUrl?: string;
+  uploadedAt: string;
+}
 
 export interface CommonTracesStatus {
   configured: boolean;
@@ -29,8 +38,8 @@ export interface CommonTracesStatus {
   site: string;
   accountName: string | null;
   maskedToken: string | null;
-  defaultAnonymous: boolean;
   defaultObfuscatePaths: boolean;
+  uploads: CommonTracesUploadRecord[];
 }
 
 export interface CommonTracesCredentials {
@@ -66,7 +75,44 @@ export interface CommonTracesUploadResult {
   id: string;
   reviewUrl: string;
   publicUrl?: string;
-  anonymous?: boolean;
+}
+
+export interface CommonTracesDeleteResult {
+  id: string;
+  deleted: boolean;
+  was?: string;
+}
+
+const MAX_UPLOAD_HISTORY = 200;
+
+export function listCommonTracesUploads(
+  settings: Record<string, string> = getAllSettings(),
+): CommonTracesUploadRecord[] {
+  const raw = settings[COMMONTRACES_SETTING_KEYS.uploads];
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r): r is CommonTracesUploadRecord =>
+        Boolean(r && typeof r === 'object' && typeof r.id === 'string' && typeof r.reviewUrl === 'string'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function recordCommonTracesUpload(record: CommonTracesUploadRecord): CommonTracesUploadRecord[] {
+  const existing = listCommonTracesUploads().filter((r) => r.id !== record.id);
+  const next = [record, ...existing].slice(0, MAX_UPLOAD_HISTORY);
+  setSetting(COMMONTRACES_SETTING_KEYS.uploads, JSON.stringify(next));
+  return next;
+}
+
+export function removeCommonTracesUpload(id: string): CommonTracesUploadRecord[] {
+  const next = listCommonTracesUploads().filter((r) => r.id !== id);
+  setSetting(COMMONTRACES_SETTING_KEYS.uploads, JSON.stringify(next));
+  return next;
 }
 
 function maskToken(token: string): string {
@@ -175,8 +221,8 @@ export function getCommonTracesStatus(
     site,
     accountName: creds?.accountName ?? null,
     maskedToken: creds ? maskToken(creds.token) : null,
-    defaultAnonymous: settings[COMMONTRACES_SETTING_KEYS.defaultAnonymous] === 'true',
     defaultObfuscatePaths: settings[COMMONTRACES_SETTING_KEYS.defaultObfuscatePaths] !== 'false',
+    uploads: listCommonTracesUploads(settings),
   };
 }
 
@@ -184,7 +230,6 @@ export function saveCommonTracesSettings(opts: {
   apiToken?: string;
   site?: string;
   accountName?: string;
-  defaultAnonymous?: boolean;
   defaultObfuscatePaths?: boolean;
 }): CommonTracesStatus {
   if (opts.site !== undefined) {
@@ -199,9 +244,6 @@ export function saveCommonTracesSettings(opts: {
   }
   if (opts.accountName !== undefined) {
     setSetting(COMMONTRACES_SETTING_KEYS.accountName, opts.accountName.trim());
-  }
-  if (opts.defaultAnonymous !== undefined) {
-    setSetting(COMMONTRACES_SETTING_KEYS.defaultAnonymous, String(opts.defaultAnonymous));
   }
   if (opts.defaultObfuscatePaths !== undefined) {
     setSetting(COMMONTRACES_SETTING_KEYS.defaultObfuscatePaths, String(opts.defaultObfuscatePaths));
@@ -356,8 +398,9 @@ export function prepareCommonTraces(
 }
 
 /**
- * Upload one sanitized trace to commontraces.org as a private draft (default)
- * and optionally publish it under CC0 if `publish: true`.
+ * Upload one sanitized trace to commontraces.org tied to the user's account
+ * (never anonymous, so the user always retains the ability to delete it).
+ * Saves as a private draft by default, or publishes under CC0 if `publish: true`.
  */
 export async function uploadToCommonTraces(opts: {
   site: string;
@@ -366,7 +409,6 @@ export async function uploadToCommonTraces(opts: {
   title: string;
   notes?: string;
   outcome?: CommonTracesOutcome;
-  anonymous?: boolean;
   publish?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<CommonTracesUploadResult> {
@@ -409,14 +451,13 @@ export async function uploadToCommonTraces(opts: {
     throw new Error(String(askRes.data.error || `Upload init failed (HTTP ${askRes.status})`));
   }
 
-  // Step 2: Create private draft on commontraces.org
+  // Step 2: Create private draft on commontraces.org (always account-owned, never anonymous)
   const draftBody: Record<string, unknown> = {
     title: opts.title.trim() || 'Untitled session trace',
     notes: (opts.notes ?? '').trim(),
     outcome: opts.outcome ?? 'unsure',
     kind: 'trace',
   };
-  if (opts.anonymous) draftBody.anonymous = true;
   if (uploadKey) draftBody.key = uploadKey;
   else draftBody.content = opts.content;
 
@@ -429,17 +470,15 @@ export async function uploadToCommonTraces(opts: {
   const reviewUrl = rawReview.startsWith('http') ? rawReview : `${site}${rawReview}`;
 
   if (!opts.publish || !id) {
-    return { id, reviewUrl, anonymous: Boolean(opts.anonymous) };
+    return { id, reviewUrl };
   }
 
-  // Step 3 (optional): Publish draft publicly under CC0
-  const pubBody: Record<string, unknown> = { confirm: 'public' };
-  if (opts.anonymous) pubBody.anonymous = true;
+  // Step 3 (optional): Publish draft publicly under CC0 (still tied to user's account so it can be deleted)
   const pubRes = await callCommonTracesJson(
     site,
     'POST',
     `/api/item/${encodeURIComponent(id)}/publish`,
-    pubBody,
+    { confirm: 'public' },
     opts.token,
     fetchImpl,
   );
@@ -452,6 +491,36 @@ export async function uploadToCommonTraces(opts: {
     id,
     reviewUrl,
     publicUrl,
-    anonymous: Boolean(pubRes.data.anonymous ?? opts.anonymous),
+  };
+}
+
+/** Delete an account-owned draft or published trace from commontraces.org. */
+export async function deleteFromCommonTraces(opts: {
+  site: string;
+  token: string;
+  id: string;
+  fetchImpl?: typeof fetch;
+}): Promise<CommonTracesDeleteResult> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const site = normalizeCommonTracesSite(opts.site);
+  const cleanId = opts.id.trim().replace(/^.*\/item\//, '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!cleanId) {
+    throw new Error('Valid trace ID is required');
+  }
+  const res = await callCommonTracesJson(
+    site,
+    'POST',
+    `/api/item/${encodeURIComponent(cleanId)}/delete`,
+    {},
+    opts.token,
+    fetchImpl,
+  );
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(String(res.data.error || `Delete failed (HTTP ${res.status})`));
+  }
+  return {
+    id: cleanId,
+    deleted: true,
+    was: typeof res.data.was === 'string' ? res.data.was : undefined,
   };
 }

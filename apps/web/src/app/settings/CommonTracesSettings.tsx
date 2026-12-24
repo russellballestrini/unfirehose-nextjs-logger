@@ -20,17 +20,16 @@ export function CommonTracesSettings() {
   const { data: status, mutate } = useSWR<CommonTracesStatus>('/api/commontraces', fetcher);
   const [site, setSite] = useState('https://commontraces.org');
   const [tokenInput, setTokenInput] = useState('');
-  const [defaultAnonymous, setDefaultAnonymous] = useState(false);
   const [defaultObfuscatePaths, setDefaultObfuscatePaths] = useState(true);
   const [deviceFlow, setDeviceFlow] = useState<DeviceLoginStart | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     if (!status) return;
     setSite(status.site);
-    setDefaultAnonymous(status.defaultAnonymous);
     setDefaultObfuscatePaths(status.defaultObfuscatePaths);
   }, [status]);
 
@@ -104,7 +103,6 @@ export function CommonTracesSettings() {
           action: 'save-settings',
           site,
           apiToken: tokenInput.trim() || undefined,
-          defaultAnonymous,
           defaultObfuscatePaths,
         }),
       });
@@ -138,6 +136,26 @@ export function CommonTracesSettings() {
       setMsg({ text: err instanceof Error ? err.message : String(err), tone: 'error' });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleDeleteTrace = async (id: string) => {
+    setDeletingId(id);
+    setMsg(null);
+    try {
+      const res = await fetch('/api/commontraces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      setMsg({ text: `Deleted trace ${id} from commontraces.org`, tone: 'info' });
+      await mutate();
+    } catch (err) {
+      setMsg({ text: err instanceof Error ? err.message : String(err), tone: 'error' });
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -261,7 +279,7 @@ export function CommonTracesSettings() {
         </label>
       </div>
 
-      <div className="flex flex-wrap gap-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-4 text-sm">
         <label className="flex items-center gap-2 cursor-pointer">
           <input
             type="checkbox"
@@ -271,15 +289,9 @@ export function CommonTracesSettings() {
           />
           <span>Obfuscate filesystem paths by default</span>
         </label>
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={defaultAnonymous}
-            onChange={(e) => setDefaultAnonymous(e.target.checked)}
-            className="accent-[var(--color-accent)]"
-          />
-          <span>Upload anonymously by default</span>
-        </label>
+        <span className="text-xs text-[var(--color-muted)]">
+          Uploads are always tied to your account (never anonymous) so you can always delete them.
+        </span>
       </div>
 
       {msg && (
@@ -296,6 +308,42 @@ export function CommonTracesSettings() {
           Save CommonTraces Settings
         </button>
       </div>
+
+      {status?.uploads && status.uploads.length > 0 && (
+        <div className="border-t border-[var(--color-border)] pt-3 space-y-2">
+          <div className="text-xs font-bold uppercase tracking-wide text-[var(--color-muted)]">
+            Your Uploaded Traces ({status.uploads.length})
+          </div>
+          <div className="space-y-1.5 max-h-56 overflow-y-auto">
+            {status.uploads.map((u) => (
+              <div
+                key={u.id}
+                className="flex items-center justify-between gap-2 p-2 rounded border border-[var(--color-border)] bg-[var(--color-background)] text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium truncate">{u.title}</div>
+                  <a
+                    href={u.publicUrl || u.reviewUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[var(--color-accent)] underline truncate block"
+                  >
+                    {u.publicUrl || u.reviewUrl}
+                  </a>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteTrace(u.id)}
+                  disabled={deletingId === u.id}
+                  className="px-2.5 py-1 text-xs rounded border border-[var(--color-error)]/60 text-[var(--color-error)] hover:bg-[var(--color-error)]/10 disabled:opacity-40 cursor-pointer shrink-0"
+                >
+                  {deletingId === u.id ? 'Deleting…' : 'Delete'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
   );
 }
