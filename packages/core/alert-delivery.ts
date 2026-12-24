@@ -315,7 +315,7 @@ function isBlockedMetadataHost(hostname: string): boolean {
   if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
   if (h === 'fd00:ec2::254') return true;
-  if (/^::ffff:(?:169\.254\.\d{1,3}\.\d{1,3}|a9fe:[0-9a-f]{1,4})$/.test(h)) return true;
+  if (/^(?:(?:0{1,4}:){5}|::)ffff:(?:169\.254\.\d{1,3}\.\d{1,3}|a9fe:[0-9a-f]{1,4}|100\.100\.100\.200|6464:64c8)$/.test(h)) return true;
   return false;
 }
 

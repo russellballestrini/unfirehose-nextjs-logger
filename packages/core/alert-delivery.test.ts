@@ -153,6 +153,8 @@ describe('validation', () => {
       'http://[febf::1]/hook',
       'http://[fd00:ec2::254]/latest/meta-data/',
       'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[::ffff:100.100.100.200]/latest/meta-data/',
+      'http://[0:0:0:0:0:ffff:100.100.100.200]/latest/meta-data/',
       'http://metadata.google.internal/computeMetadata/v1/',
     ]) {
       expect(validateUrl(blocked), blocked).toMatch(/metadata|link-local/i);

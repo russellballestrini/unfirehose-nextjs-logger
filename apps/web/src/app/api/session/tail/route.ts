@@ -1,8 +1,8 @@
 import { NextRequest } from 'next/server';
 import { execFile } from 'child_process';
 import { createReadStream } from 'fs';
-import { stat } from 'fs/promises';
 import { createInterface } from 'readline';
+import { resolveSafeLocalSessionPath } from '@/lib/safe-fs';
 import {
   extractText,
   extractTools,
@@ -146,9 +146,9 @@ function tailRemote(host: string, filePath: string, lines: number): Promise<stri
 async function snapshot(host: string | undefined, filePath: string, lines: number): Promise<string> {
   const isLocal = !host || host === 'localhost';
   if (isLocal) {
-    const s = await stat(filePath).catch(() => null);
-    if (!s?.isFile()) return '';
-    return tailLocal(filePath, lines);
+    const safePath = await resolveSafeLocalSessionPath(filePath, isSessionPath);
+    if (!safePath) return '';
+    return tailLocal(safePath, lines);
   }
   return tailRemote(host, filePath, lines);
 }

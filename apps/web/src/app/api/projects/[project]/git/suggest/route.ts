@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { readFile } from 'fs/promises';
 import { getAllSettings } from '@unturf/unfirehose/db/ingest';
 import { repoPathForProject } from '@unturf/unfirehose/db/repo-path';
 import { gitExec } from '@unturf/unfirehose/git-exec';
 import { resolveProvider, type LlmProvider } from '@/lib/llm-provider';
+import { readUntrackedPreview, MAX_UNTRACKED_PREVIEW_BYTES } from '@/lib/safe-fs';
 
 
 const SYSTEM_PROMPT = `You are a commit message generator. Given a git diff, write a concise, professional commit message.
@@ -129,10 +129,9 @@ export async function POST(
       .filter(l => l.startsWith('??'))
       .map(l => l.slice(3));
     for (const f of untrackedFiles.slice(0, 5)) {
-      try {
-        const raw = await readFile(repoPath + '/' + f, 'utf-8').catch(() => '(binary or unreadable)');
-        diff += `\n--- /dev/null\n+++ b/${f}\n${raw.slice(0, 2000).split('\n').map((l: string) => '+' + l).join('\n')}\n`;
-      } catch {}
+      const raw = await readUntrackedPreview(repoPath, f, MAX_UNTRACKED_PREVIEW_BYTES);
+      if (raw === null) continue;
+      diff += `\n--- /dev/null\n+++ b/${f}\n${raw.slice(0, 2000).split('\n').map((l: string) => '+' + l).join('\n')}\n`;
     }
 
     if (!diff.trim() && !statusRaw.trim()) {
