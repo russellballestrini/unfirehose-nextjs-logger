@@ -212,7 +212,7 @@ describe('SessionViewerPage', () => {
     expect(container.textContent).toContain('0 entries');
   });
 
-  it('loads additional pages when hasMore is true via Load next 500 and Load all', async () => {
+  it('automatically loads all remaining pages when hasMore is true without requiring a click', async () => {
     swrMap = {
       '/api/sessions/sess-big?': {
         data: {
@@ -246,25 +246,12 @@ describe('SessionViewerPage', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     try {
-      const { container, getByText, getAllByText, getAllByTestId, queryByText } = await renderPage('demo', 'sess-big');
-      expect(getAllByTestId('msg-block')).toHaveLength(1);
-      expect(container.textContent).toContain('1+ entries');
-
-      await act(async () => {
-        fireEvent.click(getByText('Load next 500'));
-      });
-      expect(getAllByTestId('msg-block')).toHaveLength(2);
-      expect(fetchMock.mock.calls[0][0]).toContain('offset=1&limit=500');
-
-      await act(async () => {
-        // Rapid duplicate clicks before re-render must only trigger one fetch.
-        fireEvent.click(getAllByText('Load all')[0]);
-        fireEvent.click(getAllByText('Load all')[0]);
-      });
+      const { container, getAllByTestId } = await renderPage('demo', 'sess-big');
       expect(getAllByTestId('msg-block')).toHaveLength(3);
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][0]).toContain('offset=1&limit=20000');
       expect(fetchMock.mock.calls[1][0]).toContain('offset=2&limit=20000');
-      expect(queryByText('Load next 500')).toBeNull();
+      expect(container.textContent).toContain('3 entries');
     } finally {
       globalThis.fetch = origFetch;
     }

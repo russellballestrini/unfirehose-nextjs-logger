@@ -152,7 +152,6 @@ function SessionHeader({
   loading,
   hasMore,
   loadingMore,
-  onLoadAll,
   reasoningStats,
   chainData,
   showThinking,
@@ -176,7 +175,6 @@ function SessionHeader({
   loading: boolean;
   hasMore: boolean;
   loadingMore: boolean;
-  onLoadAll: () => void;
   reasoningStats: { total: number; sealed: number };
   chainData?: ChainData;
   showThinking: boolean;
@@ -224,17 +222,8 @@ function SessionHeader({
       <div className="flex items-center gap-4 mt-2 flex-wrap">
         <span className="text-base text-[var(--color-muted)]">
           {entryCount}{hasMore ? '+' : ''} entries
-          {loading && ' (loading…)'}
+          {loading ? ' (loading…)' : loadingMore ? ' (loading rest…)' : ''}
         </span>
-        {!loading && hasMore && (
-          <button
-            onClick={onLoadAll}
-            disabled={loadingMore}
-            className="px-2 py-0.5 text-xs font-medium rounded bg-[var(--color-accent)] text-white hover:opacity-90 disabled:opacity-50"
-          >
-            {loadingMore ? 'Loading…' : 'Load all'}
-          </button>
-        )}
         <ReasoningBadge count={reasoningCount} sealed={reasoningStats.sealed} />
         {chainData && (
           <ChainBadge
@@ -337,10 +326,7 @@ function SessionMessageList({
   entries,
   filteredEntries,
   loading,
-  hasMore,
   loadingMore,
-  onLoadMore,
-  onLoadAll,
   showThinking,
   showTools,
   prettyShell,
@@ -351,10 +337,7 @@ function SessionMessageList({
   entries: ViewerEntry[];
   filteredEntries: ViewerEntry[];
   loading: boolean;
-  hasMore: boolean;
   loadingMore: boolean;
-  onLoadMore: () => void;
-  onLoadAll: () => void;
   showThinking: boolean;
   showTools: boolean;
   prettyShell: boolean;
@@ -387,30 +370,9 @@ function SessionMessageList({
           link={{ href: `/projects/${project}`, label: 'Back to our project' }}
         />
       ))}
-      {!loading && hasMore && (
-        <div className="flex items-center justify-center gap-3 py-4 border-t border-[var(--color-border)]">
-          <span className="text-sm text-[var(--color-muted)]">
-            Showing {entries.length} messages (more available)
-          </span>
-          <button
-            onClick={onLoadMore}
-            disabled={loadingMore}
-            className="px-3 py-1.5 text-sm font-medium rounded border border-[var(--color-border)] bg-[var(--color-surface)] hover:border-[var(--color-accent)] disabled:opacity-50"
-          >
-            {loadingMore ? 'Loading…' : 'Load next 500'}
-          </button>
-          <button
-            onClick={onLoadAll}
-            disabled={loadingMore}
-            className="px-3 py-1.5 text-sm font-medium rounded bg-[var(--color-accent)] text-white hover:opacity-90 disabled:opacity-50"
-          >
-            {loadingMore ? 'Loading…' : 'Load all'}
-          </button>
-        </div>
-      )}
-      {loading && (
+      {(loading || loadingMore) && (
         <div className="text-center py-4 text-[var(--color-muted)] text-base">
-          Loading session data…
+          {loading ? 'Loading session data…' : `Loading remaining entries (${entries.length} loaded)…`}
         </div>
       )}
     </div>
@@ -456,7 +418,6 @@ export default function SessionViewerPage({
   );
   const [extraPages, setExtraPages] = useState<{ key: string; entries: ViewerEntry[]; hasMore: boolean } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const loadingMoreRef = useRef(false);
   const pageKey = `${project}/${sessionId}`;
   const activeExtra = extraPages?.key === pageKey ? extraPages : null;
 
@@ -466,36 +427,35 @@ export default function SessionViewerPage({
   );
   const hasMore = activeExtra ? activeExtra.hasMore : Boolean(sessionData?.hasMore);
 
-  const loadPages = useCallback(async (all: boolean) => {
-    // Synchronous ref lock prevents rapid clicks before React re-renders from
-    // spawning overlapping fetch loops that race on offset.
-    if (loadingMoreRef.current) return;
-    loadingMoreRef.current = true;
+  // Automatically fetch any remaining pages after the fast initial 500-entry
+  // paint so full transcripts load without forcing a click.
+  const baseCount = sessionData?.entries?.length ?? 0;
+  const initialHasMore = Boolean(sessionData?.hasMore);
+  useEffect(() => {
+    if (!initialHasMore || baseCount === 0) return;
+    let cancelled = false;
     setLoadingMore(true);
-    try {
-      const baseLen = sessionData?.entries?.length ?? 0;
-      const acc: ViewerEntry[] = activeExtra ? [...activeExtra.entries] : [];
-      let more = true;
-      // Use the API's max page size (20,000) for "Load all" so large sessions
-      // on slow disks are read in a single pass instead of re-scanning from
-      // byte 0 every 2,000 entries.
-      const chunk = all ? 20_000 : 500;
-      while (more) {
-        const offset = baseLen + acc.length;
-        const page = await fetcher(
-          `/api/sessions/${sessionId}?project=${project}&types=user,assistant,system,tool&offset=${offset}&limit=${chunk}`,
-        ) as { entries?: ViewerEntry[]; hasMore?: boolean };
-        const next = page?.entries ?? [];
-        if (next.length > 0) acc.push(...next);
-        more = Boolean(page?.hasMore) && next.length > 0;
-        setExtraPages({ key: pageKey, entries: [...acc], hasMore: more });
-        if (!all) break;
+    (async () => {
+      try {
+        const acc: ViewerEntry[] = [];
+        let more = true;
+        while (more && !cancelled) {
+          const offset = baseCount + acc.length;
+          const page = await fetcher(
+            `/api/sessions/${sessionId}?project=${project}&types=user,assistant,system,tool&offset=${offset}&limit=20000`,
+          ) as { entries?: ViewerEntry[]; hasMore?: boolean };
+          if (cancelled) return;
+          const next = page?.entries ?? [];
+          if (next.length > 0) acc.push(...next);
+          more = Boolean(page?.hasMore) && next.length > 0;
+          setExtraPages({ key: pageKey, entries: [...acc], hasMore: more });
+        }
+      } finally {
+        if (!cancelled) setLoadingMore(false);
       }
-    } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
-    }
-  }, [sessionData?.entries?.length, activeExtra, sessionId, project, pageKey]);
+    })();
+    return () => { cancelled = true; };
+  }, [initialHasMore, baseCount, sessionId, project, pageKey]);
 
   // Provenance: recomputed from the file on every refresh (live=1), so
   // the badge is the journal AS IT IS, not as ingest last saw it.
@@ -559,7 +519,6 @@ export default function SessionViewerPage({
         loading={loading}
         hasMore={hasMore}
         loadingMore={loadingMore}
-        onLoadAll={() => { void loadPages(true); }}
         reasoningStats={reasoningStats}
         chainData={chainData}
         showThinking={showThinking}
@@ -580,10 +539,7 @@ export default function SessionViewerPage({
         entries={entries}
         filteredEntries={filteredEntries}
         loading={loading}
-        hasMore={hasMore}
         loadingMore={loadingMore}
-        onLoadMore={() => { void loadPages(false); }}
-        onLoadAll={() => { void loadPages(true); }}
         showThinking={showThinking}
         showTools={showTools}
         prettyShell={prettyShell}
