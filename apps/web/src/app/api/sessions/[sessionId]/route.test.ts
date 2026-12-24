@@ -104,6 +104,7 @@ describe('GET /api/sessions/:sessionId', () => {
     )).json();
     expect(neg.limit).toBe(1);
     expect(neg.entries).toHaveLength(1);
+    expect(neg.hasMore).toBe(true);
 
     const nan = await (await GET(
       req('/api/sessions/abc?project=proj&limit=notanumber'),
@@ -111,5 +112,6 @@ describe('GET /api/sessions/:sessionId', () => {
     )).json();
     expect(nan.limit).toBe(500);
     expect(nan.entries).toHaveLength(2);
+    expect(nan.hasMore).toBe(false);
   });
 });

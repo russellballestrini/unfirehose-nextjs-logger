@@ -307,6 +307,10 @@ function SessionMessageList({
   entries,
   filteredEntries,
   loading,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+  onLoadAll,
   showThinking,
   showTools,
   prettyShell,
@@ -317,6 +321,10 @@ function SessionMessageList({
   entries: ViewerEntry[];
   filteredEntries: ViewerEntry[];
   loading: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
+  onLoadAll: () => void;
   showThinking: boolean;
   showTools: boolean;
   prettyShell: boolean;
@@ -349,6 +357,27 @@ function SessionMessageList({
           link={{ href: `/projects/${project}`, label: 'Back to our project' }}
         />
       ))}
+      {!loading && hasMore && (
+        <div className="flex items-center justify-center gap-3 py-4 border-t border-[var(--color-border)]">
+          <span className="text-sm text-[var(--color-muted)]">
+            Showing {entries.length} messages (more available)
+          </span>
+          <button
+            onClick={onLoadMore}
+            disabled={loadingMore}
+            className="px-3 py-1.5 text-sm font-medium rounded border border-[var(--color-border)] bg-[var(--color-surface)] hover:border-[var(--color-accent)] disabled:opacity-50"
+          >
+            {loadingMore ? 'Loading…' : 'Load next 500'}
+          </button>
+          <button
+            onClick={onLoadAll}
+            disabled={loadingMore}
+            className="px-3 py-1.5 text-sm font-medium rounded bg-[var(--color-accent)] text-white hover:opacity-90 disabled:opacity-50"
+          >
+            {loadingMore ? 'Loading…' : 'Load all'}
+          </button>
+        </div>
+      )}
       {loading && (
         <div className="text-center py-4 text-[var(--color-muted)] text-base">
           Loading session data…
@@ -391,11 +420,44 @@ export default function SessionViewerPage({
   // `project` from Next.js params is the raw URL-encoded segment (e.g. "agnt%3Achat") —
   // it must NOT be encoded again, or special chars (e.g. ":") double-encode and the server
   // resolves the wrong harness path.
-  const { data: sessionData, isLoading: loading } = useSWR<{ entries: ViewerEntry[]; count: number }>(
+  const { data: sessionData, isLoading: loading } = useSWR<{ entries: ViewerEntry[]; count: number; hasMore?: boolean }>(
     `/api/sessions/${sessionId}?project=${project}&types=user,assistant,system,tool`,
     fetcher,
   );
-  const entries: ViewerEntry[] = useMemo(() => sessionData?.entries ?? [], [sessionData?.entries]);
+  const [extraPages, setExtraPages] = useState<{ key: string; entries: ViewerEntry[]; hasMore: boolean } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pageKey = `${project}/${sessionId}`;
+  const activeExtra = extraPages?.key === pageKey ? extraPages : null;
+
+  const entries: ViewerEntry[] = useMemo(
+    () => (activeExtra ? [...(sessionData?.entries ?? []), ...activeExtra.entries] : (sessionData?.entries ?? [])),
+    [sessionData?.entries, activeExtra],
+  );
+  const hasMore = activeExtra ? activeExtra.hasMore : Boolean(sessionData?.hasMore);
+
+  const loadPages = useCallback(async (all: boolean) => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const baseLen = sessionData?.entries?.length ?? 0;
+      const acc: ViewerEntry[] = activeExtra ? [...activeExtra.entries] : [];
+      let more = true;
+      const chunk = all ? 2000 : 500;
+      while (more) {
+        const offset = baseLen + acc.length;
+        const page = await fetcher(
+          `/api/sessions/${sessionId}?project=${project}&types=user,assistant,system,tool&offset=${offset}&limit=${chunk}`,
+        ) as { entries?: ViewerEntry[]; hasMore?: boolean };
+        const next = page?.entries ?? [];
+        if (next.length > 0) acc.push(...next);
+        more = Boolean(page?.hasMore) && next.length > 0;
+        setExtraPages({ key: pageKey, entries: [...acc], hasMore: more });
+        if (!all) break;
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, sessionData?.entries?.length, activeExtra, sessionId, project, pageKey]);
 
   // Provenance: recomputed from the file on every refresh (live=1), so
   // the badge is the journal AS IT IS, not as ingest last saw it.
@@ -477,6 +539,10 @@ export default function SessionViewerPage({
         entries={entries}
         filteredEntries={filteredEntries}
         loading={loading}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        onLoadMore={() => { void loadPages(false); }}
+        onLoadAll={() => { void loadPages(true); }}
         showThinking={showThinking}
         showTools={showTools}
         prettyShell={prettyShell}

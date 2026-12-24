@@ -26,7 +26,7 @@ export async function GET(
   const typesParam = sp.get('types');
   const isStream = sp.get('stream') === 'true';
   const offset = clampInt(sp.get('offset'), 0, 0, 1_000_000);
-  const limit = clampInt(sp.get('limit'), 500, 1, 5000);
+  const limit = clampInt(sp.get('limit'), 500, 1, 20_000);
 
   const projectErr = sessionProjectError(project, 'project query param required');
   if (projectErr) return NextResponse.json({ error: projectErr }, { status: 400 });
@@ -72,7 +72,7 @@ export async function GET(
     }
   }
 
-  async function* normalized(): AsyncGenerator<any> {
+  async function* normalized(maxItems: number): AsyncGenerator<any> {
     // Raw lines — no type filter at reader level (the filter must run after normalize).
     let matched = 0;
     let emitted = 0;
@@ -82,13 +82,13 @@ export async function GET(
       if (matched <= offset) continue;
       yield msg;
       emitted++;
-      if (emitted >= limit) break;
+      if (emitted >= maxItems) break;
     }
   }
 
   if (isStream) {
     const encoder = new TextEncoder();
-    const gen = normalized();
+    const gen = normalized(limit);
     const readable = new ReadableStream({
       async pull(controller) {
         const { done, value } = await gen.next();
@@ -111,7 +111,11 @@ export async function GET(
     });
   }
 
+  // Peek one extra item so the viewer knows whether more messages follow
+  // without scanning the rest of a huge transcript.
   const entries: any[] = [];
-  for await (const msg of normalized()) entries.push(msg);
-  return NextResponse.json({ entries, count: entries.length, offset, limit });
+  for await (const msg of normalized(limit + 1)) entries.push(msg);
+  const hasMore = entries.length > limit;
+  if (hasMore) entries.pop();
+  return NextResponse.json({ entries, count: entries.length, offset, limit, hasMore });
 }

@@ -211,4 +211,58 @@ describe('SessionViewerPage', () => {
     fireEvent.click(getByText('Show every entry'));
     expect(container.textContent).toContain('0 entries');
   });
+
+  it('loads additional pages when hasMore is true via Load next 500 and Load all', async () => {
+    swrMap = {
+      '/api/sessions/sess-big?': {
+        data: {
+          count: 1,
+          hasMore: true,
+          entries: [
+            { uuid: 'u1', role: 'user', content: [{ type: 'text', text: 'first page' }] },
+          ],
+        },
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          count: 1,
+          hasMore: true,
+          entries: [{ uuid: 'u2', role: 'assistant', content: [{ type: 'text', text: 'second page' }] }],
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          count: 1,
+          hasMore: false,
+          entries: [{ uuid: 'u3', role: 'user', content: [{ type: 'text', text: 'final page' }] }],
+        }),
+      });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      const { getByText, getAllByTestId, queryByText } = await renderPage('demo', 'sess-big');
+      expect(getAllByTestId('msg-block')).toHaveLength(1);
+
+      await act(async () => {
+        fireEvent.click(getByText('Load next 500'));
+      });
+      expect(getAllByTestId('msg-block')).toHaveLength(2);
+      expect(fetchMock.mock.calls[0][0]).toContain('offset=1&limit=500');
+
+      await act(async () => {
+        fireEvent.click(getByText('Load all'));
+      });
+      expect(getAllByTestId('msg-block')).toHaveLength(3);
+      expect(fetchMock.mock.calls[1][0]).toContain('offset=2&limit=2000');
+      expect(queryByText('Load next 500')).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
