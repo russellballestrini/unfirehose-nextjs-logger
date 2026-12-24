@@ -1,16 +1,18 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import Database from 'better-sqlite3';
 import { decodeProjectName } from '@unturf/unfirehose/claude-paths';
 import { isSafePathSegment } from '@/lib/sql-filters';
 
-export type MemoryScope = 'claude' | 'house';
+export type MemoryScope = 'claude' | 'uncloseai' | 'codex' | 'gemini' | 'house';
 
 export interface MemoryFile {
   file: string;
   content: string;
   bytes: number;
   updatedAt: string;
+  readOnly?: boolean;
 }
 
 export interface MemoryCollectionSummary {
@@ -27,6 +29,9 @@ export interface MemoryCollectionSummary {
 
 export interface MemoryRoots {
   claudeProjectsDir?: string;
+  uncloseaiMemoryDir?: string;
+  codexDbPath?: string;
+  geminiDir?: string;
   houseDir?: string;
 }
 
@@ -36,10 +41,19 @@ export function isSafeMemoryFile(name: string): boolean {
   return SAFE_MD_FILE.test(name) && !name.includes('..');
 }
 
-export function resolveMemoryRoots(opts?: MemoryRoots): { claudeProjectsDir: string; houseDir: string } {
+export function resolveMemoryRoots(opts?: MemoryRoots): {
+  claudeProjectsDir: string;
+  uncloseaiMemoryDir: string;
+  codexDbPath: string;
+  geminiDir: string;
+  houseDir: string;
+} {
   const home = os.homedir();
   return {
     claudeProjectsDir: opts?.claudeProjectsDir ?? path.join(home, '.claude', 'projects'),
+    uncloseaiMemoryDir: opts?.uncloseaiMemoryDir ?? path.join(home, '.uncloseai', 'memory'),
+    codexDbPath: opts?.codexDbPath ?? path.join(home, '.codex', 'memories_1.sqlite'),
+    geminiDir: opts?.geminiDir ?? path.join(home, '.gemini'),
     houseDir: opts?.houseDir ?? path.join(home, '.unfirehose', 'memories'),
   };
 }
@@ -109,12 +123,142 @@ function isBackedUpInHouse(srcDir: string, houseDir: string, entries: { file: st
   return true;
 }
 
+function renderUncloseaiMemoryMarkdown(slug: string, rawJsonl: string): { markdown: string; count: number } {
+  const lines = rawJsonl.split('\n').map((l) => l.trim()).filter(Boolean);
+  const parts: string[] = [`# uncloseai-cli Memories: ${slug}`, ''];
+  let count = 0;
+  for (const line of lines) {
+    try {
+      const row = JSON.parse(line) as {
+        timestamp?: string;
+        task?: string;
+        result_summary?: string;
+        keywords?: string[];
+      };
+      count++;
+      const ts = row.timestamp ? ` (${row.timestamp})` : '';
+      parts.push(`## ${row.task || `Entry ${count}`}${ts}`, '');
+      if (row.result_summary) parts.push(row.result_summary, '');
+      if (Array.isArray(row.keywords) && row.keywords.length) {
+        parts.push(`*Keywords:* ${row.keywords.join(', ')}`, '');
+      }
+    } catch { /* skip malformed line */ }
+  }
+  return { markdown: parts.join('\n'), count };
+}
+
+interface CodexMemoryRow {
+  thread_id: string;
+  source_updated_at: number;
+  raw_memory: string;
+  rollout_summary: string;
+  rollout_slug: string | null;
+}
+
+function readCodexRows(dbPath: string): CodexMemoryRow[] {
+  if (!fs.existsSync(dbPath)) return [];
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const rows = db.prepare(
+      'SELECT thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug FROM stage1_outputs ORDER BY source_updated_at DESC LIMIT 200',
+    ).all() as CodexMemoryRow[];
+    return rows;
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+const EPHEMERAL_UNCLOSE_MEM_RE = /^(?:selfplay-repo-|agent_worker_|tmp-|pytest-)/i;
+
+function listUncloseaiCollections(uncloseaiMemoryDir: string, houseDir: string): MemoryCollectionSummary[] {
+  const out: MemoryCollectionSummary[] = [];
+  let dirs: string[];
+  try {
+    dirs = fs.readdirSync(uncloseaiMemoryDir);
+  } catch {
+    return out;
+  }
+  for (const slug of dirs) {
+    if (!isSafePathSegment(slug) || EPHEMERAL_UNCLOSE_MEM_RE.test(slug)) continue;
+    const filePath = assertInside(uncloseaiMemoryDir, path.join(uncloseaiMemoryDir, slug, 'memory.jsonl'));
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(filePath);
+      if (!st.isFile() || st.size === 0) continue;
+    } catch {
+      continue;
+    }
+    const label = slug.replace(/-[0-9a-f]{6}$/i, '') || slug;
+    const houseName = defaultHouseName(undefined, `uncloseai-${label}`);
+    const backedUp = fs.existsSync(path.join(houseDir, houseName, 'MEMORY.md'));
+    out.push({
+      scope: 'uncloseai',
+      name: slug,
+      label,
+      originalPath: filePath,
+      fileCount: 1,
+      totalBytes: st.size,
+      updatedAt: new Date(st.mtimeMs).toISOString(),
+      houseName,
+      backedUp,
+    });
+  }
+  return out.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 200);
+}
+
+function listCodexCollections(codexDbPath: string, houseDir: string): MemoryCollectionSummary[] {
+  const rows = readCodexRows(codexDbPath);
+  if (rows.length === 0) return [];
+  const totalBytes = rows.reduce((s, r) => s + (r.raw_memory?.length ?? 0) + (r.rollout_summary?.length ?? 0), 0);
+  const maxTs = Math.max(...rows.map((r) => r.source_updated_at || 0));
+  const updatedAt = maxTs > 0 ? new Date(maxTs * 1000).toISOString() : null;
+  const backedUp = fs.existsSync(path.join(houseDir, 'codex', 'MEMORY.md'));
+  return [{
+    scope: 'codex',
+    name: 'codex',
+    label: 'Codex memories',
+    originalPath: codexDbPath,
+    fileCount: rows.length,
+    totalBytes,
+    updatedAt,
+    houseName: 'codex',
+    backedUp,
+  }];
+}
+
+function listGeminiCollections(geminiDir: string, houseDir: string): MemoryCollectionSummary[] {
+  const globalMd = path.join(geminiDir, 'GEMINI.md');
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(globalMd);
+    if (!st.isFile() || st.size === 0) return [];
+  } catch {
+    return [];
+  }
+  const backedUp = isBackedUpInHouse(geminiDir, path.join(houseDir, 'gemini'), [{ file: 'GEMINI.md' }]);
+  return [{
+    scope: 'gemini',
+    name: 'gemini',
+    label: 'Gemini / Antigravity',
+    originalPath: globalMd,
+    fileCount: 1,
+    totalBytes: st.size,
+    updatedAt: new Date(st.mtimeMs).toISOString(),
+    houseName: 'gemini',
+    backedUp,
+  }];
+}
+
 export function listMemoryCollections(opts?: MemoryRoots): {
   claudeProjects: MemoryCollectionSummary[];
+  otherHarnesses: MemoryCollectionSummary[];
   houses: MemoryCollectionSummary[];
   backupDir: string;
 } {
-  const { claudeProjectsDir, houseDir } = resolveMemoryRoots(opts);
+  const { claudeProjectsDir, uncloseaiMemoryDir, codexDbPath, geminiDir, houseDir } = resolveMemoryRoots(opts);
   const claudeProjects: MemoryCollectionSummary[] = [];
 
   try {
@@ -141,6 +285,12 @@ export function listMemoryCollections(opts?: MemoryRoots): {
     }
   } catch { /* no ~/.claude/projects */ }
 
+  const otherHarnesses: MemoryCollectionSummary[] = [
+    ...listUncloseaiCollections(uncloseaiMemoryDir, houseDir),
+    ...listCodexCollections(codexDbPath, houseDir),
+    ...listGeminiCollections(geminiDir, houseDir),
+  ];
+
   const houses: MemoryCollectionSummary[] = [];
   try {
     for (const name of fs.readdirSync(houseDir)) {
@@ -161,20 +311,69 @@ export function listMemoryCollections(opts?: MemoryRoots): {
   } catch { /* no ~/.unfirehose/memories yet */ }
 
   claudeProjects.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+  otherHarnesses.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
   houses.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
-  return { claudeProjects, houses, backupDir: houseDir };
+  return { claudeProjects, otherHarnesses, houses, backupDir: houseDir };
 }
 
-function collectionDir(scope: MemoryScope, name: string, opts?: MemoryRoots): string {
+function collectionDir(scope: 'claude' | 'house' | 'gemini', name: string, opts?: MemoryRoots): string {
   if (!isSafePathSegment(name)) throw new Error('Invalid memory collection name');
-  const { claudeProjectsDir, houseDir } = resolveMemoryRoots(opts);
+  const { claudeProjectsDir, geminiDir, houseDir } = resolveMemoryRoots(opts);
   if (scope === 'claude') {
     return assertInside(claudeProjectsDir, path.join(claudeProjectsDir, name, 'memory'));
+  }
+  if (scope === 'gemini') {
+    return path.resolve(geminiDir);
   }
   return assertInside(houseDir, path.join(houseDir, name));
 }
 
 export function readMemoryFiles(scope: MemoryScope, name: string, opts?: MemoryRoots): MemoryFile[] {
+  const roots = resolveMemoryRoots(opts);
+  if (scope === 'uncloseai') {
+    if (!isSafePathSegment(name)) throw new Error('Invalid memory collection name');
+    const filePath = assertInside(roots.uncloseaiMemoryDir, path.join(roots.uncloseaiMemoryDir, name, 'memory.jsonl'));
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const st = fs.statSync(filePath);
+    const { markdown } = renderUncloseaiMemoryMarkdown(name, raw);
+    return [{
+      file: 'MEMORY.md',
+      content: markdown,
+      bytes: Buffer.byteLength(markdown, 'utf8'),
+      updatedAt: new Date(st.mtimeMs).toISOString(),
+      readOnly: true,
+    }];
+  }
+  if (scope === 'codex') {
+    const rows = readCodexRows(roots.codexDbPath);
+    if (rows.length === 0) return [];
+    const parts = ['# Codex Memories', ''];
+    for (const r of rows) {
+      const heading = r.rollout_slug || r.thread_id;
+      const ts = r.source_updated_at ? ` (${new Date(r.source_updated_at * 1000).toISOString()})` : '';
+      parts.push(`## ${heading}${ts}`, '');
+      if (r.raw_memory?.trim()) parts.push(r.raw_memory.trim(), '');
+      if (r.rollout_summary?.trim()) parts.push(`### Summary\n\n${r.rollout_summary.trim()}`, '');
+      parts.push('---', '');
+    }
+    const content = parts.join('\n');
+    const maxTs = Math.max(...rows.map((r) => r.source_updated_at || 0));
+    return [{
+      file: 'MEMORY.md',
+      content,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      updatedAt: maxTs > 0 ? new Date(maxTs * 1000).toISOString() : new Date().toISOString(),
+      readOnly: true,
+    }];
+  }
+  if (scope === 'gemini') {
+    const globalMd = path.join(roots.geminiDir, 'GEMINI.md');
+    if (!fs.existsSync(globalMd)) return [];
+    const content = fs.readFileSync(globalMd, 'utf8');
+    const st = fs.statSync(globalMd);
+    return [{ file: 'GEMINI.md', content, bytes: st.size, updatedAt: new Date(st.mtimeMs).toISOString() }];
+  }
+
   const dir = collectionDir(scope, name, opts);
   const entries = listMdEntries(dir);
   return entries.map((e) => {
@@ -195,7 +394,13 @@ export function saveMemoryFile(
   content: string,
   opts?: MemoryRoots,
 ): MemoryFile {
+  if (scope === 'uncloseai' || scope === 'codex') {
+    throw new Error(`Back up ${scope} memories to house first to edit as Markdown`);
+  }
   if (!isSafeMemoryFile(file)) throw new Error('Filename must be a safe .md name');
+  if (scope === 'gemini' && file !== 'GEMINI.md') {
+    throw new Error('Only GEMINI.md can be edited in gemini scope');
+  }
   const dir = collectionDir(scope, name, opts);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const target = assertInside(dir, path.join(dir, file));
@@ -210,14 +415,22 @@ export function backupProjectMemories(
   projectSlug: string,
   houseName?: string,
   opts?: MemoryRoots,
+  scope: Exclude<MemoryScope, 'house'> = 'claude',
 ): { houseName: string; filesCopied: number; destination: string } {
-  const files = readMemoryFiles('claude', projectSlug, opts);
-  if (files.length === 0) throw new Error('No memory files found for project');
-  const { claudeProjectsDir } = resolveMemoryRoots(opts);
-  const projDir = assertInside(claudeProjectsDir, path.join(claudeProjectsDir, projectSlug));
-  const targetHouse = houseName && isSafePathSegment(houseName)
-    ? houseName
-    : defaultHouseName(readOriginalPath(projDir, projectSlug), projectSlug);
+  const files = readMemoryFiles(scope, projectSlug, opts);
+  if (files.length === 0) throw new Error('No memory files found');
+  const roots = resolveMemoryRoots(opts);
+  let targetHouse = houseName && isSafePathSegment(houseName) ? houseName : '';
+  if (!targetHouse) {
+    if (scope === 'claude') {
+      const projDir = assertInside(roots.claudeProjectsDir, path.join(roots.claudeProjectsDir, projectSlug));
+      targetHouse = defaultHouseName(readOriginalPath(projDir, projectSlug), projectSlug);
+    } else if (scope === 'uncloseai') {
+      targetHouse = defaultHouseName(undefined, `uncloseai-${projectSlug.replace(/-[0-9a-f]{6}$/i, '')}`);
+    } else {
+      targetHouse = scope;
+    }
+  }
   const dstDir = collectionDir('house', targetHouse, opts);
   for (const f of files) {
     saveMemoryFile('house', targetHouse, f.file, f.content, opts);
@@ -230,11 +443,12 @@ export function backupAllMemories(opts?: MemoryRoots): {
   filesCopied: number;
   destination: string;
 } {
-  const { claudeProjects, backupDir } = listMemoryCollections(opts);
+  const { claudeProjects, otherHarnesses, backupDir } = listMemoryCollections(opts);
   let projectsBackedUp = 0;
   let filesCopied = 0;
-  for (const p of claudeProjects) {
-    const res = backupProjectMemories(p.name, p.houseName, opts);
+  for (const p of [...claudeProjects, ...otherHarnesses]) {
+    if (p.scope === 'house') continue;
+    const res = backupProjectMemories(p.name, p.houseName, opts, p.scope);
     projectsBackedUp++;
     filesCopied += res.filesCopied;
   }

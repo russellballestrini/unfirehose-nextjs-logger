@@ -13,7 +13,9 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 function parseScope(raw: unknown): MemoryScope | null {
-  return raw === 'claude' || raw === 'house' ? raw : null;
+  return raw === 'claude' || raw === 'uncloseai' || raw === 'codex' || raw === 'gemini' || raw === 'house'
+    ? raw
+    : null;
 }
 
 export async function GET(request: NextRequest) {
@@ -62,7 +64,11 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'project required' }, { status: 400 });
       }
       const houseName = typeof body?.house === 'string' && body.house.trim() ? body.house.trim() : undefined;
-      return NextResponse.json({ ok: true, ...backupProjectMemories(body.project, houseName) });
+      const scope = parseScope(body?.scope) ?? 'claude';
+      if (scope === 'house') {
+        return NextResponse.json({ error: 'cannot back up a house into itself' }, { status: 400 });
+      }
+      return NextResponse.json({ ok: true, ...backupProjectMemories(body.project, houseName, undefined, scope) });
     }
 
     if (action === 'save') {
