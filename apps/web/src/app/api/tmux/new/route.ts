@@ -52,11 +52,15 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({ ok: true, name, host: host || 'localhost' });
   } catch (err: unknown) {
-    const msg = String(err);
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    const msg = String((err as { stderr?: string } | null)?.stderr ?? err ?? '');
+    if (code === 'ENOENT' || /tmux:.*not found|command not found/i.test(msg)) {
+      return NextResponse.json({ error: 'Please install tmux to use this feature.' }, { status: 400 });
+    }
     // tmux exits 1 if session name already exists
     if (msg.includes('duplicate session')) {
       return NextResponse.json({ error: 'session name already exists' }, { status: 409 });
     }
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: String(err) }, { status: 500 });
   }
 }

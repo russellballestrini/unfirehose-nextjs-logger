@@ -115,7 +115,12 @@ export async function GET(request: NextRequest) {
     try {
       const sessions = await listSessions(host);
       return Response.json({ sessions, deployments: loadDeployments() });
-    } catch {
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      const msg = String((err as { stderr?: string } | null)?.stderr ?? err ?? '');
+      if (code === 'ENOENT' || /tmux:.*not found|command not found/i.test(msg)) {
+        return Response.json({ sessions: [], tmuxMissing: true, error: 'Please install tmux to use this feature.' });
+      }
       return Response.json({ sessions: [], error: 'tmux not running' });
     }
   }

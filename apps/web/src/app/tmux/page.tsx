@@ -137,7 +137,13 @@ export default function TmuxListPage() {
           <div>
             <h3 className="text-sm font-bold text-[var(--color-muted)] mb-2 uppercase tracking-wide">tmux</h3>
             {isLoading && <p className="text-sm text-[var(--color-muted)]">Loading...</p>}
-            {!isLoading && sessions.length === 0 && (
+            {!isLoading && sessions.length === 0 && (data?.tmuxMissing ? (
+              <EmptyState
+                what="tmux is not installed."
+                action="Please install tmux to use this feature."
+                command="sudo apt install tmux   # or: brew install tmux"
+              />
+            ) : (
               <EmptyState
                 what="No tmux sessions. Each one we can reach appears here, ready to watch or type into."
                 action={<>
@@ -148,7 +154,7 @@ export default function TmuxListPage() {
                 </>}
                 command="tmux new -s work"
               />
-            )}
+            ))}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {sessions.map(s => {
                 const nick = nicknames[s];
