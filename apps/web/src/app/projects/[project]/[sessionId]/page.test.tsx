@@ -257,10 +257,13 @@ describe('SessionViewerPage', () => {
       expect(fetchMock.mock.calls[0][0]).toContain('offset=1&limit=500');
 
       await act(async () => {
+        // Rapid duplicate clicks before re-render must only trigger one fetch.
+        fireEvent.click(getAllByText('Load all')[0]);
         fireEvent.click(getAllByText('Load all')[0]);
       });
       expect(getAllByTestId('msg-block')).toHaveLength(3);
-      expect(fetchMock.mock.calls[1][0]).toContain('offset=2&limit=2000');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toContain('offset=2&limit=20000');
       expect(queryByText('Load next 500')).toBeNull();
     } finally {
       globalThis.fetch = origFetch;

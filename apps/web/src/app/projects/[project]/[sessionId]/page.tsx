@@ -441,6 +441,7 @@ export default function SessionViewerPage({
   );
   const [extraPages, setExtraPages] = useState<{ key: string; entries: ViewerEntry[]; hasMore: boolean } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
   const pageKey = `${project}/${sessionId}`;
   const activeExtra = extraPages?.key === pageKey ? extraPages : null;
 
@@ -451,13 +452,19 @@ export default function SessionViewerPage({
   const hasMore = activeExtra ? activeExtra.hasMore : Boolean(sessionData?.hasMore);
 
   const loadPages = useCallback(async (all: boolean) => {
-    if (loadingMore) return;
+    // Synchronous ref lock prevents rapid clicks before React re-renders from
+    // spawning overlapping fetch loops that race on offset.
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
       const baseLen = sessionData?.entries?.length ?? 0;
       const acc: ViewerEntry[] = activeExtra ? [...activeExtra.entries] : [];
       let more = true;
-      const chunk = all ? 2000 : 500;
+      // Use the API's max page size (20,000) for "Load all" so large sessions
+      // on slow disks are read in a single pass instead of re-scanning from
+      // byte 0 every 2,000 entries.
+      const chunk = all ? 20_000 : 500;
       while (more) {
         const offset = baseLen + acc.length;
         const page = await fetcher(
@@ -470,9 +477,10 @@ export default function SessionViewerPage({
         if (!all) break;
       }
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [loadingMore, sessionData?.entries?.length, activeExtra, sessionId, project, pageKey]);
+  }, [sessionData?.entries?.length, activeExtra, sessionId, project, pageKey]);
 
   // Provenance: recomputed from the file on every refresh (live=1), so
   // the badge is the journal AS IT IS, not as ingest last saw it.
